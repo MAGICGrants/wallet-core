@@ -9,7 +9,7 @@
 
 use std::{
   path::PathBuf,
-  sync::{Arc, Mutex},
+  sync::{Arc, Mutex, Weak},
   time::Duration,
 };
 
@@ -53,7 +53,11 @@ pub struct Wallet {
   /// The daemon's height (block count), or the light-wallet server's.
   pub daemon_height: u64,
   pub lws_logged_in: bool,
+  /// The light-wallet server's fees, from `get_unspent_outs`: cached until
+  /// the next block (or poll).
   pub lws_fees: Option<(u64, u64, Vec<u64>)>,
+  /// The light-wallet server's `/feed`, while open.
+  pub lws_feed: Option<crate::feed::Feed>,
   pub ca_pem: Option<Vec<u8>>,
   pub endpoint: Option<(String, String, bool)>,
   pub conn: Option<Connection>,
@@ -150,7 +154,15 @@ impl Wallet {
   /// Trust only `pem`'s certificates from the next connection on.
   pub fn set_ca_bundle(&mut self, pem: Vec<u8>) {
     self.ca_pem = Some(pem);
+    self.drop_connection();
+  }
+
+  /// Forget the connection: the next sync makes a new one (and logs in to a
+  /// light-wallet server again). Closes the light-wallet feed.
+  pub fn drop_connection(&mut self) {
     self.conn = None;
+    self.lws_logged_in = false;
+    self.lws_feed = None;
   }
 
   /// Save. The main wallet also refreshes its background copy, as every
@@ -325,6 +337,7 @@ impl Wallet {
       daemon_height: 0,
       lws_logged_in: false,
       lws_fees: None,
+      lws_feed: None,
       ca_pem: None,
       endpoint: None,
       conn: None,
@@ -514,6 +527,9 @@ struct RefreshCtl {
 
 /// An open wallet as the FFI layer holds it.
 pub struct WalletCell {
+  /// Itself, for the tasks it starts (the light-wallet feed), which must not
+  /// keep it alive.
+  me: Weak<WalletCell>,
   state: Mutex<Option<Wallet>>,
   error: Mutex<String>,
   sync_lock: tokio::sync::Mutex<()>,
@@ -526,12 +542,17 @@ impl WalletCell {
       Ok(w) => (Some(w), String::new()),
       Err(e) => (None, e.message),
     };
-    Arc::new(Self {
+    Arc::new_cyclic(|me| Self {
+      me: me.clone(),
       state: Mutex::new(state),
       error: Mutex::new(error),
       sync_lock: tokio::sync::Mutex::new(()),
       refresh: Mutex::new(RefreshCtl { interval_ms: 10_000, ..Default::default() }),
     })
+  }
+
+  pub fn weak(&self) -> Weak<Self> {
+    self.me.clone()
   }
 
   /// Close: stop refreshing and drop the wallet itself, so its keys, seed and
@@ -579,9 +600,8 @@ impl WalletCell {
         return Err(Error::msg("wallet was opened for the other connection mode"));
       }
       w.endpoint = Some((address.to_owned(), proxy.to_owned(), light));
-      w.conn = None;
+      w.drop_connection();
       w.connected = false;
-      w.lws_logged_in = false;
       Ok(())
     })
   }
@@ -642,8 +662,7 @@ impl WalletCell {
       w.connected = ok;
       if !ok {
         // A dropped connection is rebuilt (and re-logged-in) next time.
-        w.conn = None;
-        w.lws_logged_in = false;
+        w.drop_connection();
       }
       Ok(())
     });
@@ -674,12 +693,20 @@ impl WalletCell {
     }));
   }
 
+  /// Stop refreshing: the refresh loop, and the light-wallet feed (which the
+  /// next sync opens again). MoneroWallet pauses before it checkpoints, and
+  /// light-wallet mode refreshes with one-shot syncs, not the loop.
   pub fn pause_refresh(&self) {
     let mut ctl = self.refresh.lock().unwrap_or_else(|p| p.into_inner());
     ctl.running = false;
     if let Some(task) = ctl.task.take() {
       task.abort();
     }
+    drop(ctl);
+    let _ = self.with(|w| {
+      w.lws_feed = None;
+      Ok(())
+    });
   }
 
   pub fn set_refresh_interval(&self, millis: u64) {
@@ -698,7 +725,13 @@ impl WalletCell {
               Ok((w.keys.address(0, 0)?.to_string(), Zeroizing::new(w.keys.secret_view_hex())))
             })?;
             let outs = client.unspent_outs(&address, &view).await?;
-            (outs.per_byte_fee, outs.fee_mask, outs.fees)
+            let fees = (outs.per_byte_fee, outs.fee_mask, outs.fees);
+            // Kept until the next block, which clears it.
+            self.with(|w| {
+              w.lws_fees = Some(fees.clone());
+              Ok(())
+            })?;
+            fees
           }
         };
         send::lws_fee_rate(per_byte, mask, &fees, priority)

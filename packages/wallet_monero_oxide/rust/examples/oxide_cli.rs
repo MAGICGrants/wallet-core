@@ -7,16 +7,21 @@
 //! oxide_cli send    <wallet path> <password> <network> <node|lws> <server url> <address> <piconero|all>
 //! oxide_cli build   <wallet path> <password> <network> <node|lws> <server url> <address> <piconero|all>
 //! oxide_cli address <wallet path> <password> <network> <node|lws> <server url> <subaddress index>
+//! oxide_cli watch   <wallet path> <password> <network> lws <server url> <seconds>
 //! ```
 //!
 //! `build` is `send` without publishing (the rings it chose are kept).
+//! `watch` connects once, then for that many seconds only reads the wallet,
+//! printing each change: what a light-wallet server's `/feed` pushes shows
+//! up with no refresh asked for.
 //! `address` prints a subaddress of account 0 without saving that it was
 //! handed out.
 //!
 //! Environment: `OXIDE_CLI_RESTORE_HEIGHT` sets the restore height of a wallet
 //! that has scanned nothing, as the app does after creating a node-mode
 //! wallet; `OXIDE_CLI_SHOW_VIEW_KEY` prints the private view key, to query a
-//! light-wallet server by hand.
+//! light-wallet server by hand; `OXIDE_CLI_WATCH_AFTER` (seconds) keeps
+//! `send` watching the wallet after publishing, as `watch` does.
 
 use serde_json::{json, Value};
 
@@ -78,7 +83,8 @@ fn main() {
   }
 
   let spends = cmd == "send" || cmd == "build";
-  let proxy = if spends { String::new() } else { args.get(7).cloned().unwrap_or_default() };
+  let proxy =
+    if spends || cmd == "watch" { String::new() } else { args.get(7).cloned().unwrap_or_default() };
   call(
     "wallet.init",
     json!({"wallet": wallet, "daemon_address": server, "proxy_address": proxy, "light_wallet": light}),
@@ -109,6 +115,10 @@ fn main() {
     println!("tx: {tx}");
   }
 
+  if cmd == "watch" {
+    watch(&wallet, args[7].parse().unwrap());
+  }
+
   if spends {
     let (to, amount) = (&args[7], &args[8]);
     let sweep = amount == "all";
@@ -137,12 +147,52 @@ fn main() {
     } else {
       let committed = call("tx.commit", json!({"tx": tx}));
       println!("committed: {committed} {}", call("tx.error", json!({"tx": tx})));
+      if let Ok(seconds) = std::env::var("OXIDE_CLI_WATCH_AFTER") {
+        watch(&wallet, seconds.parse().unwrap());
+      }
     }
   }
   println!(
     "stored: {}",
     call("wallet.close", json!({"manager": manager, "wallet": wallet, "store": true}))
   );
+}
+
+/// Print the wallet's state whenever it changes, for `seconds`, asking the
+/// server for nothing.
+fn watch(wallet: &Value, seconds: u64) {
+  let start = std::time::Instant::now();
+  let mut last = String::new();
+  while start.elapsed() < std::time::Duration::from_secs(seconds) {
+    let history: Vec<String> =
+      call("wallet.history", json!({"wallet": wallet, "with_tx_keys": false}))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tx| {
+          format!(
+            "{}{}@{}{}",
+            if tx["direction"] == 1 { "-" } else { "+" },
+            tx["amount"].as_str().unwrap(),
+            tx["blockHeight"],
+            if tx["isPending"] == true { "(pending)" } else { "" }
+          )
+        })
+        .collect();
+    let now = format!(
+      "stats {} daemon height {} connected {} error {:?} txs [{}]",
+      call("wallet.stats", json!({"wallet": wallet})),
+      call("wallet.daemon_height", json!({"wallet": wallet})),
+      call("wallet.connected", json!({"wallet": wallet})),
+      call("wallet.error", json!({"wallet": wallet})),
+      history.join(" ")
+    );
+    if now != last {
+      println!("[{:>6.1}s] {now}", start.elapsed().as_secs_f64());
+      last = now;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
+  }
 }
 
 /// Background-sync drivers, used when the first argument starts with `bg-`:

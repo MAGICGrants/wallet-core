@@ -356,6 +356,7 @@ fn wallet(port: u16, restore: Option<u64>) -> Wallet {
     daemon_height: 0,
     lws_logged_in: false,
     lws_fees: None,
+    lws_feed: None,
     ca_pem: None,
     endpoint: Some((format!("http://127.0.0.1:{port}"), String::new(), false)),
     conn: None,

@@ -19,11 +19,12 @@ MoneroWallet(backend: const OxideMoneroBackend());
 | `rust/src/seed.rs` | Polyseed and 25-word seeds (`polyseed`, `monero-seed`). |
 | `rust/src/node.rs` | Node mode: scanning with monero-oxide's `Scanner` over a daemon. |
 | `rust/src/lws.rs` | Light-wallet mode: a monero-lws REST client, every answer checked against the keys. |
+| `rust/src/feed.rs` | Light-wallet mode's push channel: monero-lws's `/feed` websocket. |
 | `rust/src/send.rs` | Coin selection and `SignableTransaction` for both modes. |
 | `rust/src/state.rs` | What a wallet persists; balances. |
 | `rust/src/file.rs` | The encrypted wallet file (Argon2id + XChaCha20-Poly1305). |
 | `rust/src/background.rs` | Background sync: the view-only copy, and merging it back. |
-| `rust/src/http.rs` | One HTTP client (Tor SOCKS, the app's CA bundle, response caps) for daemon and server. |
+| `rust/src/http.rs` | One HTTP client (Tor SOCKS, the app's CA bundle, response caps) for daemon and server, and the feed's websocket upgrade. |
 | `rust/examples/oxide_cli.rs` | Drives the same JSON API from the command line, for testing against a network. |
 | `lib/src/oxide_monero_backend.dart` | The Dart `MoneroBackend`. |
 
@@ -180,10 +181,13 @@ places where a lie would do more harm (the real input's key and commitment in
 a ring, the key image of a spend):
 
 - Every reported output must open with our keys: its key must equal
-  `Hs(8vR || i) G + B_sub`, and its commitment must equal `mask G + amount H`
-  after decrypting the mask (monero-lws re-encrypts masks in RingCT's original
-  form; compact masks and coinbase outputs are handled too). Failures are
-  dropped.
+  `Hs(8vR || i) G + B_sub`. Over REST its commitment must also equal
+  `mask G + amount H` after decrypting the mask (monero-lws re-encrypts masks
+  in RingCT's original form; compact masks and coinbase outputs are handled
+  too), though monero-lws computes that commitment itself from the same mask
+  and amount. The feed sends the mask in the clear, so there is nothing to
+  compare it with; a coinbase output's mask is 1 whatever is sent. Failures
+  are dropped.
 - Outputs with an additional timelock (`unlock_time`) are ignored, except a
   miner transaction's, as node mode does.
 - The server cannot compute key images, so it reports every possible spend. A
@@ -195,17 +199,81 @@ a ring, the key image of a spend):
   lookahead (monero-lws answers 409 when it is above its subaddress limit)
   gets the request again without; 403 is the account's approval, not the
   lookahead, and is not retried.
-- Payments still in the pool are shown as pending. `get_unspent_outs` lists
-  mined outputs only, so `get_address_txs` asks for `receives`, a monero-lws
-  extension that lists each transaction's outputs, including those of pool
-  transactions; each is checked as above. As in wallet2, a pool payment is
-  neither spendable nor in the balance until mined. A server without the
-  extension shows pool payments once mined.
+- Payments still in the pool are shown as pending. The feed pushes them as
+  they arrive (`mempool`). Over REST, `get_unspent_outs` lists mined outputs
+  only, so `get_address_txs` asks for `receives`, a monero-lws extension that
+  lists each transaction's outputs, including those of pool transactions; each
+  is checked as above. As in wallet2, a pool payment is neither spendable nor
+  in the balance until mined. A REST server without the extension shows pool
+  payments once mined.
 - Publishing tells a refusal (monero-lws answers 422 with the node's reason,
   or another 4xx) from an unknown outcome (a 5xx, "not relayed", an answer
   with no status, or no answer), which is recorded as sent like node mode's.
 - Every figure the server sends is added with saturation, so a made-up height
   or amount cannot stop refreshes or break the balance.
+
+### The `/feed` websocket
+
+monero-lws (`develop`; no release has it yet) pushes changes over a
+websocket instead of answering polls. Where a server has it, the wallet uses
+it for everything it owns; the REST API still creates the account, asks for
+rescans, fees and decoys, and publishes. A server that answers the upgrade
+with anything but `101` (a release up to v1.0.5, `--feed-timeout 0`, or a
+proxy without websockets) is polled over REST as before, for as long as that
+connection lasts.
+
+- **Open once, then pushed.** The first sync logs in (`lws.feed.v0.json`), and
+  the server answers with the whole history (`tx_sync`): every transaction,
+  each output with its global index and mask, each possible spend with its key
+  image. It then pushes each stretch of blocks it scans for the account
+  (`blocks`) and pool payments (`mempool`). A refresh that finds the stream
+  open asks the server for nothing. `MoneroWallet`'s 20-second `refresh()`
+  calls are the watchdog that opens it again when it is closed.
+- **Held in memory, checked once.** The server's lists are kept as a view,
+  merged by transaction hash (the server subscribes before it reads the
+  history, so the first blocks can repeat it, and a pool listing can arrive
+  after the block). Each output is checked as it arrives, and outputs and
+  history are rebuilt from the view after every message with the REST path's
+  rules: burnt repeats, timelocks, spends matched by our own key images.
+  Nothing of the view is persisted.
+- **Our own sends.** Pool *spends* are only ever in a `tx_sync`: a send made
+  while the stream is open is pushed as its change output alone. Its inputs
+  are taken from the wallet's own record of the send, so it shows as a send,
+  with its change counted once.
+- **What a push cannot say starts a fresh history.** Nothing says when a
+  transaction leaves the pool unmined, and only a `tx_sync` lists a send of
+  ours waiting in the pool. So the refresh that finds the stream
+  open still opens a new one when a pool transaction has been listed for 10
+  blocks, when a send of ours is due to be given up on (only a fresh history
+  can say it is not in the pool), or when the restore height is below the
+  account's start (the rescan request is made then).
+- **Reorganizations.** The warning carries the last block both chains
+  share. Everything mined above it is dropped from the view (a payment there
+  is back in the pool or gone) and the stream goes on: the server sends the
+  new branch's blocks next. It only goes on when the account resumes from
+  exactly that block; otherwise its own continuity check ends the stream with
+  an `error`, as below.
+- **Errors end the stream, and the client connects again**, as the protocol
+  asks: the next refresh opens a new stream with a fresh history. So do 15
+  minutes without a message. `pauseRefresh` and closing the wallet close it.
+  monero-lws `develop` up to `bd6256d` sent every warning as
+  `error: expect<T> was given an error value of zero` (code 0); fixed by
+  [vtnerd/monero-lws#320](https://github.com/vtnerd/monero-lws/pull/320).
+  On such a server a reorganization is an error like any other.
+- **Fees** are not on the feed: they come from `get_unspent_outs` when a send
+  needs them, and are kept until the next block.
+- **Same transport.** The upgrade is an HTTP/1.1 request from the same client
+  as everything else (Tor SOCKS, the app's CA bundle, no redirects), with
+  messages capped at 32 MiB like REST answers.
+
+Tested against monero-lws `develop` and monerod on regtest: history, pushed
+blocks and pool payments, sends and their confirmation, a stream left idle
+past the server's 4-minute timeout (it answers the server's pings), the REST
+fallback (`--feed-timeout 0`), which reached the same balances and history,
+and reorganizations: at `bd6256d` (an error, then a fresh history) and with
+#320 applied (the warning, a paying block rolled back, the stream kept).
+
+### Departures
 
 Two departures, both forced by the protocol:
 
@@ -271,6 +339,7 @@ mode only, as with wallet2; a light-wallet server already scans on its own):
   several transactions; here they are refused with "too many inputs", and so
   is sending everything from a wallet with more than 60 unlocked outputs.
 - **Daemon digest authentication**, multiple accounts, view-only wallets.
-- **Light-wallet `/feed`** (lwsf's push channel): polling only.
+- **The feed's msgpack subprotocol** (`lws.feed.v0.msgpack`, which monero-lws
+  recommends as smaller and faster): JSON only.
 - The JSON request carries passwords and seeds as Dart strings, which Dart
   cannot wipe (as with monero_c before).

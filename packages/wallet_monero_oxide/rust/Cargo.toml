@@ -43,6 +43,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"
 # for the light-wallet server. rustls with no bundled roots: the app hands over
 # its own CA bundle, and nothing falls back to a platform store.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "socks", "http2"] }
+# Light-wallet mode's `/feed` websocket, over a connection reqwest opens and
+# upgrades (so the proxy, CA bundle and redirect rules above apply). No
+# connector or TLS of its own: only the framing, and the handshake's key.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 
 [dev-dependencies]
 # `net` and `io-util` for the mock daemon in node mode's tests.

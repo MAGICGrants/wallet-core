@@ -1,0 +1,787 @@
+//! The feed: what its messages make of the wallet, and the protocol against a
+//! local server that answers as monero-lws does (`<type>:<json>` messages on
+//! the `lws.feed.v0.json` subprotocol, REST on the same port).
+
+use std::{
+  path::PathBuf,
+  sync::{Arc, Mutex},
+  time::Duration,
+};
+
+use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
+use serde_json::{json, Value};
+use tokio::{
+  io::{AsyncReadExt, AsyncWriteExt},
+  net::{TcpListener, TcpStream},
+  sync::{mpsc, oneshot},
+};
+use tokio_tungstenite::{
+  accept_hdr_async,
+  tungstenite::{
+    handshake::server::{Request, Response},
+    http::HeaderValue,
+  },
+};
+
+use monero_wallet::address::Network;
+
+use super::*;
+use crate::{
+  state::{Mode, SeedRecord, SentTx},
+  test_support::{random_keys, random_scalar, temp_path},
+};
+
+// ----- Test data -----
+
+/// An output paying `amount` to subaddress `(0, minor)` of `keys`, as the
+/// feed lists it: the mask in the clear, and the global index once mined.
+fn output_to(keys: &AccountKeys, amount: u64, minor: u32, global_index: Option<u64>) -> Value {
+  let r = &random_scalar() * ED25519_BASEPOINT_TABLE;
+  let shared = keys.output_shared_scalar(&r, 0);
+  let key = (&shared * ED25519_BASEPOINT_TABLE) + keys.subaddress_spend_public(0, minor);
+  let mut out = json!({
+    "amount": amount,
+    "public_key": hex::encode(key.compress().to_bytes()),
+    "index": 0,
+    "tx_pub_key": hex::encode(r.compress().to_bytes()),
+    "rct": hex::encode(random_scalar().to_bytes()),
+  });
+  // monero-lws leaves out a default recipient and a pool output's id.
+  if minor != 0 {
+    out["recipient"] = json!({"maj_i": 0, "min_i": minor});
+  }
+  if let Some(index) = global_index {
+    out["id"] = json!({"legacy": {"amount": 0, "index": index}});
+  }
+  out
+}
+
+fn key_image(keys: &AccountKeys, output: &Value) -> String {
+  let meta =
+    AddressMeta { maj_i: 0, min_i: output["recipient"]["min_i"].as_u64().unwrap_or(0) as u32 };
+  let (.., image) = open_output(
+    keys,
+    output["tx_pub_key"].as_str().unwrap(),
+    0,
+    meta,
+    Some(output["public_key"].as_str().unwrap()),
+  )
+  .unwrap();
+  hex::encode(image)
+}
+
+/// A mined transaction listing (`height` None: in the pool).
+fn tx(hash: &str, height: Option<u64>, receives: Vec<Value>, spends: Vec<&str>) -> Value {
+  let mut tx = json!({
+    "hash": hash,
+    "prefix_hash": "00".repeat(32),
+    "timestamp": 1_795_629_600,
+    "fee": 30_000,
+    "unlock_time": 0,
+    "mixin": 15,
+  });
+  match height {
+    Some(h) => tx["height"] = json!(h),
+    None => tx["mempool"] = json!(true),
+  }
+  if !receives.is_empty() {
+    tx["receives"] = Value::Array(receives);
+  }
+  if !spends.is_empty() {
+    tx["spends"] = spends
+      .iter()
+      .map(|ki| json!({"id": {"legacy": {"amount": 0, "index": 1}}, "key_image": ki}))
+      .collect();
+  }
+  tx
+}
+
+fn tx_sync(start: u64, scanned: u64, transactions: Vec<Value>) -> String {
+  let mut body = json!({
+    "scanned_block_height": scanned,
+    "start_height": start,
+    "blockchain_height": scanned,
+  });
+  if !transactions.is_empty() {
+    body["transactions"] = Value::Array(transactions);
+  }
+  format!("tx_sync:{body}")
+}
+
+fn blocks(scan_start: u64, scan_end: u64, transactions: Vec<Value>) -> String {
+  let mut body =
+    json!({"scan_start": scan_start, "scan_end": scan_end, "blockchain_height": scan_end});
+  if !transactions.is_empty() {
+    body["transactions"] = Value::Array(transactions);
+  }
+  format!("blocks:{body}")
+}
+
+/// A `mempool` message: the transaction's fields and the output's, flat.
+fn mempool(hash: &str, output: &Value) -> String {
+  let mut body = output.clone();
+  body["hash"] = json!(hash);
+  body["prefix_hash"] = json!("00".repeat(32));
+  body["fee"] = json!(30_000);
+  body["unlock_time"] = json!(0);
+  body["mixin"] = json!(15);
+  format!("mempool:{body}")
+}
+
+fn wallet() -> (Wallet, PathBuf) {
+  let path = temp_path("oxide-feed-test");
+  let keys = random_keys(Network::Mainnet);
+  let w = Wallet::create(path.clone(), "pw", keys, Mode::Lws, SeedRecord::None, Some(100)).unwrap();
+  (w, path)
+}
+
+fn events(texts: &[String]) -> Vec<Event> {
+  texts.iter().map(|t| parse(t).unwrap()).collect()
+}
+
+/// Apply a history, then pushed messages, as a connection would.
+fn feed(w: &mut Wallet, history: String, pushed: &[String]) {
+  let Event::TxSync(sync) = parse(&history).unwrap() else { panic!("not a history") };
+  let view = View::from_sync(&w.keys, sync);
+  derive(w, &view, true);
+  w.lws_feed = Some(Feed { view, generation: 7, task: None });
+  for event in events(pushed) {
+    assert!(matches!(ingest(w, 7, event), Ok(Flow::Continue)));
+  }
+}
+
+// ----- What the messages make of the wallet -----
+
+#[test]
+fn the_history_gives_outputs_spends_and_history() {
+  let (mut w, path) = wallet();
+  let _ = std::fs::remove_file(&path);
+  let paid = output_to(&w.keys, 5_000_000, 0, Some(40));
+  let to_sub = output_to(&w.keys, 70_000, 3, Some(41));
+  let mut forged = output_to(&w.keys, 9_000_000, 0, Some(42));
+  forged["public_key"] = json!(hex::encode([0x58; 32]));
+  let image = key_image(&w.keys, &paid);
+  let unrelated = hex::encode([0x77; 32]);
+  let history = tx_sync(
+    100,
+    1_000,
+    vec![
+      tx(&"aa".repeat(32), Some(900), vec![paid, forged], vec![]),
+      tx(&"bb".repeat(32), Some(901), vec![to_sub], vec![]),
+      // Spends our first output.
+      tx(&"cc".repeat(32), Some(950), vec![], vec![&image]),
+      // A ring that merely included one of our outputs.
+      tx(&"dd".repeat(32), Some(951), vec![], vec![&unrelated]),
+    ],
+  );
+  feed(&mut w, history, &[]);
+
+  assert_eq!(w.data.outputs.len(), 2, "the forged output is dropped");
+  assert_eq!(w.data.balance(), 70_000);
+  let spent = w.data.outputs.iter().find(|o| o.amount == 5_000_000).unwrap();
+  assert_eq!(spent.global_index, 40);
+  assert_eq!(
+    spent.spent.as_ref().map(|s| (s.tx.clone(), s.height)),
+    Some(("cc".repeat(32), Some(950)))
+  );
+  assert_eq!(spent.unlock_height, 910);
+  assert_eq!(
+    w.data.txs.keys().cloned().collect::<Vec<_>>(),
+    ["aa", "bb", "cc"].map(|h| h.repeat(32))
+  );
+  assert_eq!(w.data.txs[&"cc".repeat(32)].spent, 5_000_000);
+  assert_eq!(w.data.txs[&"bb".repeat(32)].subaddresses, BTreeSet::from([3]));
+  assert_eq!((w.data.synced_height, w.daemon_height), (1_001, 1_001));
+  assert_eq!(w.data.lws.start_height, Some(100));
+}
+
+#[test]
+fn a_pool_payment_is_pending_until_a_block_brings_it_once() {
+  let (mut w, path) = wallet();
+  let _ = std::fs::remove_file(&path);
+  let hash = "ee".repeat(32);
+  let in_pool = output_to(&w.keys, 70_000, 2, None);
+  let mut mined_output = in_pool.clone();
+  mined_output["id"] = json!({"legacy": {"amount": 0, "index": 77}});
+  feed(&mut w, tx_sync(100, 1_000, vec![]), &[mempool(&hash, &in_pool)]);
+
+  assert!(w.data.outputs.is_empty());
+  assert_eq!(w.data.balance(), 0);
+  let history = w.history(false);
+  assert_eq!(history[0]["isPending"], json!(true));
+  assert_eq!(history[0]["amount"], json!("70000"));
+
+  let block = blocks(1_000, 1_001, vec![tx(&hash, Some(1_001), vec![mined_output], vec![])]);
+  // A late pool listing of the same payment changes nothing mined.
+  let late = mempool(&hash, &in_pool);
+  for event in events(&[block, late]) {
+    assert!(matches!(ingest(&mut w, 7, event), Ok(Flow::Continue)));
+  }
+  assert_eq!(w.data.outputs.len(), 1);
+  assert_eq!(w.data.outputs[0].global_index, 77);
+  assert_eq!(w.data.outputs[0].height, Some(1_001));
+  assert_eq!(w.data.balance(), 70_000);
+  assert_eq!(w.data.txs[&hash].received, 70_000);
+  assert_eq!(w.data.txs[&hash].height, Some(1_001));
+  assert_eq!(w.data.synced_height, 1_002);
+}
+
+#[test]
+fn a_transaction_sent_twice_counts_once() {
+  // The server subscribes before it reads the history, so the first blocks
+  // can repeat it.
+  let (mut w, path) = wallet();
+  let _ = std::fs::remove_file(&path);
+  let listing =
+    tx(&"aa".repeat(32), Some(999), vec![output_to(&w.keys, 1_000, 0, Some(5))], vec![]);
+  feed(&mut w, tx_sync(100, 1_000, vec![listing.clone()]), &[blocks(998, 999, vec![listing])]);
+  assert_eq!(w.data.outputs.len(), 1);
+  assert_eq!(w.data.balance(), 1_000);
+  assert_eq!(w.data.synced_height, 1_001, "a repeat never moves the scan back");
+}
+
+#[test]
+fn a_send_pushed_only_as_its_change_is_still_a_send() {
+  // A `mempool` message lists a send of ours by its change output alone: the
+  // feed pushes no spends in the pool.
+  let (mut w, path) = wallet();
+  let _ = std::fs::remove_file(&path);
+  let input = output_to(&w.keys, 5_000_000, 0, Some(40));
+  let sent = "5e".repeat(32);
+  w.data.sent.insert(
+    sent.clone(),
+    SentTx {
+      hash: sent.clone(),
+      tx_key: Zeroizing::new(String::new()),
+      destinations: vec![("someone".to_owned(), 1_000_000)],
+      amount: 1_000_000,
+      fee: 30_000,
+      change: 3_970_000,
+      sent_at: crate::state::now(),
+      key_images: vec![key_image(&w.keys, &input)],
+      sent_height: 1_000,
+      failed: false,
+    },
+  );
+  let history = tx_sync(100, 1_000, vec![tx(&"aa".repeat(32), Some(900), vec![input], vec![])]);
+  let change = mempool(&sent, &output_to(&w.keys, 3_970_000, 0, None));
+  feed(&mut w, history, &[change]);
+
+  let listed = &w.data.txs[&sent];
+  assert_eq!((listed.height, listed.spent, listed.received), (None, 5_000_000, 3_970_000));
+  assert_eq!(w.data.balance(), 3_970_000, "the change, once");
+  let history = w.history(false);
+  let entry = history.as_array().unwrap().iter().find(|t| t["hash"] == sent.as_str()).unwrap();
+  assert_eq!((&entry["direction"], &entry["amount"]), (&json!(1), &json!("1000000")));
+  assert_eq!(entry["isPending"], json!(true));
+}
+
+#[test]
+fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
+  let (mut w, path) = wallet();
+  let _ = std::fs::remove_file(&path);
+  let original = output_to(&w.keys, 1_000_000, 0, Some(10));
+  let mut repeat = original.clone();
+  repeat["id"] = json!({"legacy": {"amount": 0, "index": 20}});
+  let mut locked =
+    tx(&"cc".repeat(32), Some(901), vec![output_to(&w.keys, 9_000, 0, Some(30))], vec![]);
+  locked["unlock_time"] = json!(3_000_000);
+  let mut miner =
+    tx(&"dd".repeat(32), Some(902), vec![output_to(&w.keys, 600_000, 0, Some(31))], vec![]);
+  miner["coinbase"] = json!(true);
+  miner["unlock_time"] = json!(962);
+  miner["receives"][0]["rct"] = json!(format!("01{}", "00".repeat(31)));
+  feed(
+    &mut w,
+    tx_sync(
+      100,
+      1_000,
+      vec![
+        tx(&"bb".repeat(32), Some(950), vec![repeat], vec![]),
+        tx(&"aa".repeat(32), Some(900), vec![original], vec![]),
+        locked,
+        miner,
+      ],
+    ),
+    &[],
+  );
+  let burnt: Vec<_> = w.data.outputs.iter().map(|o| (o.global_index, o.burnt)).collect();
+  assert_eq!(burnt, [(10, false), (31, false), (20, true)]);
+  assert_eq!(w.data.balance(), 1_600_000);
+  assert!(!w.data.txs.contains_key(&"cc".repeat(32)));
+  let miner_output = w.data.outputs.iter().find(|o| o.global_index == 31).unwrap();
+  assert_eq!(miner_output.unlock_height, 962);
+  assert_eq!(*miner_output.mask, hex::encode(DScalar::ONE.to_bytes()));
+}
+
+#[test]
+fn a_reorganization_drops_what_was_mined_above_its_height_and_streams_on() {
+  let (mut w, path) = wallet();
+  let _ = std::fs::remove_file(&path);
+  let kept = output_to(&w.keys, 1_000, 0, Some(1));
+  let orphaned = output_to(&w.keys, 2_000, 0, Some(2));
+  let pool = output_to(&w.keys, 4_000, 0, None);
+  let history = tx_sync(
+    100,
+    1_000,
+    vec![
+      tx(&"aa".repeat(32), Some(990), vec![kept], vec![]),
+      tx(&"bb".repeat(32), Some(991), vec![orphaned.clone()], vec![]),
+    ],
+  );
+  feed(&mut w, history, &[mempool(&"cc".repeat(32), &pool)]);
+  assert_eq!(w.data.balance(), 3_000);
+
+  // The last block both chains share is 990: 991 is gone.
+  let reorg = r#"warning:{"msg":"Blockchain reorg","code":4,"counter":0,"height":990}"#;
+  assert!(matches!(ingest(&mut w, 7, parse(reorg).unwrap()), Ok(Flow::Continue)));
+  assert_eq!(w.data.balance(), 1_000);
+  assert_eq!(w.data.synced_height, 991);
+  assert!(!w.data.txs.contains_key(&"bb".repeat(32)));
+  assert_eq!(w.data.txs[&"cc".repeat(32)].height, None, "the pool stays");
+
+  // The new branch mines the same payment at 992, at another index.
+  let mut remined = orphaned;
+  remined["id"] = json!({"legacy": {"amount": 0, "index": 3}});
+  let branch = blocks(990, 1_001, vec![tx(&"bb".repeat(32), Some(992), vec![remined], vec![])]);
+  assert!(matches!(ingest(&mut w, 7, parse(&branch).unwrap()), Ok(Flow::Continue)));
+  assert_eq!(w.data.balance(), 3_000);
+  let output = w.data.outputs.iter().find(|o| o.amount == 2_000).unwrap();
+  assert_eq!((output.height, output.global_index), (Some(992), 3));
+}
+
+#[test]
+fn what_only_a_fresh_history_settles_asks_for_one() {
+  let (mut w, path) = wallet();
+  let _ = std::fs::remove_file(&path);
+  let pool = mempool(&"ee".repeat(32), &output_to(&w.keys, 1_000, 0, None));
+  feed(&mut w, tx_sync(100, 1_000, vec![]), &[pool]);
+  let wants =
+    |w: &Wallet| w.lws_feed.as_ref().unwrap().view.wants_resync(&w.data, crate::state::now());
+  assert!(!wants(&w));
+  for event in events(&[blocks(1_000, 1_009, vec![])]) {
+    ingest(&mut w, 7, event).unwrap();
+  }
+  assert!(!wants(&w));
+  for event in events(&[blocks(1_009, 1_010, vec![])]) {
+    ingest(&mut w, 7, event).unwrap();
+  }
+  assert!(wants(&w), "listed in the pool for 10 blocks");
+
+  // A send nothing lists, due to be given up on.
+  let (mut w, path) = wallet();
+  let _ = std::fs::remove_file(&path);
+  feed(&mut w, tx_sync(100, 1_000, vec![]), &[]);
+  w.data.sent.insert(
+    "5e".repeat(32),
+    SentTx {
+      hash: "5e".repeat(32),
+      tx_key: Zeroizing::new(String::new()),
+      destinations: vec![],
+      amount: 1,
+      fee: 1,
+      change: 0,
+      sent_at: 0,
+      key_images: vec![],
+      sent_height: 992,
+      failed: false,
+    },
+  );
+  assert!(!wants(&w), "9 blocks since it was sent");
+  w.data.sent.get_mut(&"5e".repeat(32)).unwrap().sent_height = 991;
+  assert!(wants(&w), "10 blocks, and long enough ago");
+  w.data.restore_height = Some(50);
+  w.data.sent.clear();
+  assert!(wants(&w), "a restore before the account's start");
+}
+
+#[test]
+fn messages_of_another_connection_or_type_are_not_applied() {
+  let (mut w, path) = wallet();
+  let _ = std::fs::remove_file(&path);
+  feed(&mut w, tx_sync(100, 1_000, vec![]), &[]);
+  let pushed = blocks(
+    1_000,
+    1_001,
+    vec![tx(&"aa".repeat(32), Some(1_001), vec![output_to(&w.keys, 5, 0, Some(1))], vec![])],
+  );
+  assert!(matches!(ingest(&mut w, 8, parse(&pushed).unwrap()), Ok(Flow::Stop)));
+  assert!(w.data.outputs.is_empty());
+  assert!(matches!(parse("newthing:{}").unwrap(), Event::Other));
+  assert!(parse("no type").is_err());
+  let reorg = r#"warning:{"msg":"reorg","code":4,"counter":0,"height":990}"#;
+  assert!(matches!(ingest(&mut w, 7, parse(reorg).unwrap()), Ok(Flow::Continue)));
+  let reorg_without_height = r#"warning:{"msg":"reorg","code":4,"counter":0}"#;
+  assert!(matches!(ingest(&mut w, 7, parse(reorg_without_height).unwrap()), Ok(Flow::Stop)));
+  let other = r#"warning:{"msg":"daemon","code":5,"counter":1,"height":0}"#;
+  assert!(matches!(ingest(&mut w, 7, parse(other).unwrap()), Ok(Flow::Continue)));
+  let error = r#"error:{"msg":"Max queue for outgoing push messages was reached","code":8}"#;
+  let error = ingest(&mut w, 7, parse(error).unwrap()).err().unwrap();
+  assert!(error.message.contains("Max queue") && error.message.contains("code 8"));
+  // The docs' spelling of the history's type.
+  assert!(matches!(
+    parse(&tx_sync(1, 1, vec![]).replacen("tx_sync", "tx-sync", 1)).unwrap(),
+    Event::TxSync(_)
+  ));
+}
+
+// ----- The protocol, against a local server -----
+
+/// One `/feed` connection the server accepted.
+struct Conn {
+  /// The client's first message.
+  login: String,
+  send: mpsc::UnboundedSender<String>,
+  /// Fires when the client closes or drops the connection.
+  closed: oneshot::Receiver<()>,
+}
+
+impl Conn {
+  fn push(&self, message: String) {
+    self.send.send(message).unwrap();
+  }
+
+  async fn wait_closed(self) {
+    tokio::time::timeout(Duration::from_secs(10), self.closed).await.unwrap().unwrap();
+  }
+}
+
+type Rest = Arc<dyn Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync>;
+
+struct Server {
+  port: u16,
+  feeds: mpsc::UnboundedReceiver<Conn>,
+  /// REST routes asked, and `/feed` upgrades attempted, in order.
+  requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+  async fn next_feed(&mut self) -> Conn {
+    tokio::time::timeout(Duration::from_secs(10), self.feeds.recv()).await.unwrap().unwrap()
+  }
+
+  fn asked(&self, route: &str) -> usize {
+    self.requests.lock().unwrap().iter().filter(|r| *r == route).count()
+  }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+  hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// A server answering REST with `rest`, and `/feed` with the upgrade (or, with
+/// `feed_status` not 101, that status).
+async fn server(rest: Rest, feed_status: u16) -> Server {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let (feeds_tx, feeds) = mpsc::unbounded_channel();
+  let requests = Arc::new(Mutex::new(Vec::new()));
+  let log = requests.clone();
+  tokio::spawn(async move {
+    while let Ok((sock, _)) = listener.accept().await {
+      let (rest, feeds_tx, log) = (rest.clone(), feeds_tx.clone(), log.clone());
+      tokio::spawn(async move {
+        // Look at the request line without taking it from the socket.
+        let mut head = [0u8; 4096];
+        let n = loop {
+          let n = sock.peek(&mut head).await.unwrap_or(0);
+          if n == 0 || find(&head[..n], b"\r\n\r\n").is_some() {
+            break n;
+          }
+          tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        if head[..n].starts_with(b"GET /feed ") {
+          log.lock().unwrap().push("feed".to_owned());
+          feed_connection(sock, feed_status, feeds_tx).await;
+        } else {
+          rest_connection(sock, rest, log).await;
+        }
+      });
+    }
+  });
+  Server { port, feeds, requests }
+}
+
+async fn feed_connection(mut sock: TcpStream, status: u16, feeds: mpsc::UnboundedSender<Conn>) {
+  if status != 101 {
+    let mut buf = [0u8; 4096];
+    let _ = sock.read(&mut buf).await;
+    let _ =
+      sock.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n").as_bytes()).await;
+    return;
+  }
+  // As monero-lws's handshake: the subprotocol it picked, echoed.
+  #[allow(clippy::result_large_err)] // tungstenite's callback type
+  let callback = |request: &Request, mut response: Response| {
+    let offered = request.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok());
+    assert_eq!(offered, Some(PROTOCOL));
+    response.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static(PROTOCOL));
+    Ok(response)
+  };
+  let Ok(mut ws) = accept_hdr_async(sock, callback).await else { return };
+  let login = match ws.next().await {
+    Some(Ok(Message::Text(text))) => text.to_string(),
+    _ => return,
+  };
+  let (send, mut outgoing) = mpsc::unbounded_channel::<String>();
+  let (closed_tx, closed) = oneshot::channel();
+  if feeds.send(Conn { login, send, closed }).is_err() {
+    return;
+  }
+  loop {
+    tokio::select! {
+      message = outgoing.recv() => match message {
+        Some(text) => if ws.send(Message::text(text)).await.is_err() { break },
+        None => break,
+      },
+      incoming = ws.next() => match incoming {
+        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+        // The client sends nothing after its login.
+        Some(Ok(Message::Text(_) | Message::Binary(_))) => panic!("client spoke after its login"),
+        Some(Ok(_)) => {}
+      },
+    }
+  }
+  let _ = closed_tx.send(());
+}
+
+/// HTTP/1.1 requests on one connection, each answered by `rest`.
+async fn rest_connection(mut sock: TcpStream, rest: Rest, log: Arc<Mutex<Vec<String>>>) {
+  let mut buf = Vec::new();
+  let mut tmp = [0u8; 8192];
+  loop {
+    let head_end = loop {
+      if let Some(p) = find(&buf, b"\r\n\r\n") {
+        break p;
+      }
+      match sock.read(&mut tmp).await {
+        Ok(0) | Err(_) => return,
+        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+      }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let route = head.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_owned();
+    let len = head
+      .lines()
+      .find_map(|l| {
+        l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())
+      })
+      .unwrap_or(0usize);
+    while buf.len() < head_end + 4 + len {
+      match sock.read(&mut tmp).await {
+        Ok(0) | Err(_) => return,
+        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+      }
+    }
+    let body = buf[head_end + 4..head_end + 4 + len].to_vec();
+    buf.drain(..head_end + 4 + len);
+    log.lock().unwrap().push(route.clone());
+    let (status, response) = rest(&route, &body);
+    let header = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n", response.len());
+    if sock.write_all(header.as_bytes()).await.is_err() || sock.write_all(&response).await.is_err()
+    {
+      return;
+    }
+  }
+}
+
+fn rest_ok() -> Rest {
+  Arc::new(|route, _| match route {
+    "login" => (200, br#"{"new_address":true}"#.to_vec()),
+    "import_wallet_request" => (200, br#"{"request_fulfilled":true}"#.to_vec()),
+    _ => (404, vec![]),
+  })
+}
+
+/// An LWS wallet set to talk to `server`.
+fn cell_for(server: &Server) -> (Arc<WalletCell>, PathBuf) {
+  let (w, path) = wallet();
+  let cell = WalletCell::new(Ok(w));
+  cell.init(&format!("http://127.0.0.1:{}", server.port), "", true).unwrap();
+  (cell, path)
+}
+
+/// Until `f` holds of the wallet, for at most a few seconds.
+async fn until(cell: &WalletCell, f: impl Fn(&Wallet) -> bool) {
+  for _ in 0..500 {
+    if cell.with(|w| Ok(f(w))).unwrap() {
+      return;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  panic!("the wallet never got there");
+}
+
+/// One refresh, answered with `history` by the next feed connection.
+async fn refresh(
+  cell: &Arc<WalletCell>,
+  server: &mut Server,
+  history: String,
+) -> (Result<()>, Conn) {
+  let task = tokio::spawn({
+    let cell = cell.clone();
+    async move { cell.sync_once().await }
+  });
+  let conn = server.next_feed().await;
+  conn.push(history);
+  (task.await.unwrap(), conn)
+}
+
+#[tokio::test]
+async fn the_feed_logs_in_brings_the_history_and_pushes_what_follows() {
+  let mut server = server(rest_ok(), 101).await;
+  let (cell, path) = cell_for(&server);
+  let (address, view) =
+    cell.with(|w| Ok((w.keys.address(0, 0)?.to_string(), w.keys.secret_view_hex()))).unwrap();
+  let keys = cell
+    .with(|w| {
+      let spend = w.keys.secret_spend_bytes().unwrap();
+      AccountKeys::from_secrets(spend, w.keys.secret_view_bytes(), Network::Mainnet)
+    })
+    .unwrap();
+
+  let history = tx_sync(
+    100,
+    1_000,
+    vec![tx(&"aa".repeat(32), Some(900), vec![output_to(&keys, 5_000, 0, Some(1))], vec![])],
+  );
+  let (synced, conn) = refresh(&cell, &mut server, history).await;
+  synced.unwrap();
+  // The account is created over REST first; the feed only logs in.
+  assert_eq!(*server.requests.lock().unwrap(), ["login", "feed"]);
+  let (kind, login) = conn.login.split_once(':').unwrap();
+  let login: Value = serde_json::from_str(login).unwrap();
+  assert_eq!(kind, "login");
+  assert_eq!(
+    login,
+    json!({"account": {"address": address, "view_key": view}, "tx_sync": true, "receives_only": false})
+  );
+  assert_eq!(cell.with(|w| Ok((w.data.balance(), w.synchronized()))).unwrap(), (5_000, true));
+
+  // Pushed, with no refresh asked for.
+  let hash = "bb".repeat(32);
+  let payment = output_to(&keys, 70_000, 1, None);
+  conn.push(mempool(&hash, &payment));
+  until(&cell, |w| w.data.txs.get(&hash).is_some_and(|t| t.height.is_none())).await;
+  let mut mined = payment;
+  mined["id"] = json!({"legacy": {"amount": 0, "index": 2}});
+  conn.push(blocks(1_000, 1_001, vec![tx(&hash, Some(1_001), vec![mined], vec![])]));
+  until(&cell, |w| w.data.balance() == 75_000 && w.daemon_height == 1_002).await;
+
+  // A refresh with the stream open asks for nothing.
+  cell.sync_once().await.unwrap();
+  assert_eq!(server.asked("feed") + server.asked("get_address_txs"), 1);
+
+  // Pausing closes it; the next refresh opens it again, history and all.
+  cell.pause_refresh();
+  conn.wait_closed().await;
+  let (synced, _conn) = refresh(&cell, &mut server, tx_sync(100, 1_001, vec![])).await;
+  synced.unwrap();
+  assert_eq!(server.asked("feed"), 2);
+  assert_eq!(server.asked("login"), 1, "still logged in");
+  cell.close();
+  let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_server_without_the_feed_is_polled() {
+  let rest: Rest = Arc::new(|route, _| {
+    match route {
+    "login" => (200, br#"{"new_address":true}"#.to_vec()),
+    "get_address_txs" => (
+      200,
+      json!({"transactions": [], "scanned_block_height": 1_000, "start_height": 100, "blockchain_height": 1_000})
+        .to_string()
+        .into_bytes(),
+    ),
+    "get_unspent_outs" => (200, br#"{"per_byte_fee":20,"fee_mask":10000,"outputs":[]}"#.to_vec()),
+    _ => (404, vec![]),
+  }
+  });
+  let server = server(rest, 404).await;
+  let (cell, path) = cell_for(&server);
+  cell.sync_once().await.unwrap();
+  cell.sync_once().await.unwrap();
+  // Asked once per connection; polled at every refresh.
+  assert_eq!(server.asked("feed"), 1);
+  assert_eq!(server.asked("get_address_txs"), 2);
+  assert_eq!(cell.with(|w| Ok(w.data.synced_height)).unwrap(), 1_001);
+  cell.close();
+  let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_reorganization_streams_on_and_an_error_ends_the_stream_until_the_next_refresh() {
+  let mut server = server(rest_ok(), 101).await;
+  let (cell, path) = cell_for(&server);
+  let (synced, conn) = refresh(&cell, &mut server, tx_sync(100, 1_000, vec![])).await;
+  synced.unwrap();
+
+  // A reorganization keeps the stream: the new branch's blocks follow.
+  conn.push(r#"warning:{"msg":"Blockchain reorg","code":4,"counter":0,"height":998}"#.to_owned());
+  until(&cell, |w| w.data.synced_height == 999).await;
+  conn.push(blocks(998, 1_002, vec![]));
+  until(&cell, |w| w.data.synced_height == 1_003).await;
+  cell.sync_once().await.unwrap();
+  assert_eq!(server.asked("feed"), 1);
+  assert!(cell.with(|w| Ok(w.connected)).unwrap());
+
+  conn.push(
+    r#"error:{"msg":"Max queue for outgoing push messages was reached","code":8}"#.to_owned(),
+  );
+  conn.wait_closed().await;
+  until(&cell, |w| !w.connected).await;
+  assert!(cell.error().contains("Max queue"), "{}", cell.error());
+  let (synced, _conn) = refresh(&cell, &mut server, tx_sync(100, 1_000, vec![])).await;
+  synced.unwrap();
+  assert!(cell.with(|w| Ok(w.connected)).unwrap());
+  assert_eq!(server.asked("feed"), 2);
+  cell.close();
+  let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_refused_login_fails_the_refresh() {
+  let mut server = server(rest_ok(), 101).await;
+  let (cell, path) = cell_for(&server);
+  let (synced, conn) =
+    refresh(&cell, &mut server, r#"error:{"msg":"Account not found","code":1}"#.to_owned()).await;
+  conn.wait_closed().await;
+  let error = synced.unwrap_err();
+  assert!(error.message.contains("Account not found"), "{}", error.message);
+  assert!(!cell.with(|w| Ok(w.connected)).unwrap());
+  cell.close();
+  let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_restore_before_the_accounts_start_asks_for_a_rescan_then_reopens() {
+  let mut server = server(rest_ok(), 101).await;
+  let (cell, path) = cell_for(&server);
+  let task = tokio::spawn({
+    let cell = cell.clone();
+    async move { cell.sync_once().await }
+  });
+  // The account starts at 500, after the wallet's restore height (100).
+  let first = server.next_feed().await;
+  first.push(tx_sync(500, 1_000, vec![]));
+  first.wait_closed().await;
+  let second = server.next_feed().await;
+  second.push(tx_sync(100, 1_000, vec![]));
+  task.await.unwrap().unwrap();
+  assert_eq!(*server.requests.lock().unwrap(), ["login", "feed", "import_wallet_request", "feed"]);
+  assert_eq!(cell.with(|w| Ok(w.data.lws.start_height)).unwrap(), Some(100));
+  cell.close();
+  let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn closing_the_wallet_closes_the_feed() {
+  let mut server = server(rest_ok(), 101).await;
+  let (cell, path) = cell_for(&server);
+  let (synced, conn) = refresh(&cell, &mut server, tx_sync(100, 1_000, vec![])).await;
+  synced.unwrap();
+  cell.close();
+  conn.wait_closed().await;
+  let _ = std::fs::remove_file(&path);
+}

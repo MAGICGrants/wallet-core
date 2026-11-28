@@ -14,6 +14,7 @@
 mod api;
 mod background;
 mod error;
+mod feed;
 mod file;
 mod http;
 mod keys;

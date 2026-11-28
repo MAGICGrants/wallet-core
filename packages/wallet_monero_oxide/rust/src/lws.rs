@@ -2,6 +2,11 @@
 //! protocol), with every answer checked against the wallet's keys using
 //! monero-oxide's primitives.
 //!
+//! The REST API logs in (creating the account), asks for rescans, fees and
+//! decoys, and publishes. What the wallet owns comes from the server's
+//! `/feed` websocket (`feed.rs`) where it has one, and otherwise from polling
+//! `get_address_txs` and `get_unspent_outs` here, at every refresh.
+//!
 //! A light-wallet server holds the private view key, so it already knows what
 //! the wallet receives; the trust model is the server's, not monero-oxide's
 //! remote-node model. Nothing below proves the server honest: every check can
@@ -25,19 +30,23 @@
 //!   distinct index, and the real output is never taken from that list. The
 //!   decoys used are picked from the candidates at random (`send::lws_ring`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+  },
+};
 
 use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, scalar::Scalar as DScalar};
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
-use monero_wallet::{
-  ed25519::{Commitment, CompressedPoint},
-  DEFAULT_LOCK_WINDOW, COINBASE_LOCK_WINDOW,
-};
+use monero_wallet::ed25519::{Commitment, CompressedPoint};
 
 use crate::{
   error::{Error, ErrorKind, Result},
+  feed::{self, unlock_height, Opened},
   http::Http,
   keys::{decompress, dpoint, hash_to_dscalar, mscalar, AccountKeys},
   state::{ChainTx, OwnedOutput, SpentBy},
@@ -55,6 +64,8 @@ const SUBADDRESS_LOOKAHEAD: u32 = 50;
 #[derive(Clone)]
 pub struct LwsClient {
   http: Http,
+  /// The server refused the `/feed` upgrade on this connection: poll.
+  no_feed: Arc<AtomicBool>,
 }
 
 /// A u64 the API may send as a string ("uint64 as string") or a number.
@@ -86,11 +97,11 @@ fn u64_str_opt<'de, D: Deserializer<'de>>(d: D) -> core::result::Result<Option<u
 }
 
 #[derive(Deserialize, Default, Clone, Copy)]
-struct AddressMeta {
+pub(crate) struct AddressMeta {
   #[serde(default)]
-  maj_i: u32,
+  pub maj_i: u32,
   #[serde(default)]
-  min_i: u32,
+  pub min_i: u32,
 }
 
 /// monero-lws's `address_meta` as a lookahead: how many accounts, and how
@@ -151,7 +162,7 @@ struct Tx {
 
 /// Monero's `CRYPTONOTE_MAX_BLOCK_NUMBER`: `unlock_time`s below it are block
 /// heights.
-const MAX_BLOCK_NUMBER: u64 = 500_000_000;
+pub(crate) const MAX_BLOCK_NUMBER: u64 = 500_000_000;
 
 /// One of a transaction's outputs to us, as monero-lws lists them in
 /// `get_address_txs` when asked for `receives`.
@@ -259,14 +270,14 @@ fn lookahead_refused(error: &Error) -> bool {
   matches!(error.kind, ErrorKind::Status(status) if (400..500).contains(&status) && status != 403)
 }
 
-fn hex32(s: &str) -> Result<[u8; 32]> {
+pub(crate) fn hex32(s: &str) -> Result<[u8; 32]> {
   let v = hex::decode(s).map_err(|_| Error::msg("light-wallet server sent invalid hex"))?;
   v.try_into().map_err(|_| Error::msg("light-wallet server sent a value of the wrong length"))
 }
 
 impl LwsClient {
   pub fn new(http: Http) -> Self {
-    Self { http }
+    Self { http, no_feed: Arc::new(AtomicBool::new(false)) }
   }
 
   async fn call<T: for<'de> Deserialize<'de>>(
@@ -527,7 +538,7 @@ fn open_commitment(
 }
 
 /// What an output's key opens to, checked: `(key offset, key image)`.
-fn open_output(
+pub(crate) fn open_output(
   keys: &AccountKeys,
   tx_pub_key: &str,
   index: u64,
@@ -549,20 +560,26 @@ fn open_output(
   Ok((shared, offset, key, image))
 }
 
-/// One refresh: log in if needed, then rebuild outputs and history from the
-/// server's lists.
+/// One refresh: log in if needed, then keep the feed open, or poll a server
+/// that has none.
+///
+/// With the feed open the server pushes every change as it happens, so a
+/// refresh only checks the stream is still open and current (`feed.rs`), and
+/// otherwise opens it again, which brings the whole history once more.
 pub async fn sync(cell: &WalletCell, client: &LwsClient) -> Result<()> {
-  let (address, view_key, logged_in, generated_locally, restore, lookahead) = cell.with(|w| {
+  let (address, view_key, logged_in, generated_locally, lookahead, current) = cell.with(|w| {
     Ok((
       w.keys.address(0, 0)?.to_string(),
       Zeroizing::new(w.keys.secret_view_hex()),
       w.lws_logged_in,
       w.data.restore_height.is_none(),
-      w.data.restore_height,
       w.data.max_subaddress.saturating_add(SUBADDRESS_LOOKAHEAD),
+      w.lws_feed.as_ref().is_some_and(|feed| feed.is_current(&w.data)),
     ))
   })?;
 
+  // The feed only logs in to an account that exists; this creates it, and
+  // answers whether the server has approved it.
   if !logged_in {
     client.login(&address, &view_key, generated_locally, lookahead).await?;
     cell.with(|w| {
@@ -571,20 +588,59 @@ pub async fn sync(cell: &WalletCell, client: &LwsClient) -> Result<()> {
     })?;
   }
 
-  let mut txs = client.address_txs(&address, &view_key).await?;
-  // A restore from before the account's start on this server needs a rescan
-  // request (monero-lws's login answer carries no start height, so it is read
-  // here). A server that approves imports by hand leaves it pending; lwsf
-  // words that "awaiting approval", which MoneroWallet matches on.
-  if let Some(restore) = restore {
-    if restore < txs.start_height {
+  if client.no_feed.load(Ordering::Relaxed) {
+    return poll(cell, client, &address, &view_key, lookahead).await;
+  }
+  if current {
+    return Ok(());
+  }
+  match feed::start(cell, &client.http, false).await {
+    Ok(Opened::Streaming) => Ok(()),
+    // A restore from before the account's start on this server needs a
+    // rescan request (the history carries the start). A server that
+    // approves them by hand leaves it pending; lwsf words that "awaiting
+    // approval", which MoneroWallet matches on.
+    Ok(Opened::NeedsRescan) => {
+      let restore = cell.with(|w| Ok(w.data.restore_height.unwrap_or(0)))?;
       if !client.import_from(&address, &view_key, restore, lookahead).await? {
         return Err(Error::msg("Import request awaiting approval"));
       }
-      txs = client.address_txs(&address, &view_key).await?;
+      feed::start(cell, &client.http, true).await.map(|_| ())
+    }
+    // Any answer but the upgrade: an older server (monero-lws's releases up
+    // to v1.0.5 have no feed), a disabled one, or a proxy without
+    // websockets. Poll for as long as this connection lasts.
+    Err(e) if matches!(e.kind, ErrorKind::Status(_)) => {
+      client.no_feed.store(true, Ordering::Relaxed);
+      poll(cell, client, &address, &view_key, lookahead).await
+    }
+    Err(e) => Err(e),
+  }
+}
+
+/// One refresh without the feed: rebuild outputs and history from the
+/// server's lists.
+async fn poll(
+  cell: &WalletCell,
+  client: &LwsClient,
+  address: &str,
+  view_key: &str,
+  lookahead: u32,
+) -> Result<()> {
+  let restore = cell.with(|w| Ok(w.data.restore_height))?;
+  let mut txs = client.address_txs(address, view_key).await?;
+  // A restore from before the account's start on this server needs a rescan
+  // request (monero-lws's login answer carries no start height, so it is read
+  // here), as with the feed.
+  if let Some(restore) = restore {
+    if restore < txs.start_height {
+      if !client.import_from(address, view_key, restore, lookahead).await? {
+        return Err(Error::msg("Import request awaiting approval"));
+      }
+      txs = client.address_txs(address, view_key).await?;
     }
   }
-  let outs = client.unspent_outs(&address, &view_key).await?;
+  let outs = client.unspent_outs(address, view_key).await?;
   cell.with(|w| apply(w, txs, outs))
 }
 
@@ -649,13 +705,7 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
 
     let height =
       out.height.filter(|_| tx_heights.get(out.tx_hash.as_str()).copied().flatten().is_some());
-    let lock = if is_coinbase { COINBASE_LOCK_WINDOW } else { DEFAULT_LOCK_WINDOW } as u64;
-    // A coinbase `unlock_time` is a block height; never earlier than the lock.
-    let coinbase_unlock = unlock_times
-      .get(out.tx_hash.as_str())
-      .copied()
-      .filter(|t| is_coinbase && *t < MAX_BLOCK_NUMBER)
-      .unwrap_or(0);
+    let unlock_time = unlock_times.get(out.tx_hash.as_str()).copied().unwrap_or(0);
     let spent = spends.get(&image).map(|(tx, height)| SpentBy { tx: tx.clone(), height: *height });
     if !burnt {
       let entry = received.entry(out.tx_hash.clone()).or_insert((0, BTreeSet::new(), meta.maj_i));
@@ -670,7 +720,7 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
       global_index: out.global_index,
       amount: out.amount,
       height,
-      unlock_height: height.map_or(u64::MAX, |h| h.saturating_add(lock).max(coinbase_unlock)),
+      unlock_height: height.map_or(u64::MAX, |h| unlock_height(h, is_coinbase, unlock_time)),
       account: meta.maj_i,
       subaddress: meta.min_i,
       output_key: hex::encode(key),
@@ -788,6 +838,7 @@ mod tests {
       daemon_height: 0,
       lws_logged_in: true,
       lws_fees: None,
+      lws_feed: None,
       ca_pem: None,
       endpoint: None,
       conn: None,

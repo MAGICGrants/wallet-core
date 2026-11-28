@@ -11,11 +11,22 @@
 //! - Every response is read against a size cap before it is buffered, as
 //!   monero-daemon-rpc asks of transports, and the light-wallet server gets a
 //!   cap of its own.
+//! - The light-wallet server's `/feed` websocket is an upgraded HTTP/1.1
+//!   request from a client built the same way, so all of the above holds for
+//!   it too; its messages have the same cap.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use monero_daemon_rpc::HttpTransport;
 use monero_wallet::interface::InterfaceError;
+use reqwest::header;
+use tokio_tungstenite::{
+  tungstenite::{
+    handshake::{client::generate_key, derive_accept_key},
+    protocol::{Role, WebSocketConfig},
+  },
+  WebSocketStream,
+};
 
 use crate::error::{Error, ErrorKind, Result};
 
@@ -23,47 +34,107 @@ use crate::error::{Error, ErrorKind, Result};
 /// a monerod response.
 const DEFAULT_RESPONSE_LIMIT: usize = 100 * 1024 * 1024;
 
+pub type WebSocket = WebSocketStream<reqwest::Upgraded>;
+
 #[derive(Clone)]
 pub struct Http {
   client: reqwest::Client,
   base: String,
+  /// What the client was built from, for the websocket's own client.
+  proxy: String,
+  ca_pem: Option<Arc<Vec<u8>>>,
 }
 
 impl Http {
   /// `base` is `http(s)://host:port` with no trailing slash. `proxy` is
   /// `host:port` of a SOCKS5 proxy, or empty.
   pub fn new(base: &str, proxy: &str, ca_pem: Option<&[u8]>) -> Result<Self> {
-    let mut builder = reqwest::Client::builder()
-      .use_rustls_tls()
-      .tls_built_in_root_certs(false)
-      .https_only(false)
-      .connect_timeout(Duration::from_secs(if proxy.is_empty() { 20 } else { 60 }))
-      .timeout(Duration::from_secs(180))
-      // No redirects: a server pointing the wallet elsewhere is not followed,
-      // which would otherwise carry the view key to a host the user never chose.
-      .redirect(reqwest::redirect::Policy::none())
-      .user_agent("");
-    if !proxy.is_empty() {
-      let proxy = reqwest::Proxy::all(format!("socks5h://{proxy}"))
-        .map_err(|e| Error::msg(format!("invalid proxy: {e}")))?;
-      builder = builder.proxy(proxy);
-    } else {
-      builder = builder.no_proxy();
-    }
-    if let Some(pem) = ca_pem {
-      let certs = reqwest::Certificate::from_pem_bundle(pem)
-        .map_err(|e| Error::msg(format!("CA bundle: {e}")))?;
-      if certs.is_empty() {
-        return Err(Error::msg("CA bundle holds no certificates"));
-      }
-      for cert in certs {
-        builder = builder.add_root_certificate(cert);
-      }
-    }
-    let client = builder.build().map_err(|e| Error::msg(format!("http client: {e}")))?;
-    Ok(Self { client, base: base.trim_end_matches('/').to_owned() })
+    Ok(Self {
+      client: client(proxy, ca_pem, false)?,
+      base: base.trim_end_matches('/').to_owned(),
+      proxy: proxy.to_owned(),
+      ca_pem: ca_pem.map(|pem| Arc::new(pem.to_vec())),
+    })
   }
 
+  /// Open a websocket at `route`, asking for `protocol`
+  /// (`Sec-WebSocket-Protocol`), with messages of at most `limit` bytes.
+  ///
+  /// A server that answers anything but the upgrade (an older server without
+  /// the route, or a proxy that passes no websockets) gives
+  /// [`ErrorKind::Status`] with its status.
+  pub async fn websocket(&self, route: &str, protocol: &str, limit: usize) -> Result<WebSocket> {
+    // HTTP/1.1 only: an upgrade cannot be made over HTTP/2, which ALPN might
+    // otherwise pick behind a proxy.
+    let client = client(&self.proxy, self.ca_pem.as_deref().map(Vec::as_slice), true)?;
+    let key = generate_key();
+    let response = client
+      .get(format!("{}/{}", self.base, route.trim_start_matches('/')))
+      .header(header::CONNECTION, "Upgrade")
+      .header(header::UPGRADE, "websocket")
+      .header(header::SEC_WEBSOCKET_VERSION, "13")
+      .header(header::SEC_WEBSOCKET_KEY, &key)
+      .header(header::SEC_WEBSOCKET_PROTOCOL, protocol)
+      .send()
+      .await
+      .map_err(describe)?;
+    let status = response.status().as_u16();
+    if status != 101 {
+      return Err(Error::new(
+        ErrorKind::Status(status),
+        format!("server answered HTTP {status} to /{route}"),
+      ));
+    }
+    let header = |name| response.headers().get(name).and_then(|v| v.to_str().ok());
+    if header(header::SEC_WEBSOCKET_ACCEPT) != Some(derive_accept_key(key.as_bytes()).as_str()) {
+      return Err(Error::msg(format!("server's websocket handshake for /{route} is invalid")));
+    }
+    if header(header::SEC_WEBSOCKET_PROTOCOL) != Some(protocol) {
+      return Err(Error::msg(format!("server did not agree to {protocol} on /{route}")));
+    }
+    let upgraded = response.upgrade().await.map_err(describe)?;
+    let config =
+      WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit));
+    Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await)
+  }
+}
+
+/// One client as every request here is made, HTTP/1.1 only for an upgrade.
+fn client(proxy: &str, ca_pem: Option<&[u8]>, http1_only: bool) -> Result<reqwest::Client> {
+  let mut builder = reqwest::Client::builder()
+    .use_rustls_tls()
+    .tls_built_in_root_certs(false)
+    .https_only(false)
+    .connect_timeout(Duration::from_secs(if proxy.is_empty() { 20 } else { 60 }))
+    .timeout(Duration::from_secs(180))
+    // No redirects: a server pointing the wallet elsewhere is not followed,
+    // which would otherwise carry the view key to a host the user never chose.
+    .redirect(reqwest::redirect::Policy::none())
+    .user_agent("");
+  if !proxy.is_empty() {
+    let proxy = reqwest::Proxy::all(format!("socks5h://{proxy}"))
+      .map_err(|e| Error::msg(format!("invalid proxy: {e}")))?;
+    builder = builder.proxy(proxy);
+  } else {
+    builder = builder.no_proxy();
+  }
+  if let Some(pem) = ca_pem {
+    let certs = reqwest::Certificate::from_pem_bundle(pem)
+      .map_err(|e| Error::msg(format!("CA bundle: {e}")))?;
+    if certs.is_empty() {
+      return Err(Error::msg("CA bundle holds no certificates"));
+    }
+    for cert in certs {
+      builder = builder.add_root_certificate(cert);
+    }
+  }
+  if http1_only {
+    builder = builder.http1_only();
+  }
+  builder.build().map_err(|e| Error::msg(format!("http client: {e}")))
+}
+
+impl Http {
   /// POST `body` to `route`, returning the status and at most `limit` bytes.
   pub async fn post(
     &self,

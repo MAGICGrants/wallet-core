@@ -366,6 +366,18 @@ impl WalletData {
     self.sent.values().any(|sent| !self.txs.get(&sent.hash).is_some_and(|tx| tx.height.is_some()))
   }
 
+  /// Whether [`Self::settle_sent`] would give up on a send that nothing lists
+  /// (not failed yet, with both its time and its blocks passed), if it knew
+  /// the pool. Light-wallet mode's feed starts afresh to find out.
+  pub fn sends_due_to_settle(&self, now: u64, chain_height: u64) -> bool {
+    self.sent.values().any(|sent| {
+      !sent.failed
+        && !self.txs.contains_key(&sent.hash)
+        && now >= sent.sent_at.saturating_add(FAILED_AFTER_SECS)
+        && chain_height >= sent.sent_height.saturating_add(FAILED_AFTER_BLOCKS)
+    })
+  }
+
   /// After a successful sync, decide which unmined sends are given up on, as
   /// wallet2's `process_unconfirmed_transfer` does. `pool` is the pool's
   /// transaction hashes, `None` when unknown (then only a conflicting spend on
