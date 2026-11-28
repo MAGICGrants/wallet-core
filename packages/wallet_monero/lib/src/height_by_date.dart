@@ -175,7 +175,13 @@ final _genesis = DateTime(2014, 4);
 ///    zero. Now clamped to 0.
 ///
 /// Both are present in Skylight and Spice.
-int getHeightByDate({required DateTime date}) {
+///
+/// [networkType] other than mainnet (0) uses [_testNetworkHeightByDate]: the
+/// table above is mainnet's, and a mainnet height on testnet lands far from
+/// the same date (above the tip, today), which would skip a new wallet's
+/// whole history.
+int getHeightByDate({required DateTime date, int networkType = 0}) {
+  if (networkType != 0) return _testNetworkHeightByDate(date, networkType);
   if (date.isBefore(_genesis)) return 0;
 
   final key = '${date.year}-${date.month}';
@@ -204,5 +210,19 @@ int getHeightByDate({required DateTime date}) {
     height = startHeight + (date.day - 1) * heightPerDay - heightPerDay;
   }
 
+  return height < 0 ? 0 : height;
+}
+
+/// Testnet and stagenet have no table: one observed `(height, time)` each, and
+/// two-minute blocks either side of it, less a day's worth of blocks so the
+/// estimate errs low (a low restore height costs scan time; a high one misses
+/// transactions). Both observed on 2026-11-25.
+int _testNetworkHeightByDate(DateTime date, int networkType) {
+  final (anchorHeight, anchorTime) = switch (networkType) {
+    1 => (3138371, DateTime.utc(2026, 11, 25, 18, 20)),
+    _ => (2258297, DateTime.utc(2026, 11, 25, 18, 0)),
+  };
+  const blocksPerDay = 720;
+  final height = anchorHeight + date.difference(anchorTime).inSeconds ~/ 120 - blocksPerDay;
   return height < 0 ? 0 : height;
 }

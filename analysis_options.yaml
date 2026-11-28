@@ -8,6 +8,7 @@ analyzer:
     # consuming apps empty and the native build would fail; cypherstack/tor,
     # which this workspace already depends on, vendors it for the same reason.
     - packages/wallet_openalias/cargokit/**
+    - packages/wallet_monero_oxide/cargokit/**
   language:
     strict-casts: true
     strict-raw-types: true

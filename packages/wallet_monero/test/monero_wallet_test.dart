@@ -10,8 +10,8 @@ import 'package:wallet_monero/wallet_monero.dart';
 ///
 /// Every group here covers a path that behaves differently in the two apps, and
 /// in each case Spice's behaviour is the broken one. Without the FFI seam none
-/// of this could be tested at all; each case would need a dylib, a wallet file
-/// and often a network.
+/// of this could be tested at all; each case would need the native library, a
+/// wallet file and often a network.
 const _polyseed = 'aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp'; // 16 words
 const _legacy25 =
     'sequence atlas unveil summon pebbles tuesday beer rudely snake rockets '
@@ -112,12 +112,13 @@ void main() {
     });
 
     test('polls connected status every second, not on the 15s base throttle', () {
-      // Wallet_connected is a local read, so it can be checked on the fast
-      // cadence; the base throttle exists for coins whose probe is networked.
+      // In LWS mode the backend's `connected` is a local read with no scan to
+      // wait for, so it can be checked on the fast cadence; the base throttle
+      // exists for coins whose probe is networked.
       expect(wallet.connectivityCheckInterval, const Duration(seconds: 1));
     });
 
-    test('validation asks monero_c rather than guessing from the shape', () {
+    test('validation asks the backend rather than guessing from the shape', () {
       expect(wallet.isAddressValid('4${'A' * 94}'), isFalse, reason: 'standard shape only');
       expect(wallet.isAddressValid('8${'A' * 94}'), isFalse, reason: 'subaddress shape only');
       expect(wallet.isAddressValid('4${'A' * 105}'), isFalse, reason: 'integrated shape only');
@@ -127,9 +128,9 @@ void main() {
       }, reason: 'checked against mainnet, the network the wallet is built for');
     });
 
-    test('only the two lengths of a Monero address reach monero_c', () {
+    test('only the two lengths of a Monero address reach the backend', () {
       // 95 for a standard address or a subaddress, 106 for an integrated one.
-      // The leading character is monero_c's to judge, by network.
+      // The leading character is the backend's to judge, by network.
       backend.addressValidator = (address, networkType) => true;
       backend.addressValidCalls.clear();
       for (final length in [1, 94, 96, 105, 107]) {
@@ -140,8 +141,8 @@ void main() {
       expect(wallet.isAddressValid('4${'A' * 105}'), isTrue);
     });
 
-    test('a character outside base58 is refused before monero_c sees it', () {
-      // monero_c reads a NUL-terminated copy, so it would judge only what comes
+    test('a character outside base58 is refused before the backend sees it', () {
+      // A backend that reads a NUL-terminated copy would judge only what comes
       // before a U+0000, while the confirm sheet shows the whole string. Every
       // case here has a Monero address's length, so only the alphabet stops it.
       backend.addressValidator = (address, networkType) => true;
@@ -185,6 +186,8 @@ void main() {
     });
 
     test('each mode asks for its own manager factory', () async {
+      // Both modes have a wallet, so no check reaches the other mode's.
+      backend.existingWalletPaths.addAll([await pathFor('lws'), await pathFor('node')]);
       connect();
       await wallet.hasExistingWallet();
       expect(backend.managersRequested.last, MoneroManagerKind.lws);
@@ -196,30 +199,44 @@ void main() {
   });
 
   group('mode/file mismatch recovery', () {
-    test('adopts the mode that actually has a wallet file', () async {
-      // The scenario: persisted mode says LWS, but only a node file exists;
+    test('adopts the mode that actually has a wallet', () async {
+      // The scenario: persisted mode says LWS, but only a node wallet exists;
       // an LWS↔node switch interrupted before the new file was written.
       // Spice reports "no wallet" and sends the user through onboarding on top
       // of an existing wallet.
       connect();
-      await File(await pathFor('node')).writeAsString('wallet');
+      backend.existingWalletPaths.add(await pathFor('node'));
 
       expect(await wallet.hasExistingWallet(), isTrue);
-      expect(wallet.connectionType, 'node', reason: 'switched to the mode with a file');
+      expect(wallet.connectionType, 'node', reason: 'switched to the mode with a wallet');
     });
 
-    test('recognises a node wallet by its .keys file alone', () async {
-      // wallet2 writes `<path>` plus `<path>.keys`; a partial write can leave
-      // only the latter.
+    test("asks the other mode's manager, as it asks this mode's", () async {
       connect();
-      await File('${await pathFor('node')}.keys').writeAsString('keys');
-      expect(await wallet.hasExistingWallet(), isTrue);
-      expect(wallet.connectionType, 'node');
+      backend.existingWalletPaths.add(await pathFor('node'));
+
+      await wallet.hasExistingWallet();
+
+      expect(backend.managersRequested, [MoneroManagerKind.lws, MoneroManagerKind.node]);
+      expect(backend.countOf('walletExists'), 2);
+    });
+
+    test('a file the backend does not take for a wallet is no reason to switch', () async {
+      // What is a wallet is the backend's to say. Files of the other mode's
+      // names that it cannot open (another backend's, say) would switch the
+      // mode only for the open to fail.
+      connect();
+      final nodePath = await pathFor('node');
+      await File(nodePath).writeAsString('not a wallet this backend opens');
+      await File('$nodePath.keys').writeAsString('keys');
+
+      expect(await wallet.hasExistingWallet(), isFalse);
+      expect(wallet.connectionType, 'lws', reason: 'nothing the backend could open');
     });
 
     test('persists the adopted type, not just in memory', () async {
       connect();
-      await File(await pathFor('node')).writeAsString('wallet');
+      backend.existingWalletPaths.add(await pathFor('node'));
       await wallet.hasExistingWallet();
 
       expect(
@@ -229,16 +246,15 @@ void main() {
       );
     });
 
-    test('reports no wallet when neither mode has a file', () async {
+    test('reports no wallet when neither mode has one', () async {
       connect();
       expect(await wallet.hasExistingWallet(), isFalse);
       expect(wallet.connectionType, 'lws', reason: 'nothing to adopt');
     });
 
-    test('does not switch when the current mode already has a file', () async {
+    test('does not switch when the current mode already has a wallet', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
-      await File(await pathFor('node')).writeAsString('wallet');
+      backend.existingWalletPaths.addAll([await pathFor('lws'), await pathFor('node')]);
 
       expect(await wallet.hasExistingWallet(), isTrue);
       expect(wallet.connectionType, 'lws', reason: 'current mode wins');
@@ -319,10 +335,9 @@ void main() {
     });
 
     test('a new wallet does not scan from genesis', () async {
-      // `WalletManagerImpl::recoveryWallet` applies the height it is given only
-      // `if (restoreHeight > 0)`, so a 0 left wallet2's default in place and a
-      // freshly created bip39 wallet scanned from April 2014; hours of work
-      // for a wallet that cannot own anything older than this minute.
+      // A restore height of 0 scans from the genesis block, so a freshly
+      // created bip39 wallet handed 0 would scan from April 2014; hours of
+      // work for a wallet that cannot own anything older than this minute.
       connect();
       await wallet.restoreFromSeed(
         seed: const Bip39Seed(_bip39),
@@ -374,11 +389,11 @@ void main() {
     });
   });
 
-  group('wallet2 polyseed height fix', () {
+  group('polyseed restore height in node mode', () {
     test('node mode re-applies the height after a polyseed restore', () async {
-      // wallet2's polyseed factory derives the scan start from the seed birthday
-      // and DROPS the height it was handed. Without this the restore is
-      // silently empty.
+      // A backend's polyseed factory may derive the scan start from the seed
+      // birthday and DROP the height it was handed, as wallet2's does. Without
+      // this the restore is silently empty.
       connect(type: 'node');
       await wallet.restoreFromSeed(
         seed: const PolyseedSeed(_polyseed),
@@ -388,7 +403,7 @@ void main() {
       expect(backend.setRefreshHeights, contains(3000000));
     });
 
-    test('LWS mode does not — LWSF honours the height already', () async {
+    test('LWS mode does not re-apply it', () async {
       connect();
       await wallet.restoreFromSeed(
         seed: const PolyseedSeed(_polyseed),
@@ -411,8 +426,8 @@ void main() {
 
   group('"file already exists" retry', () {
     test('clears the mode files and retries once', () async {
-      // wallet2 refuses to recover onto an existing file, which surfaces as an
-      // unexplained failure the user cannot escape. Spice has no recovery.
+      // The backend refuses to restore onto an existing file, which surfaces as
+      // an unexplained failure the user cannot escape. Spice has no recovery.
       connect();
       final path = await pathFor('lws');
       await File(path).writeAsString('stale');
@@ -485,10 +500,11 @@ void main() {
     });
 
     test('a bare non-zero status with no message is not fatal on cold start', () async {
-      // First restore on a fresh install: monero_c reports a non-zero status but
-      // leaves errorString empty, yet writes the file. Treating that as fatal is
-      // the "unknown error on the first tap, works on the second" bug; an empty
-      // message is never a real failure, so restore must complete.
+      // A non-zero status with an empty errorString, the file written (wallet2's
+      // C wrapper reports this on the first restore of a fresh install).
+      // Treating that as fatal is the "unknown error on the first tap, works on
+      // the second" bug; an empty message is never a real failure, so restore
+      // must complete.
       connect();
       backend.queuedRestoreStatuses.add(1);
       await wallet.restoreFromSeed(
@@ -533,10 +549,11 @@ void main() {
   });
 
   group('an LWS wallet a failed save left behind', () {
-    // lwsf saves to `<path>.new` and renames it over the wallet file. Builds
-    // before the lwsf fix load a `.new` first and stop when it fails to
-    // decrypt, so one cut short by a full disk left the wallet unopenable
-    // with a good file right beside it. The fake answers as those builds do.
+    // A backend may save to `<path>.new` and rename it over the wallet file,
+    // as lwsf does. lwsf builds before its fix load a `.new` first and stop
+    // when it fails to decrypt, so one cut short by a full disk leaves the
+    // wallet unopenable with a good file right beside it. The fake answers as
+    // those builds do.
     const decryptFailed = 'Unable to decrypt file (likely bad password)';
     late String path;
     late File pending;
@@ -594,11 +611,11 @@ void main() {
       expect(pending.readAsStringSync(), 'half a save');
     });
 
-    test('node mode is not touched: wallet2 has no .new', () async {
+    test('node mode is not touched: the pass-over is for LWS files', () async {
       connect(type: 'node');
       final nodePath = await pathFor('node');
       backend.existingWalletPaths.add(nodePath);
-      await File('$nodePath.new').writeAsString('not wallet2');
+      await File('$nodePath.new').writeAsString('not a save of this wallet');
       backend.openError = (_, _) => decryptFailed;
 
       await expectLater(
@@ -620,7 +637,7 @@ void main() {
       expect(
         pending.existsSync(),
         isFalse,
-        reason: 'old lwsf would rename it over the rebuilt file',
+        reason: 'an lwsf build before its fix would rename it over the rebuilt file',
       );
       expect(File(nodePath).existsSync(), isTrue);
       expect(File('$nodePath.keys').existsSync(), isTrue);
@@ -687,7 +704,7 @@ void main() {
     });
   });
 
-  group('fee estimation — needs the pinned monero_c fork', () {
+  group('fee estimation', () {
     test('returns the estimate', () async {
       connect();
       backend.existingWalletPaths.add(await pathFor('lws'));
@@ -700,7 +717,7 @@ void main() {
       );
     });
 
-    test('a zero estimate is null, never a real fee', () async {
+    test('no estimate is null, never a fee of zero', () async {
       connect();
       backend.existingWalletPaths.add(await pathFor('lws'));
       await wallet.openExisting(password: 'pw');
@@ -724,9 +741,10 @@ void main() {
     });
 
     group('a missing estimate is recorded', () {
-      // Nothing above this layer can tell "no estimate" from a zero fee: the C
-      // wrapper returns 0 from its own `catch (...)`, and the send screen shows
-      // a bare dash for both. These lines are the only trace either leaves.
+      // Nothing above this layer can tell "no estimate" from "the estimate
+      // failed": the send screen shows a bare dash for both. These lines are
+      // the only trace either leaves, and the backend's reason is in the
+      // second.
       late MemoryLogSink logs;
 
       setUp(() {
@@ -756,17 +774,20 @@ void main() {
         expect(written, contains('daemon='));
       });
 
-      test('a throw is distinguishable from an empty estimate', () async {
+      test('a failed estimate logs the reason, and is still no estimate', () async {
         connect();
         backend.existingWalletPaths.add(await pathFor('lws'));
         await wallet.openExisting(password: 'pw');
 
-        backend.feeEstimateError = StateError('ffi blew up');
+        // How a backend reports an estimate it could not make: it throws, the
+        // reason in the error.
+        backend.feeEstimateError = Exception('no unlocked outputs to pay from');
         expect(await wallet.estimateFee('4${'A' * 94}', BigInt.one), isNull);
 
         final written = await logged();
         expect(written, contains('estimateFee threw'));
-        expect(written, contains('ffi blew up'));
+        expect(written, contains('no unlocked outputs to pay from'));
+        expect(written, contains('priority 0'), reason: 'with the state that decides it');
         expect(written, isNot(contains('estimateFee: none')));
       });
 
@@ -793,15 +814,16 @@ void main() {
 
   group('sweeps and churns carry the fee', () {
     // Two shapes, and the fee is the whole subject of both. A **sweep** has one
-    // destination and no change, so the amount is whatever is left after the fee
-    //; monero_c decides that, and the flag is the only thing that tells it to.
+    // destination and no change, so the amount is whatever is left after the
+    // fee; the backend decides that, and the flag is the only thing that tells
+    // it to.
     // A **churn** sends back to the wallet's own address, so the fee is the only
     // value that actually leaves.
     //
     // What is testable at this tier is our side of the seam: that the flag and
-    // the destination reach monero_c, and that the fee it computed comes back out
-    // of `createTx` rather than being dropped or zeroed. What monero_c does with
-    // the flag needs a real library to exercise.
+    // the destination reach the backend, and that the fee it computed comes
+    // back out of `createTx` rather than being dropped or zeroed. What the
+    // backend does with the flag is tested with the backend.
     final theirs = '4${'A' * 94}';
 
     Future<void> openWallet() async {
@@ -810,9 +832,9 @@ void main() {
       await wallet.openExisting(password: 'pw');
     }
 
-    test('a sweep asks monero_c to sweep, and returns the fee it worked out', () async {
+    test('a sweep asks the backend to sweep, and returns the fee it worked out', () async {
       await openWallet();
-      // What monero_c came back with: everything less its own fee.
+      // What the backend came back with: everything less its own fee.
       backend.pendingAmount = BigInt.from(1999670000000);
       backend.pendingFee = BigInt.from(330000000);
 
@@ -823,7 +845,7 @@ void main() {
       expect(request.destinations, [theirs]);
       expect(request.mixinCount, MoneroConsts.mixinCount);
 
-      expect(tx.feeBaseUnits, BigInt.from(330000000), reason: "monero_c's fee, not zero");
+      expect(tx.feeBaseUnits, BigInt.from(330000000), reason: "the backend's fee, not zero");
       expect(tx.amountBaseUnits, BigInt.from(1999670000000));
     });
 
@@ -840,7 +862,7 @@ void main() {
       final tx = await wallet.createTx(ours, BigInt.zero, true);
 
       // Paying ourselves changes nothing about how the transaction is built: the
-      // fee is still monero_c's, and the destination is still passed through
+      // fee is still the backend's, and the destination is still passed through
       // rather than being recognised as our own and handled some other way.
       expect(backend.createTransactionRequests.single.isSweepAll, isTrue);
       expect(backend.createTransactionRequests.single.destinations, [ours]);
@@ -863,7 +885,8 @@ void main() {
   group('a failed build says why it failed, where it can tell', () {
     // A payment link can open the app straight onto a filled-in Send form, and
     // Send pressed before the wallet reaches its server failed as "Unknown
-    // error." (Skylight issue 202). LWSF's own text for it says nothing to a user.
+    // error." (Skylight issue 202). The backend's own text for it says nothing
+    // to a user.
     final theirs = '4${'A' * 94}';
 
     Future<void> openWallet() async {
@@ -1012,9 +1035,10 @@ void main() {
       );
     });
 
-    // The strings below are LWSF's (MAGICGrants/lwsf, pending_transaction.cpp).
-    // monero-lws answers a daemon rejection with HTTP 422 and the reason, which
-    // LWSF words like wallet2's node-mode "... rejected by daemon ...".
+    // The strings below are how a light-wallet backend may word a broadcast:
+    // lwsf's (MAGICGrants/lwsf, pending_transaction.cpp). monero-lws answers a
+    // daemon rejection with HTTP 422 and the reason, which lwsf words like
+    // wallet2's node-mode "... rejected by daemon ...".
     test('an LWS daemon rejection keeps its reason, like node mode', () async {
       final tx = await pending();
       backend.commitResult = false;
@@ -1027,15 +1051,15 @@ void main() {
       );
     });
 
-    for (final lwsfError in [
+    for (final lwsError in [
       'HTTP error code 500', // monero-lws before the 422 reply: no reason given
       'HTTP error code 422', // a 422 without the expected body
       'Sent 1 of 2 transactions before an error', // part of the send went out
     ]) {
-      test('LWSF "$lwsfError" stays unknown', () async {
+      test('an LWS broadcast "$lwsError" stays unknown', () async {
         final tx = await pending();
         backend.commitResult = false;
-        backend.pendingError = lwsfError;
+        backend.pendingError = lwsError;
         await expectLater(
           wallet.commitTx(tx, '4${'A' * 94}'),
           throwsA(
@@ -1151,9 +1175,10 @@ void main() {
     test('a wallet that is not open reports false instead of calling into native', () async {
       connect();
 
-      // Spice's guard, and the reason this row is P. `Wallet_store` on a null
-      // pointer is a segfault, and the refresh cycle calls store() on every
-      // tick, including the ticks before a wallet has finished opening.
+      // Spice's guard, and the reason this row is P. A backend need not survive
+      // a store with no wallet (a C backend's store on a null handle can
+      // crash the process), and the refresh cycle calls store() on every tick,
+      // including the ticks before a wallet has finished opening.
       expect(await wallet.store(), isFalse);
       expect(backend.called('store'), isFalse);
     });
@@ -1167,6 +1192,7 @@ void main() {
       String paymentId = '',
       int confirmations = 10,
       String subaddrIndex = '0',
+      bool isFailed = false,
     }) => NativeTxInfo(
       direction: txDirectionIncoming,
       hash: hash,
@@ -1178,7 +1204,7 @@ void main() {
       subaddrAccount: 0,
       subaddrIndex: subaddrIndex,
       isPending: false,
-      isFailed: false,
+      isFailed: isFailed,
       paymentId: paymentId,
       txKey: txKey,
     );
@@ -1188,6 +1214,18 @@ void main() {
       backend.existingWalletPaths.add(await pathFor('lws'));
       await wallet.openExisting(password: 'pw');
     }
+
+    test('a send the backend gave up on reads as failed', () async {
+      backend.transactions = [
+        info(hash: 'given-up', timestamp: 2000, confirmations: 0, isFailed: true),
+        info(hash: 'fine', timestamp: 1000),
+      ];
+      await openWallet();
+      await wallet.refreshTxHistory();
+
+      final status = {for (final t in wallet.readTxHistory()) t.hash: t.status};
+      expect(status, {'given-up': TxStatus.failed, 'fine': TxStatus.ok});
+    });
 
     test('newest first — the pending check reads position zero', () async {
       backend.transactions = [
@@ -1199,8 +1237,8 @@ void main() {
       await wallet.refreshTxHistory();
 
       // `loadTxHistory` decides "is anything still pending?" from
-      // `history.first`. Read in wallet2's order that is whichever transaction
-      // wallet2 happened to store first, and the answer is meaningless.
+      // `history.first`. Read in the backend's order that is whichever
+      // transaction it happened to store first, and the answer is meaningless.
       expect(wallet.readTxHistory().map((t) => t.hash), ['newest', 'middle', 'oldest']);
     });
 
@@ -1239,7 +1277,7 @@ void main() {
       await openWallet();
       await wallet.refreshTxHistory();
 
-      // wallet2 stores a key only for transactions it signed. Empty is the
+      // The backend keeps a key only for transactions it signed. Empty is the
       // honest answer, not an error.
       expect(wallet.readTxHistory().single.key, isEmpty);
     });
@@ -1253,8 +1291,9 @@ void main() {
     });
 
     group('a transaction not yet in a block', () {
-      // LWSF's TransactionInfo::timestamp() when it has no block time:
-      // time_t's largest value, or its smallest for a failed transaction.
+      // A backend's placeholder for no block time, lwsf's
+      // (`TransactionInfo::timestamp()`): time_t's largest value, or its
+      // smallest for a failed transaction.
       const noTime = 9223372036854775807;
       const noTimeFailed = -9223372036854775808;
       int nowSec() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -1293,8 +1332,9 @@ void main() {
       });
 
       test('keeps its time until mined, then takes the block time', () async {
-        // LWSF records the send time when it builds the transaction; the
-        // server's first sync replaces it with the placeholder.
+        // The backend reports the send time it recorded when it built the
+        // transaction; in lwsf the server's first sync replaces it with the
+        // placeholder.
         final sentAt = nowSec() - 90;
         backend.transactions = [send(timestamp: sentAt)];
         await openWallet();
@@ -1356,9 +1396,9 @@ void main() {
     });
 
     test('an outgoing send from another device has no destination to report', () async {
-      // wallet2 and LWSF both record destinations when they build the
-      // transaction and cannot recover them from the chain, so a send made on a
-      // different device with the same seed comes back with none.
+      // The backend records destinations when it builds the transaction and
+      // cannot recover them from the chain, so a send made on a different
+      // device with the same seed comes back with none.
       backend.transactions = [
         NativeTxInfo(
           direction: txDirectionOutgoing,
@@ -1382,7 +1422,7 @@ void main() {
       expect(wallet.readTxHistory().single.recipients, isEmpty);
     });
 
-    test('a swept send records the fee monero_c charged for it', () async {
+    test('a swept send records the fee the backend charged for it', () async {
       backend.transactions = [
         NativeTxInfo(
           direction: txDirectionOutgoing,
@@ -1412,8 +1452,9 @@ void main() {
     });
 
     test('a churn between accounts keeps the fee on the half that paid it', () async {
-      // Which churns produce two entries is decided in `wallet2.cpp`, and it is
-      // narrower than "a send to ourselves":
+      // A backend decides which churns produce two entries; wallet2's rule
+      // (`wallet2.cpp`), which these entries follow, is narrower than "a send
+      // to ourselves":
       //
       //  - **Same account.** Received outputs whose account matches the spending
       //    account are removed from the received funds ("remove change sent to
@@ -1554,7 +1595,7 @@ void main() {
       // Not "we could not find the fee"; a coinbase transaction has none to
       // find, and netting one off a mining payout would understate every reward.
       expect(tx.feeBaseUnits, BigInt.zero);
-      expect(tx.key, isEmpty, reason: 'wallet2 has no key for a block it did not sign');
+      expect(tx.key, isEmpty, reason: 'the backend has no key for a block it did not sign');
       // The primary address, which is the only thing a coinbase output can pay.
       // Reported as the recipient: an incoming transaction has no destination
       // recorded, so the receiving subaddress is what there is to show.
@@ -1572,7 +1613,7 @@ void main() {
       // fifty blocks during which it cannot be spent.
       //
       // That is safe only because nothing infers spendability from it. The
-      // unlocked balance is the authority, monero_c applies the 60-block window
+      // unlocked balance is the authority, the backend applies the 60-block window
       // when it computes that, and the two numbers are asserted here as the
       // separate things they are. Wire a send limit to `isTxConfirmed` and a
       // miner's wallet will offer to spend a payout the daemon will reject.
@@ -1764,7 +1805,8 @@ void main() {
 
   group('connect is skipped on a mode mismatch', () {
     test('does not call init when the open wallet is the wrong kind', () async {
-      // Calling Wallet_init with a mismatched lightWallet flag aborts.
+      // An init with the other mode's lightWallet flag fails (wallet2 aborts on
+      // it).
       connect();
       backend.existingWalletPaths.add(await pathFor('lws'));
       await wallet.openExisting(password: 'pw');
@@ -1805,6 +1847,70 @@ void main() {
     for (final p in [lws, '$lws.keys', node, '$node.keys', '$node.address.txt']) {
       expect(File(p).existsSync(), isFalse, reason: p);
     }
+  });
+
+  group('the files swept are the ones the backend names', () {
+    // A backend of another layout: a temporary save beside the wallet file and
+    // beside its background copy, and no keys file.
+    List<String> layout(String path) => [
+      path,
+      '$path.tmp',
+      '$path.background',
+      '$path.background.tmp',
+    ];
+
+    late String lws;
+    late String node;
+
+    setUp(() async {
+      backend.walletFilesFor = layout;
+      connect();
+      lws = await pathFor('lws');
+      node = await pathFor('node');
+      for (final p in [...layout(lws), ...layout(node), '$lws.keys', '$node.keys']) {
+        await File(p).writeAsString('x');
+      }
+    });
+
+    test('deleting the wallet removes every one in both modes, and nothing else', () async {
+      await wallet.deleteFiles();
+
+      for (final p in [...layout(lws), ...layout(node)]) {
+        expect(File(p).existsSync(), isFalse, reason: p);
+      }
+      expect(File('$lws.keys').existsSync(), isTrue, reason: 'not a name this backend gave');
+      expect(File('$node.keys').existsSync(), isTrue, reason: 'not a name this backend gave');
+    });
+
+    test("a corrupt-file rebuild clears this mode's and keeps the other's", () async {
+      await wallet.deleteCorruptFiles();
+
+      for (final p in layout(lws)) {
+        expect(File(p).existsSync(), isFalse, reason: p);
+      }
+      for (final p in layout(node)) {
+        expect(File(p).existsSync(), isTrue, reason: p);
+      }
+    });
+
+    test("in LWS mode only the node wallet's background copy goes", () async {
+      backend.existingWalletPaths.add(lws);
+      await wallet.openExisting(password: 'pw');
+
+      expect(File('$node.background').existsSync(), isFalse);
+      expect(File('$node.background.tmp').existsSync(), isFalse);
+      expect(File(node).existsSync(), isTrue);
+      expect(File('$node.tmp').existsSync(), isTrue);
+    });
+
+    test("the password files are both modes', less the background copy's", () async {
+      final paths = await wallet.walletPasswordFilePaths();
+
+      expect(paths, containsAll([lws, '$lws.tmp', node, '$node.tmp']));
+      expect(paths, isNot(contains('$lws.background')));
+      expect(paths, isNot(contains('$node.background.tmp')));
+      expect(paths, isNot(contains('$lws.keys')));
+    });
   });
 
   test(

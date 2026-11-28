@@ -1,21 +1,26 @@
 /// The FFI seam.
 ///
-/// `MoneroWallet` talks to monero_c only through this interface. That is the
-/// single change that makes the Monero layer testable: with the real
-/// implementation every method needs a dylib, a wallet file on disk and often a
-/// network, so the paths that have actually caused bugs; a mode/file mismatch,
-/// a restore onto an existing file, a double open; could only be exercised by
-/// hand.
+/// `MoneroWallet` reaches the native wallet library only through this
+/// interface. That is the single change that makes the Monero layer testable:
+/// with a real implementation every method needs the native library, a wallet
+/// file on disk and often a network, so the paths that have actually caused
+/// bugs (a mode/file mismatch, a restore onto an existing file, a double open)
+/// could only be exercised by hand.
 ///
-/// Two implementations: [FfiMoneroBackend] (the real calls) and
-/// `FakeMoneroBackend` (scriptable, records calls, can be told to fail with a
-/// specific `errorString`).
+/// Two implementations: `OxideMoneroBackend` in wallet_monero_oxide (the real
+/// calls, on monero-oxide) and `FakeMoneroBackend` (scriptable, records calls,
+/// can be told to fail with a specific `errorString`).
+///
+/// Much of the contract is wallet2's, and the oxide backend keeps it where
+/// `MoneroWallet` relies on it: the error wording it matches on ("file already
+/// exists", "Failed polyseed decode", "double spend", ...), the shape of
+/// background sync, and the `<wallet>.background` name.
 library;
 
 /// Opaque handle to a native object.
 ///
-/// Carries the FFI address for the real backend and a synthetic id for the
-/// fake, so nothing above this layer ever sees a `Pointer`.
+/// Carries the id the native side hands out for the real backend and a
+/// synthetic one for the fake, so nothing above this layer holds native state.
 class NativeHandle {
   const NativeHandle(this.id);
 
@@ -31,7 +36,7 @@ class NativeHandle {
   String toString() => 'NativeHandle($id)';
 }
 
-/// One transaction as monero_c reports it, before it becomes a `TxDetails`.
+/// One transaction as the backend reports it, before it becomes a `TxDetails`.
 class NativeTxInfo {
   const NativeTxInfo({
     required this.direction,
@@ -65,11 +70,11 @@ class NativeTxInfo {
 
   /// Where an outgoing transaction paid, as `(address, piconero)` pairs.
   ///
-  /// Recorded only for transactions this wallet sent itself: both wallet2 and
-  /// LWSF write the destinations when they build the transaction, and neither
-  /// can recover them from the chain afterwards. So this is empty for an
-  /// incoming transaction, and for an outgoing one that was sent from another
-  /// device on the same seed.
+  /// Recorded only for transactions this wallet sent itself: the backend writes
+  /// the destinations down when it builds the transaction, and cannot recover
+  /// them from the chain afterwards. So this is empty for an incoming
+  /// transaction, and for an outgoing one that was sent from another device on
+  /// the same seed.
   final List<({String address, BigInt amount})> destinations;
   final bool isPending;
   final bool isFailed;
@@ -77,7 +82,7 @@ class NativeTxInfo {
 
   /// Monero transaction secret key, for the sender to prove the payment to a
   /// third party. Empty for incoming transactions and for any this wallet did
-  /// not create; wallet2 only stores the key for transactions it signed.
+  /// not create; the backend keeps the key only for transactions it signed.
   ///
   /// **Not the payment ID.** Both apps put this in `TxDetails.key` and Skylight
   /// shows it on the transaction screen for the user to copy; the relocation
@@ -101,30 +106,28 @@ class NativeWalletStats {
   final BigInt unlockedBalance;
 }
 
-/// Which manager factory built a wallet.
+/// Which mode a manager opens and makes wallets for: a light-wallet server or
+/// a full node.
 ///
-/// LWS uses the LWSF manager, a full node uses wallet2. A wallet object is
-/// bound to the factory that made it, which is why switching modes needs a
-/// re-open rather than just a new address.
+/// A wallet object is bound to the mode of the manager that made it (its scan
+/// state is that mode's, and [MoneroBackend.init] with the other mode's flag
+/// fails), which is why switching modes needs a re-open rather than just a new
+/// address.
 enum MoneroManagerKind { lws, node }
 
-/// monero_c's `BackgroundSyncType`.
-///
-/// Wrapped in an enum because the C header's third constant is missing the
-/// `Wallet` prefix the other two have; it is `BackgroundSync_CustomPassword`,
-/// not `WalletBackgroundSync_CustomPassword`; so the inconsistency stops here
-/// rather than being repeated at every call site.
+/// wallet2's `BackgroundSyncType`, values included, which the backend keeps.
 enum MoneroBackgroundSyncType {
   off(0),
 
-  /// The background cache is encrypted with the wallet password. **Not used
-  /// here**: sharing the password is the whole thing this feature exists to
-  /// avoid, and it is what LWSF hardcodes (`lwsf/src/wallet.h`) whether or not
-  /// anything was set up.
+  /// The background cache is encrypted with the wallet password. **Never set
+  /// up here**: sharing the password is the whole thing this feature exists to
+  /// avoid. A backend may still report it for a wallet whose mode has no
+  /// background sync (lwsf reports it for every LWS wallet, whether or not
+  /// anything was set up).
   reusePassword(1),
 
-  /// The background cache gets its own password, and its own keys file with no
-  /// spend key in it at all. This is the one we use.
+  /// The background copy gets its own password, and holds no spend key at all.
+  /// This is the one we use.
   customPassword(2);
 
   const MoneroBackgroundSyncType(this.value);
@@ -142,7 +145,16 @@ abstract class MoneroBackend {
 
   Future<NativeHandle> getWalletManager(MoneroManagerKind kind);
 
+  /// Whether [path] holds a wallet, by the backend's own rule: a file there in
+  /// its format, not merely a file of that name.
   Future<bool> walletExists(NativeHandle manager, String path);
+
+  /// Every file the backend may keep for the wallet at [path], background copy
+  /// ([setupBackgroundSync]) included, as paths whether or not they exist:
+  /// what has to go for nothing of the wallet to be left behind.
+  ///
+  /// Synchronous and pure: it names files and reads none.
+  List<String> walletFiles(String path);
 
   bool addressValid(String address, int networkType);
 
@@ -161,8 +173,8 @@ abstract class MoneroBackend {
   /// to one.
   ///
   /// [networkType] defaults to mainnet, which is what the apps ship. It is
-  /// parameterised so the Monero test wallets can be built on stagenet from
-  /// seeds committed in the clear, matching the polyseed factory below.
+  /// parameterised so a test wallet can be built on stagenet from a seed
+  /// committed in the clear, matching the polyseed factory below.
   Future<NativeHandle> recoveryWallet(
     NativeHandle manager, {
     required String mnemonic,
@@ -176,9 +188,9 @@ abstract class MoneroBackend {
   /// The polyseed factory; the path that makes a polyseed restore possible.
   ///
   /// [newWallet] is the most dangerous flag in this layer: it tells the backend
-  /// the seed has no history, so both backends skip the rescan. Set it for a
-  /// seed that *does* have history and the wallet comes up permanently empty,
-  /// with no error.
+  /// the seed has no history, so the backend skips the rescan and ignores
+  /// [restoreHeight]. Set it for a seed that *does* have history and the
+  /// wallet comes up permanently empty, with no error.
   Future<NativeHandle> createWalletFromPolyseed(
     NativeHandle manager, {
     required String mnemonic,
@@ -207,7 +219,7 @@ abstract class MoneroBackend {
   });
 
   /// Whether the wallet reached the server (for LWS: logged in). When false,
-  /// [walletErrorString] gives the reason, if the library recorded one.
+  /// [walletErrorString] gives the reason, if the backend recorded one.
   Future<bool> connectToDaemon(NativeHandle wallet);
   Future<int> connected(NativeHandle wallet);
   Future<bool> synchronized(NativeHandle wallet);
@@ -219,7 +231,7 @@ abstract class MoneroBackend {
   ///
   /// These four are read together on every refresh cycle and two of them on
   /// every fast poll. Individually they are four `Isolate.run` spawns for four
-  /// local wallet2 reads; the reads are the cheap part.
+  /// local reads; the reads are the cheap part.
   ///
   /// Deliberately excludes the daemon height, which is the one figure here that
   /// can cost a network round trip; see [daemonBlockChainHeight].
@@ -227,25 +239,26 @@ abstract class MoneroBackend {
 
   // ----- Background sync (node mode only) -----
 
-  /// Writes the view-only background wallet beside the main one.
+  /// Writes the view-only background copy beside the main wallet.
   ///
-  /// With [MoneroBackgroundSyncType.customPassword] this creates
-  /// `<path>.background` and `<path>.background.keys`, the latter holding the
-  /// account with `forget_spend_key()` applied; **no spend key at all**, not
-  /// an encrypted one, and records the derived background key inside the main
-  /// keys file so the main wallet can keep the cache up to date.
+  /// With [MoneroBackgroundSyncType.customPassword] this writes
+  /// `<path>.background` (wallet2's name for it, which the backend keeps),
+  /// encrypted under [backgroundCachePassword] and holding the view key, the
+  /// public spend key and **no spend key at all**, not an encrypted one. The
+  /// main wallet records the copy's key, so every [store] keeps the copy up to
+  /// date. [MoneroBackgroundSyncType.off] deletes the copy and that record.
   ///
   /// Three things about it are traps:
   ///
-  /// - It throws if [walletPassword] equals [backgroundCachePassword].
-  /// - It is **not idempotent** for `customPassword`: wallet2 short-circuits a
-  ///   no-change call for the other two types and never for this one, so
-  ///   calling it again deletes and rewrites both files and resets the
-  ///   background cache, discarding whatever it had scanned. Check
-  ///   [getBackgroundSyncType] first.
-  /// - It must never be called in LWS mode. LWSF hardcodes a
-  ///   `ReusePassword` answer and implements none of this, so the call would
-  ///   quietly do nothing while implying a protection that is not there.
+  /// - It fails (false, the reason in [walletErrorString]) if [walletPassword]
+  ///   equals [backgroundCachePassword].
+  /// - It is **not idempotent** for `customPassword`. As with wallet2, which
+  ///   short-circuits a no-change call for the other two types and never for
+  ///   this one, calling it again replaces the copy, discarding whatever it
+  ///   had scanned. Check [getBackgroundSyncType] first.
+  /// - It must never be called in LWS mode, which has no background sync: a
+  ///   backend may answer there without doing anything (lwsf does), implying a
+  ///   protection that is not there.
   Future<bool> setupBackgroundSync(
     NativeHandle wallet, {
     required MoneroBackgroundSyncType type,
@@ -253,14 +266,10 @@ abstract class MoneroBackend {
     required String backgroundCachePassword,
   });
 
-  /// What [setupBackgroundSync] last configured, read back off the keys file.
-  ///
-  /// Also stands in for `Wallet_isBackgroundSyncing`, whose Dart binding exists
-  /// but whose symbol the built library does not export; calling that one
-  /// fails at symbol lookup.
+  /// What [setupBackgroundSync] last configured, as the wallet file records it.
   Future<MoneroBackgroundSyncType> getBackgroundSyncType(NativeHandle wallet);
 
-  /// True when the open wallet *is* the background cache, i.e. it was opened
+  /// True when the open wallet *is* the background copy, i.e. it was opened
   /// from `<path>.background` and holds no spend key.
   ///
   /// Used as a post-open assertion rather than a branch: a background run that
@@ -268,25 +277,26 @@ abstract class MoneroBackend {
   /// spend key into a process with no user present.
   Future<bool> isBackgroundWallet(NativeHandle wallet);
 
-  /// Puts the open main wallet into wallet2's background mode, in this
-  /// process: it stores the wallet, wipes the spend key and the cache key from
-  /// memory, and keeps scanning with the view key, saving what it finds to the
-  /// background cache. True when it succeeded.
+  /// Puts the open main wallet into background mode, in this process, as
+  /// wallet2's does: it stores the wallet, wipes the spend key and the main
+  /// file's key from memory, and keeps scanning with the view key, saving what
+  /// it finds to the background copy. True when it succeeded.
   ///
   /// Needs [setupBackgroundSync] with [MoneroBackgroundSyncType.customPassword]
   /// first. Never on a background wallet ([isBackgroundWallet]), which is
-  /// always in this mode, and never in LWS mode, where LWSF implements none of
-  /// it.
+  /// always in this mode, and never in LWS mode, which has no background sync.
   Future<bool> startBackgroundSync(NativeHandle wallet);
 
   /// Leaves background mode: checks [walletPassword], reloads the wallet from
-  /// disk and replays only the transactions saved while in background mode
-  /// (no rescan). True when it succeeded; on false the wallet is still in
-  /// background mode, holding no spend key.
+  /// disk and merges in what the view key found meanwhile (no rescan). True
+  /// when it succeeded; on false the wallet is still in background mode,
+  /// holding no spend key.
   Future<bool> stopBackgroundSync(NativeHandle wallet, {required String walletPassword});
 
-  /// A one-shot `Wallet_refresh`; true when it succeeded. For LWS that means
-  /// the server answered, which the wallet uses as its connection state.
+  /// One sync, waiting for one already under way; true when it succeeded. It
+  /// sets [walletErrorString] from the outcome, empty when it succeeded. For
+  /// LWS a success means the server answered, which the wallet uses as its
+  /// connection state.
   Future<bool> refresh(NativeHandle wallet);
   Future<void> startRefresh(NativeHandle wallet);
   Future<void> pauseRefresh(NativeHandle wallet);
@@ -294,14 +304,14 @@ abstract class MoneroBackend {
 
   Future<bool> store(NativeHandle wallet);
 
-  /// Re-encrypts the wallet under [password] (`Wallet_setPassword`); false,
-  /// with the reason in [walletErrorString], when it could not. wallet2
-  /// rewrites its keys and cache files at once; LWSF only takes the password,
-  /// and writes the file under it at the next [store].
+  /// Re-encrypts the wallet under [password]; false, with the reason in
+  /// [walletErrorString], when it could not. A backend may write the file
+  /// under the new password at once (the oxide backend does) or only at the
+  /// next [store], so a caller stores after it.
   Future<bool> setPassword(NativeHandle wallet, String password);
 
-  /// A string the app keeps inside the wallet file (`Wallet_getCacheAttribute`),
-  /// or empty when there is none. Saved with the file by [store].
+  /// A string the app keeps inside the wallet file, or empty when there is
+  /// none. Saved with the file by [store].
   Future<String> cacheAttribute(NativeHandle wallet, String key);
   Future<bool> setCacheAttribute(NativeHandle wallet, String key, String value);
 
@@ -322,6 +332,10 @@ abstract class MoneroBackend {
   Future<String> secretViewKey(NativeHandle wallet);
 
   /// Key export for the "secret keys" screen. Highly sensitive; never log.
+  ///
+  /// A wallet that holds no spend key (a background wallet, or one in
+  /// background mode) answers with no key: empty, or the all-zero key, which
+  /// is wallet2's answer.
   Future<String> secretSpendKey(NativeHandle wallet);
   Future<String> publicViewKey(NativeHandle wallet);
   Future<String> publicSpendKey(NativeHandle wallet);
@@ -331,11 +345,15 @@ abstract class MoneroBackend {
 
   /// Makes the PEM file at [path] the only trust store for the wallet's TLS
   /// connection to its server (LWS or node), from the next [init]. False when
-  /// the library cannot take it.
+  /// the backend cannot take it.
   Future<bool> setCaFilePath(NativeHandle wallet, String path);
 
-  /// Present only in `magicgrants/monero_c`, which is why the build pins that
-  /// fork.
+  /// The fee a transaction paying [amounts] to [destinations] would carry at
+  /// [priority], chosen as [createTransaction] would choose it.
+  ///
+  /// Throws when there is no estimate, with the reason in the error (no
+  /// connection, no fee rate from the server, too little unlocked balance).
+  /// Null is no estimate and no reason given for it.
   Future<BigInt?> estimateTransactionFee(
     NativeHandle wallet, {
     required List<String> destinations,
@@ -350,10 +368,10 @@ abstract class MoneroBackend {
 
   /// Reads the whole transaction list in **one** isolate hop.
   ///
-  /// Replaces a `historyCount` call followed by one `historyTransaction` per
-  /// index. That shape cost N isolate spawns and N `Wallet_getTxKey` lookups
-  /// per read, on the 20-second refresh cycle, forever, and it is the ×N
-  /// multiplier rather than the per-hop cost that made it matter.
+  /// Not a count followed by one call per index: that shape costs N isolate
+  /// spawns and N transaction-key lookups per read, on the 20-second refresh
+  /// cycle, forever, and it is the ×N multiplier rather than the per-hop cost
+  /// that matters.
   ///
   /// [wallet] is needed alongside [history] because the transaction key comes
   /// off the wallet, not off the history entry.
@@ -361,9 +379,10 @@ abstract class MoneroBackend {
   /// [knownTxKeys] maps transaction hash to an already-known key, so a key is
   /// fetched once per transaction over the wallet's life instead of once per
   /// read. [withTxKeys] false skips the lookup altogether, which is **required**
-  /// for a background (view-only) wallet: `WalletImpl::getTxKey` refuses the
-  /// call there and leaves an error on the wallet's global status for every
-  /// transaction it is asked about.
+  /// for a wallet with no spend key (a background wallet, or one in background
+  /// mode): a backend may refuse the lookup there and leave the refusal on the
+  /// wallet's error string for every transaction it is asked about, as
+  /// wallet2's `getTxKey` does.
   Future<List<NativeTxInfo>> historyTransactions(
     NativeHandle wallet,
     NativeHandle history, {
@@ -387,13 +406,14 @@ abstract class MoneroBackend {
   Future<String> pendingTxErrorString(NativeHandle tx);
 
   /// The pending transaction's ids, available before it is committed. More
-  /// than one when wallet2 split the payment.
+  /// than one when the backend split the payment into several transactions.
   Future<List<String>> pendingTxIds(NativeHandle tx);
 
   Future<bool> commitPendingTx(NativeHandle tx);
 
   /// The secret key of a transaction this wallet built (`r` then any additional
-  /// keys, hex), or empty. Ask only about a committed outgoing transaction:
-  /// `WalletImpl::getTxKey` writes a miss onto the wallet's global error status.
+  /// keys, hex), or empty. Ask only about a committed outgoing transaction: a
+  /// backend may write a miss onto the wallet's error string, as wallet2's
+  /// `getTxKey` does.
   Future<String> txKey(NativeHandle wallet, String txid);
 }

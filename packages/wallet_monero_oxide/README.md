@@ -1,0 +1,276 @@
+# wallet_monero_oxide (proof of concept)
+
+wallet_monero's `MoneroBackend` in Rust, on
+[monero-oxide](https://github.com/monero-oxide/monero-oxide), replacing
+monero_c (wallet2 for node mode, LWSF for light-wallet mode). `MoneroWallet`
+runs on it unchanged:
+
+```dart
+MoneroWallet(backend: const OxideMoneroBackend());
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `rust/src/lib.rs` | The C surface: `moxw_call` (JSON request in, JSON answer out) and `moxw_free` (wipes, then frees, the answer). |
+| `rust/src/api.rs` | Request dispatch, one method per `MoneroBackend` method; integer handles. |
+| `rust/src/keys.rs` | Account keys, addresses, subaddress offsets, key images. |
+| `rust/src/seed.rs` | Polyseed and 25-word seeds (`polyseed`, `monero-seed`). |
+| `rust/src/node.rs` | Node mode: scanning with monero-oxide's `Scanner` over a daemon. |
+| `rust/src/lws.rs` | Light-wallet mode: a monero-lws REST client, every answer checked against the keys. |
+| `rust/src/send.rs` | Coin selection and `SignableTransaction` for both modes. |
+| `rust/src/state.rs` | What a wallet persists; balances. |
+| `rust/src/file.rs` | The encrypted wallet file (Argon2id + XChaCha20-Poly1305). |
+| `rust/src/background.rs` | Background sync: the view-only copy, and merging it back. |
+| `rust/src/http.rs` | One HTTP client (Tor SOCKS, the app's CA bundle, response caps) for daemon and server. |
+| `rust/examples/oxide_cli.rs` | Drives the same JSON API from the command line, for testing against a network. |
+| `lib/src/oxide_monero_backend.dart` | The Dart `MoneroBackend`. |
+
+All monero-oxide crates are pinned to one commit (`a6b4670`); the seed crates
+come from the same author's `monero-wallet-util` (`797fe70`).
+
+## What it keeps from monero-oxide
+
+monero-oxide's README says what it does not do: be a wallet, keep state,
+select coins, run in the background. This crate is that wallet layer, written
+to keep monero-oxide's own rules wherever they apply:
+
+- **Outputs only from scanning (node mode).** Blocks come through
+  monero-interface's *validated* `ProvidesScannableBlocks`, and only `Scanner`
+  turns them into `WalletOutput`s. An output's first ring comes from
+  `OutputWithDecoys::new` over that `WalletOutput`.
+- **Local RingCT index tracking.** `ScannableBlock` documents that callers
+  SHOULD track the first RingCT output index themselves and treat a node that
+  disagrees as invalid. Node mode does, from the first block it scans.
+- **Nothing wallet-specific asked of the node.** Spends are found by matching
+  our key images against inputs in blocks downloaded anyway, never with
+  `is_key_image_spent`. Decoy selection asks for the real output among its
+  first candidates, as monero-wallet does. The ring chosen for an output is
+  kept (wallet2's ring database) as soon as the node has been asked for it,
+  even if that build then fails, so building another transaction from the
+  same output (a cancelled send, a retry) asks for exactly the same outputs
+  again: the node never sees two rings that overlap only in the real output.
+  `OutputWithDecoys::new` only selects new decoys, so a kept ring is rebuilt
+  through monero-wallet's public deserializer, as light-wallet mode builds
+  every ring (departure 2 below): the node's view of the real output must
+  match the scan's, and every member must pass the checks monero-oxide makes
+  on the decoys it selects.
+- **Nodes behind, on another network, or changing under the wallet.** A node
+  behind the wallet is waited for, never followed down; only blocks it has are
+  compared with the wallet's, and the restore height changes only for a wallet
+  that has scanned nothing. A node whose genesis block is not the wallet's
+  network's is refused. Each batch must build on the wallet's last block
+  (monero-interface checks a range's own links, not its link to what the
+  wallet holds). Every network call is made before the state it informs is
+  changed. The unlocked balance and confirmations are counted against the
+  node's height or the wallet's own scan, whichever is further, as wallet2
+  counts them against its own. A node behind the wallet, or none yet, would
+  otherwise show every output as locked. Building a send still uses the
+  node's height, since a node cannot take a spend of outputs above its tip.
+- **Burning bug.** Every output key is checked against those already seen
+  (the `Scanner` documentation's MUST); a repeat is kept as burnt and never
+  counted or spent. A burnt repeat shares the key image of the output it
+  repeats, so spends are matched to the counted output only.
+- **Subaddresses.** Node mode scans 200 subaddresses beyond the highest handed
+  out (wallet2's lookahead), and a payment found to one moves the window on,
+  so a restored wallet finds subaddresses handed out one per payment. Indexes
+  stop at 100,000, so a payer reaching for the window's edge block after block
+  cannot make every sync register more and more of them.
+- **Reorganizations.** Outputs are bound to their blocks; the last 128 block
+  hashes are kept, and everything above a fork point is discarded and
+  rescanned.
+- **Timelocks.** Additionally-timelocked outputs are ignored except in miner
+  transactions, as `Timelocked` recommends.
+- **Transactions shaped as wallet2's.** CLSAG + Bulletproofs+, ring 16, change
+  through `Change::new` to the wallet's own address, payments shuffled by
+  monero-wallet. A fresh random `outgoing_view_key` for every transaction,
+  never reused. The transaction key shown to the user is re-derived with
+  `TransactionKeys` (as monero-wallet documents for payment proofs) and checked
+  against the transaction.
+- **Bounded fees.** `ProvidesFeeRates`'s `max_per_weight` (and the same
+  bound on a light-wallet server's) caps the fee per weight unit a server can
+  set. The fee is also rounded up to a multiple of the server's mask, which
+  monero-oxide does not check, so a mask above Monero's own (10^4) is
+  refused in both modes. A signed transaction whose fee is more than its
+  rate times its weight, plus one step of that rounding, is not used.
+- **Sends that are never mined.** As wallet2 does, a send that is neither
+  mined nor in the pool is given up on, once 500 s and 10 blocks have passed
+  since it was sent (or at once when one of its inputs is spent by another
+  transaction): its inputs are spendable again, its change is no longer
+  counted, and the history marks it failed. It is pending again if it
+  reappears. Node mode asks for the pool's transaction hashes (all of them)
+  while a send is unmined, and at every sync at the tip (pool payments,
+  below); a light-wallet server lists pool transactions itself. A broadcast whose answer was lost is recorded as sent, so its key
+  survives and its inputs are not spent twice; one refused, or never sent
+  because the connection could not be made, is not.
+- **Bounded responses.** The transport enforces monero-daemon-rpc's response
+  size limits (and its own for the light-wallet server) before buffering.
+- **Downloads side by side (node mode).** Released monerod (up to v0.18.5.4)
+  sends no prunable hashes in pruned `get_blocks.bin` answers, so
+  monero-interface cannot check those transactions. It fetches each block again
+  over about three JSON requests, one after another, and a sync mostly waits
+  on the node. Node mode therefore keeps several 100-block batches downloading
+  while it scans: 8 from a node on this device, the local network, or an onion
+  or I2P service, and 2 from any other node. monerod allows 3 RPC connections
+  per public address by default and drops the rest. The first batch is fetched
+  alone, and the others only once it has passed the sync's checks. Batches are
+  scanned and applied strictly in order. If a download
+  fails once others have run, its range is fetched again alone, and the rest
+  of the sync goes one batch at a time.
+- **Cuprate nodes.** On connecting, monero-daemon-rpc sends a JSON-RPC batch to
+  learn whether the node takes them, and accepts only monerod's parse error as
+  a no. Cuprate (cuprated 0.1.0-preview) has no batch support and answers
+  HTTP 422 instead, which failed every connection to it, so the transport
+  answers that refusal of a batch (400, 415 or 422, its web framework's
+  statuses for a body it cannot take) as monerod would. Any other error stays
+  an error. Cuprate sends real
+  prunable hashes in `get_blocks.bin`, so node mode downloads its blocks one
+  request per batch, with no JSON fallback.
+- **Scanning on several threads (node mode).** Each batch's blocks are scanned
+  side by side, one thread per core up to 16, each thread with its own copy of
+  the `Scanner`. This runs off the async runtime, so downloads carry on
+  meanwhile. Blocks are handed out one at a time, and the results are applied
+  in block order. The result is the same as scanning block by block: a payment
+  that moves the subaddress window on means the blocks after it in the batch
+  are scanned again with the wider window. That happens for a payment to a
+  subaddress above the highest handed out or paid before, as when a restored
+  wallet finds the subaddresses it handed out earlier. A sync that is stopped
+  (a pause, or the wallet closed) stops its scan threads at the next block,
+  with their copies of the view key.
+- **Pool payments (node mode).** Once the wallet is at the node's tip, each
+  sync lists the pool and downloads every transaction in it not seen before,
+  whatever it holds, so the requests tell the node nothing about the wallet
+  (wallet2 asks for the same). They come through monero-interface's validated
+  `pruned_transactions`, which checks each against its hash. `Scanner` scans
+  blocks, not single transactions, so they are scanned as stand-in blocks
+  holding nothing else, with a made-up number, header and RingCT index
+  (hard fork version 16, the newest monero-oxide scans). Nothing found there
+  becomes an output: the results are kept in memory only, as the history's
+  pending entries, and each goes once its transaction is mined or leaves the
+  pool. As in wallet2, a pool payment counts in neither balance until mined.
+  A pool transaction that spends our outputs (sent from another device with
+  the same seed) shows as a pending send, its change taken off; our own sends
+  are listed once. Output keys are checked against the wallet's and each
+  other's (burning bug). At most 1,000 new transactions are downloaded per
+  sync, 100 per request (what a restricted monerod serves), so a flooded pool
+  is worked through over several syncs; a request that fails (most likely a
+  transaction left the pool meanwhile) leaves the rest to the next sync.
+  Without the spend key (background mode, the background copy) the pool is
+  not scanned, as wallet2's background wallet does not: without key images,
+  a send's change would look like a payment. Tested against monerod and
+  Cuprate.
+- **Secrets.** Keys, masks and key offsets are `Zeroizing`; the FFI answer
+  buffer is wiped before it is freed, and Dart wipes its native request buffer.
+  `overflow-checks = true` in release builds, as monero-oxide recommends.
+- **No `#[doc(hidden)]` API.** monero-oxide marks its scalar/point conversions
+  as outside its API commitment; this crate converts through canonical byte
+  encodings instead.
+
+## Light-wallet mode, and where it departs
+
+A light-wallet server holds the view key: it already knows every output the
+wallet receives, so monero-oxide's remote-node privacy model does not apply.
+Nor can the wallet verify what the server reports: everything checked below
+can be computed from the view key and the public spend key, which the server
+has, so a server that lies deliberately can make up outputs that pass every
+check. A light-wallet balance is the server's word. The checks catch a
+server's mistakes and inconsistent answers, and keep its data from reaching
+places where a lie would do more harm (the real input's key and commitment in
+a ring, the key image of a spend):
+
+- Every reported output must open with our keys: its key must equal
+  `Hs(8vR || i) G + B_sub`, and its commitment must equal `mask G + amount H`
+  after decrypting the mask (monero-lws re-encrypts masks in RingCT's original
+  form; compact masks and coinbase outputs are handled too). Failures are
+  dropped.
+- Outputs with an additional timelock (`unlock_time`) are ignored, except a
+  miner transaction's, as node mode does.
+- The server cannot compute key images, so it reports every possible spend. A
+  spend is counted only when the key image we compute matches.
+- Login and rescan requests carry a subaddress lookahead (account 0, the
+  highest subaddress handed out plus 50), as lwsf's do: monero-lws scans a
+  subaddress registered later only from then on, so one already in use must be
+  covered when the account is created or rescanned. A server that refuses the
+  lookahead (monero-lws answers 409 when it is above its subaddress limit)
+  gets the request again without; 403 is the account's approval, not the
+  lookahead, and is not retried.
+- Payments still in the pool are shown as pending. `get_unspent_outs` lists
+  mined outputs only, so `get_address_txs` asks for `receives`, a monero-lws
+  extension that lists each transaction's outputs, including those of pool
+  transactions; each is checked as above. As in wallet2, a pool payment is
+  neither spendable nor in the balance until mined. A server without the
+  extension shows pool payments once mined.
+- Publishing tells a refusal (monero-lws answers 422 with the node's reason,
+  or another 4xx) from an unknown outcome (a 5xx, "not relayed", an answer
+  with no status, or no answer), which is recorded as sent like node mode's.
+- Every figure the server sends is added with saturation, so a made-up height
+  or amount cannot stop refreshes or break the balance.
+
+Two departures, both forced by the protocol:
+
+1. **Decoys come from the server** (`get_random_outs`): there is no output
+   distribution to sample locally and no `ProvidesDecoys` for a light-wallet
+   server. Each decoy is checked to be a valid, torsion-free, non-identity
+   point with a distinct index; the real output never comes from that list.
+   One more candidate is asked for than needed, and the decoys used are
+   picked from them at random: monero-lws sends a ring's candidates sorted by
+   index, so taking the first would always drop the newest.
+2. **`OutputWithDecoys` is built through monero-wallet's public deserializer**
+   from those checked values, since without a local scan there is no
+   `WalletOutput`. Every field is read back through the public getters to
+   catch a layout change upstream. A constructor for this case would be the
+   clean fix, and a natural thing to ask monero-oxide for.
+
+## Background sync
+
+The same shape as wallet2's custom-password background sync, so the app's
+Sync Frequency, App Lock and unattended-run code drives it unchanged (node
+mode only, as with wallet2; a light-wallet server already scans on its own):
+
+- `setupBackgroundSync` writes `<wallet>.background`: the view key and the
+  public spend key, outputs and history, and no spend key, seed, transaction
+  keys, recipients or app attributes. It is encrypted under its own (cache) password. The
+  main wallet keeps the copy's file key, so every save refreshes the copy and
+  the next open reads it back without the copy's password.
+- An unattended run (iOS background task, Android WorkManager) opens the copy
+  with the cache password, scans with the view key, and saves it.
+- App Lock's in-process background mode (`startBackgroundSync`) saves the
+  wallet, then turns it into that copy in memory: spend key, seed and the main
+  file's key are dropped, and scanning carries on into the copy.
+  `stopBackgroundSync` checks the password against the main file, reloads it
+  and merges.
+- **Merging, without a rescan.** The copy keeps the key images of outputs the
+  main wallet already knew, so it sees their spends directly. For an output it
+  found itself it cannot compute the key image; it records every transaction
+  whose ring includes that output (as a light-wallet server reports "possible
+  spends"), and the merge keeps the one whose key image the spend key computes.
+  Outputs are matched by transaction and index, not by key (a burnt repeat
+  shares its original's key).
+- **What is not merged.** The copy records the main wallet's newest block when
+  it was written, and the lowest height a reorganization made it rescan from.
+  A copy written from another state of the main wallet, one whose
+  reorganization reached the main wallet's blocks (those may be gone from the
+  chain, and only the main wallet's own reorganization handling removes them,
+  however far the copy scanned on), one that is not ahead, one that belongs to
+  another wallet (its view key, public spend key or network), one claiming
+  more than 100,000 subaddresses, and one that disagrees with the main
+  wallet's recent block hashes are not merged; the main wallet then scans
+  those blocks itself. Key images are always computed from the spend key,
+  never taken from the copy, and a merge that fails partway changes nothing.
+- **Turning it off** deletes the copy before saving the main wallet, as
+  wallet2 does, so an interruption never leaves a copy nothing will remove.
+
+## Not done in this proof of concept
+
+- **Seed passphrases** (wallet2's seed offset): wallet2 applies them with
+  CryptoNight, which nothing here implements yet. Refused, not ignored.
+- **Opening existing wallet2/LWSF files.** The file format is new; an existing
+  install would be restored from its stored seed.
+- **Payments that need more than 60 inputs.** wallet2 splits them into
+  several transactions; here they are refused with "too many inputs", and so
+  is sending everything from a wallet with more than 60 unlocked outputs.
+- **Daemon digest authentication**, multiple accounts, view-only wallets.
+- **Light-wallet `/feed`** (lwsf's push channel): polling only.
+- The JSON request carries passwords and seeds as Dart strings, which Dart
+  cannot wipe (as with monero_c before).

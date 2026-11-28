@@ -72,9 +72,9 @@ final class FakeLwsOutput {
 /// out decoys, and accepts the transactions the wallet submits.
 ///
 /// It speaks the MyMonero-compatible REST API that monero-lws serves, with the
-/// fields LWSF reads. LWSF must choose the outputs to spend, build the rings,
-/// and sign; nothing here checks a transaction, so whoever reads [submitted]
-/// does.
+/// fields a light-wallet client reads. The client must choose the outputs to
+/// spend, build the rings, and sign; nothing here checks a transaction, so
+/// whoever reads [submitted] does.
 final class FakeLws {
   FakeLws._(this._server, this.outputs, this.chainHeight) {
     _server.listen(_handle);
@@ -234,7 +234,8 @@ final class FakeLws {
         submitted.add(BytesUtils.fromHexString(fields['tx']! as String));
         return {'status': 'OK'};
       default:
-        // Including `/feed`: a 404 there tells LWSF to poll instead.
+        // Including `/feed`: a 404 there tells a client that wants a push
+        // channel (lwsf's) to poll instead.
         return null;
     }
   }

@@ -1,0 +1,36 @@
+name: wallet_monero_oxide
+description: "Proof of concept: wallet_monero's MoneroBackend in Rust on monero-oxide, replacing monero_c (wallet2 and LWSF) for both node and light-wallet mode."
+publish_to: "none"
+version: 0.1.0
+resolution: workspace
+
+environment:
+  sdk: 3.13.7
+  flutter: 3.47.9
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # For the `MoneroBackend` seam this package implements. The dependency runs
+  # this way so wallet_monero itself carries no native library.
+  wallet_monero:
+    path: ../wallet_monero
+  ffi: 2.1.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        ffiPlugin: true
+      ios:
+        ffiPlugin: true
+      linux:
+        ffiPlugin: true
+      macos:
+        ffiPlugin: true
+      windows:
+        ffiPlugin: true

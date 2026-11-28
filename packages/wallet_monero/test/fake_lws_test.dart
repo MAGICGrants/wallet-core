@@ -7,9 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'support/fake_lws.dart';
 import 'support/monero_test_crypto.dart';
 
-/// The light-wallet server the LWSF send test runs against. That test needs a
-/// monero_c build; these make sure that, when it fails, it is the library and
-/// not the server.
+/// The light-wallet server `view_only_background_notify_test.dart` runs
+/// against. These make sure that, when a test on it fails, it is the wallet
+/// and not the server.
 void main() {
   final wallet = Monero.fromPrivateSpendKey(
     MoneroTestCrypto.scalarBytes(MoneroTestCrypto.randomScalar()),
@@ -104,8 +104,8 @@ void main() {
       final (major, minor) = expected;
       expect(o['recipient'], {'maj_i': major, 'min_i': minor});
 
-      // What LWSF computes: the output key from the view key and its
-      // subaddress's spend key, and the mask from the view key alone.
+      // What a light-wallet client computes: the output key from the view key
+      // and its subaddress's spend key, and the mask from the view key alone.
       final derivation = MoneroTestCrypto.keyDerivation(
         BytesUtils.fromHexString(o['tx_pub_key']! as String),
         viewSecret,

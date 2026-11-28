@@ -1,0 +1,264 @@
+//! The encrypted wallet file.
+//!
+//! ```text
+//! magic "MOXWALLT" | version u8 | m_cost u32 | t_cost u32 | p_cost u32 | salt [16] | nonce [24] | ciphertext
+//! ```
+//!
+//! The password goes through Argon2id; the contents (the JSON of
+//! `state::WalletData`) are sealed with XChaCha20-Poly1305, with the whole
+//! header as associated data, so a changed parameter or salt fails to open
+//! rather than opening under weaker settings. A fresh nonce is drawn for every
+//! save. Writes go to a temporary file that is synced and renamed over the
+//! wallet, so a save cut short leaves the previous file intact.
+//!
+//! The derived key is kept (zeroized on drop) so routine saves do not rerun
+//! Argon2; changing the password draws a new salt.
+
+use std::{
+  fs,
+  io::Write as _,
+  path::{Path, PathBuf},
+};
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::{
+  aead::{Aead as _, KeyInit as _, Payload},
+  XChaCha20Poly1305, XNonce,
+};
+use rand_core::{OsRng, RngCore as _};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::{Error, Result};
+
+const MAGIC: &[u8; 8] = b"MOXWALLT";
+const VERSION: u8 = 1;
+const HEADER_LEN: usize = 8 + 1 + 12 + 16 + 24;
+
+// Argon2id, 32 MiB, 3 passes: a little under a second on a phone.
+const M_COST: u32 = 32 * 1024;
+const T_COST: u32 = 3;
+const P_COST: u32 = 1;
+
+pub struct FileKey {
+  m_cost: u32,
+  t_cost: u32,
+  p_cost: u32,
+  salt: [u8; 16],
+  key: Zeroizing<[u8; 32]>,
+}
+
+impl FileKey {
+  fn derive(password: &str, m_cost: u32, t_cost: u32, p_cost: u32, salt: [u8; 16]) -> Result<Self> {
+    let params = Params::new(m_cost, t_cost, p_cost, Some(32))
+      .map_err(|e| Error::msg(format!("argon2 parameters: {e}")))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+      .hash_password_into(password.as_bytes(), &salt, key.as_mut())
+      .map_err(|e| Error::msg(format!("argon2: {e}")))?;
+    Ok(Self { m_cost, t_cost, p_cost, salt, key })
+  }
+
+  /// A key for a new file (or a new password): fresh salt, current parameters.
+  pub fn new(password: &str) -> Result<Self> {
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    Self::derive(password, M_COST, T_COST, P_COST, salt)
+  }
+
+  /// Whether `password` is the one this key was derived from (re-derived with
+  /// the same salt and parameters, compared in constant time).
+  pub fn verify(&self, password: &str) -> Result<bool> {
+    use subtle::ConstantTimeEq as _;
+    let again = Self::derive(password, self.m_cost, self.t_cost, self.p_cost, self.salt)?;
+    Ok(bool::from(again.key.as_slice().ct_eq(self.key.as_slice())))
+  }
+
+  pub fn to_record(&self) -> FileKeyRecord {
+    FileKeyRecord {
+      m_cost: self.m_cost,
+      t_cost: self.t_cost,
+      p_cost: self.p_cost,
+      salt: hex::encode(self.salt),
+      key: Zeroizing::new(hex::encode(*self.key)),
+    }
+  }
+
+  pub fn from_record(record: &FileKeyRecord) -> Result<Self> {
+    let salt = hex::decode(&record.salt)
+      .ok()
+      .and_then(|v| <[u8; 16]>::try_from(v).ok())
+      .ok_or_else(|| Error::msg("schema: corrupt background key salt"))?;
+    let key = Zeroizing::new(
+      hex::decode(record.key.as_str())
+        .ok()
+        .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .ok_or_else(|| Error::msg("schema: corrupt background key"))?,
+    );
+    Ok(Self { m_cost: record.m_cost, t_cost: record.t_cost, p_cost: record.p_cost, salt, key })
+  }
+
+  fn header(&self, nonce: &[u8; 24]) -> Vec<u8> {
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(MAGIC);
+    header.push(VERSION);
+    header.extend_from_slice(&self.m_cost.to_le_bytes());
+    header.extend_from_slice(&self.t_cost.to_le_bytes());
+    header.extend_from_slice(&self.p_cost.to_le_bytes());
+    header.extend_from_slice(&self.salt);
+    header.extend_from_slice(nonce);
+    header
+  }
+}
+
+/// Whether `path` holds a wallet file of this format.
+pub fn exists(path: &Path) -> bool {
+  let Ok(mut file) = fs::File::open(path) else { return false };
+  let mut magic = [0u8; 8];
+  std::io::Read::read_exact(&mut file, &mut magic).is_ok() && &magic == MAGIC
+}
+
+struct Header {
+  m_cost: u32,
+  t_cost: u32,
+  p_cost: u32,
+  salt: [u8; 16],
+  nonce: [u8; 24],
+}
+
+fn parse(path: &Path) -> Result<(Vec<u8>, Header)> {
+  let bytes = fs::read(path)
+    .map_err(|e| Error::msg(format!("unable to open wallet file {}: {e}", path.display())))?;
+  if bytes.len() < HEADER_LEN + 16 || &bytes[..8] != MAGIC {
+    return Err(Error::msg("unable to open wallet file: not a monero-oxide wallet file"));
+  }
+  if bytes[8] != VERSION {
+    return Err(Error::msg(format!("unable to open wallet file: unknown version {}", bytes[8])));
+  }
+  let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+  let (m_cost, t_cost, p_cost) = (u32_at(9), u32_at(13), u32_at(17));
+  // Refuse parameters a damaged or hostile file could use to exhaust memory.
+  if m_cost > 1024 * 1024 || t_cost > 64 || p_cost > 16 {
+    return Err(Error::msg("unable to open wallet file: implausible key-derivation parameters"));
+  }
+  let salt: [u8; 16] = bytes[21..37].try_into().expect("16 bytes");
+  let nonce: [u8; 24] = bytes[37..61].try_into().expect("24 bytes");
+  Ok((bytes, Header { m_cost, t_cost, p_cost, salt, nonce }))
+}
+
+fn decrypt(bytes: &[u8], header: &Header, key: &FileKey) -> Result<Zeroizing<Vec<u8>>> {
+  let cipher = XChaCha20Poly1305::new(key.key.as_ref().into());
+  cipher
+    .decrypt(
+      XNonce::from_slice(&header.nonce),
+      Payload { msg: &bytes[HEADER_LEN..], aad: &bytes[..HEADER_LEN] },
+    )
+    .map(Zeroizing::new)
+    .map_err(|_| Error::msg("failed to decrypt wallet file (wrong password or damaged file)"))
+}
+
+/// Open and decrypt `path`. A wrong password and a damaged file both fail to
+/// decrypt and are reported alike ("failed to decrypt"), as no format can
+/// tell them apart.
+pub fn read(path: &Path, password: &str) -> Result<(Zeroizing<Vec<u8>>, FileKey)> {
+  let (bytes, header) = parse(path)?;
+  let key = FileKey::derive(password, header.m_cost, header.t_cost, header.p_cost, header.salt)?;
+  Ok((decrypt(&bytes, &header, &key)?, key))
+}
+
+/// Open `path` with a key already derived (the main wallet reading its
+/// background copy, whose password it never holds). The file must have been
+/// written under this key's salt and parameters.
+pub fn read_with_key(path: &Path, key: &FileKey) -> Result<Zeroizing<Vec<u8>>> {
+  let (bytes, header) = parse(path)?;
+  if (header.m_cost, header.t_cost, header.p_cost, header.salt)
+    != (key.m_cost, key.t_cost, key.p_cost, key.salt)
+  {
+    return Err(Error::msg("wallet file was written under another key"));
+  }
+  decrypt(&bytes, &header, key)
+}
+
+/// A [`FileKey`] as stored inside another encrypted file: the main wallet
+/// keeps its background copy's key this way, as wallet2 keeps the background
+/// cache key in the main keys file.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FileKeyRecord {
+  m_cost: u32,
+  t_cost: u32,
+  p_cost: u32,
+  salt: String,
+  key: Zeroizing<String>,
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+  let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+  name.push(".oxide-tmp");
+  path.with_file_name(name)
+}
+
+/// Delete the wallet file at `path` and any save of it cut short; a file that
+/// is not there is no error.
+pub fn remove(path: &Path) -> Result<()> {
+  for file in [path.to_path_buf(), temp_path(path)] {
+    match fs::remove_file(&file) {
+      Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+      _ => {}
+    }
+  }
+  Ok(())
+}
+
+/// Encrypt `plaintext` under `key` and replace `path` with it atomically.
+pub fn write(path: &Path, key: &FileKey, plaintext: &[u8]) -> Result<()> {
+  let mut nonce = [0u8; 24];
+  OsRng.fill_bytes(&mut nonce);
+  let header = key.header(&nonce);
+  let cipher = XChaCha20Poly1305::new(key.key.as_ref().into());
+  let ciphertext = cipher
+    .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: &header })
+    .map_err(|_| Error::msg("failed to encrypt wallet file"))?;
+
+  let temp = temp_path(path);
+  {
+    let mut file = fs::File::create(&temp)?;
+    file.write_all(&header)?;
+    file.write_all(&ciphertext)?;
+    file.sync_all()?;
+  }
+  fs::rename(&temp, path)?;
+  if let Some(parent) = path.parent() {
+    if let Ok(dir) = fs::File::open(parent) {
+      let _ = dir.sync_all();
+    }
+  }
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn round_trip_and_wrong_password() {
+    let dir = std::env::temp_dir().join(format!("moxwallet-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("w");
+    let key = FileKey::new("pw").unwrap();
+    write(&path, &key, b"hello").unwrap();
+    assert!(exists(&path));
+    let (plain, _) = read(&path, "pw").unwrap();
+    assert_eq!(plain.as_slice(), b"hello");
+    let err = read(&path, "nope").err().unwrap();
+    assert!(err.message.contains("decrypt"));
+
+    // The record round-trips, reads the file without the password, and
+    // verifies the password.
+    let again = FileKey::from_record(&key.to_record()).unwrap();
+    assert_eq!(read_with_key(&path, &again).unwrap().as_slice(), b"hello");
+    assert!(again.verify("pw").unwrap());
+    assert!(!again.verify("other").unwrap());
+    assert!(read_with_key(&path, &FileKey::new("pw").unwrap()).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+  }
+}

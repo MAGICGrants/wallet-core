@@ -6,7 +6,6 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:wallet_domain/wallet_domain.dart' show WalletIsolate;
 import 'package:wallet_infra/wallet_infra.dart';
 
-import 'ffi_monero_backend.dart';
 import 'monero_backend.dart';
 
 /// The native Monero wallets the app has open, listed in a file beside them
@@ -20,7 +19,7 @@ import 'monero_backend.dart';
 /// wallets next in this process closes them ([closeOrphanedMoneroWallets]).
 ///
 /// The process id keeps a list a previous process left behind from being acted
-/// on: its handles are addresses in memory that no longer exists. An entry
+/// on: its handles name wallets in memory that no longer exists. An entry
 /// comes off before its wallet closes, so an isolate destroyed in between
 /// leaks a wallet rather than leaving it to be closed twice. Reads and writes
 /// are synchronous, on a file of a few lines, so one isolate's never
@@ -146,7 +145,7 @@ typedef _Entry = ({String token, int manager, int wallet});
 /// `WalletManager.closeOrphanedWallets`.
 Future<void> closeOrphanedMoneroWallets({
   String? exceptToken,
-  MoneroBackend backend = const FfiMoneroBackend(),
+  required MoneroBackend backend,
 }) async {
   final orphans = await NativeWalletRegistry.takeOrphans(exceptToken: exceptToken);
   for (final o in orphans) {

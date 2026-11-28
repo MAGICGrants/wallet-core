@@ -30,8 +30,9 @@ jobs:
       # Our own source only. `dart format` reads `page_width` out of
       # analysis_options.yaml but ignores its `exclude:`, so a bare
       # `dart format .` reformats the vendored cargokit build tool under
-      # wallet_openalias — 17 files of irondash's code, rewritten to our style,
-      # in a diff that has nothing to do with the change being reviewed.
+      # wallet_openalias and wallet_monero_oxide — irondash's code, rewritten
+      # to our style, in a diff that has nothing to do with the change being
+      # reviewed.
       - run: dart format --output=none --set-exit-if-changed packages/*/lib packages/*/test packages/*/tool
 
   unit:
@@ -73,20 +74,10 @@ jobs:
         working-directory: packages/wallet_ethereum
         run: flutter test --no-pub
 
-      # The fixtures that need no monero_c — plaintext prefs and the two
-      # corruption cases — so they gate every push rather than only the nightly.
-      # The wallet-file fixtures are skipped here and covered by native.yml.
-      - name: Generate the fixtures that need no monero_c
-        working-directory: packages/wallet_monero
-        run: dart run tool/make_fixtures.dart
-
-      # Runs without monero_c: the tests that need the library skip themselves
-      # when MONERO_LIB_PATH is unset. native.yml is what builds the library and
-      # turns those skips into failures (REQUIRE_MONERO_FFI=1).
+      # MoneroWallet against FakeMoneroBackend. The native backend's own tests
+      # are the oxide-rust job's.
       - name: wallet_monero
         working-directory: packages/wallet_monero
-        env:
-          REQUIRE_FIXTURE_CORPUS: '1'
         run: flutter test --no-pub
 
       # The real native library: fhse_native's sources (FHSE, libsodium,
@@ -134,7 +125,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       # Nothing else in CI compiles this crate: the unit job is pure Dart by
-      # design, and native.yml builds monero_c, not this. So without this step
+      # design. So without this step
       # the answer-acceptance rules in `secure_txt_answers` — the code that
       # decides whether a DNSSEC-signed answer is an answer to the question we
       # asked — are tested by nothing.
@@ -144,6 +135,22 @@ jobs:
       # because a resolver's dependency tree is not something to let drift.
       - name: cargo test
         working-directory: packages/wallet_openalias/rust
+        run: cargo test --locked
+
+  oxide-rust:
+    name: Monero backend (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      # wallet_monero_oxide's crate: scanning, sends, the wallet file and
+      # background sync, with node mode driven against a mock daemon. The unit
+      # job never loads it (wallet_monero runs on FakeMoneroBackend), so this is
+      # the only place it is tested. rust-toolchain.toml pins the toolchain
+      # monero-oxide itself pins; `--locked` keeps the dependency tree as
+      # committed.
+      - name: cargo test
+        working-directory: packages/wallet_monero_oxide/rust
         run: cargo test --locked
 
   native-crypto:

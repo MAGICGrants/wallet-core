@@ -36,7 +36,7 @@ NativeTxInfo _received({
   isPending: false,
   isFailed: false,
   paymentId: '',
-  // Incoming: wallet2 has no key for a transaction it did not sign.
+  // Incoming: the backend has no key for a transaction it did not sign.
   txKey: '',
 );
 
@@ -539,7 +539,7 @@ void main() {
 
   group('the connect that logs in is gated too', () {
     // `upsert_subaddrs` is not the only request carrying the view key. The LWS
-    // login inside `Wallet_init` carries it too, and it is the request that
+    // login after `init` carries it too, and it is the request that
     // establishes the session, so it is the *first* thing to reach a hostile
     // endpoint. An extra guard.
     //

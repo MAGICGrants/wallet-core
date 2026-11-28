@@ -15,14 +15,14 @@ class MoneroConsts {
   /// Ring size used when building a transaction.
   static const mixinCount = 15;
 
-  /// Mainnet. Matches monero_c's `NetworkType` enum.
+  /// Mainnet, in the numbering the backend takes (wallet2's `NetworkType`).
   static const mainnetNetworkType = 0;
 
-  /// Stagenet, from the same enum (0 mainnet, 1 testnet, 2 stagenet).
+  /// Stagenet, in the same numbering (0 mainnet, 1 testnet, 2 stagenet).
   ///
-  /// Unused by the apps, which ship mainnet only. It exists for the test fixture
-  /// wallets, whose seeds are committed in the clear: a stagenet wallet derives an
-  /// address that cannot hold mainnet value, so "never fund these" is a property
-  /// rather than a promise.
+  /// Unused by the apps, which ship mainnet only. It is for test wallets whose
+  /// seeds are committed in the clear: a stagenet wallet derives an address
+  /// that cannot hold mainnet value, so "never fund these" is a property rather
+  /// than a promise.
   static const stagenetNetworkType = 2;
 }

@@ -8,8 +8,8 @@ import 'package:wallet_infra/wallet_infra.dart';
 import 'package:wallet_monero/wallet_monero.dart';
 
 /// Payment details from an imported backup file, kept in the wallet file
-/// (`keepPaymentDetails`): wallet2 has a payment's key and destinations only
-/// when it built the payment itself.
+/// (`keepPaymentDetails`): the backend has a payment's key and destinations
+/// only when it built the payment itself.
 
 const _legacy25 =
     'sequence atlas unveil summon pebbles tuesday beer rudely snake rockets '

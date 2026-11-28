@@ -117,9 +117,9 @@ void main() {
     backend.existingWalletPaths.add(path);
   }
 
-  /// The node wallet the switch recovers: nothing scanned yet. monero_c flips
-  /// `Wallet_synchronized` once its refresh thread has made a pass, which can
-  /// land before the scan has caught up to the daemon.
+  /// The node wallet the switch recovers: nothing scanned yet. A backend may
+  /// raise `synchronized` once its refresh thread has made a pass (wallet2
+  /// does), which can land before the scan has caught up to the daemon.
   void freshNodeWallet({required bool reportsSynchronized}) {
     backend.synchronizedValue = reportsSynchronized;
     backend.walletHeight = 2800000;

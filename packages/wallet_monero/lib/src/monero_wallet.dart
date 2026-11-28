@@ -8,7 +8,6 @@ import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/wallet_infra.dart';
 
 import 'consts.dart';
-import 'ffi_monero_backend.dart';
 import 'height_by_date.dart';
 import 'monero_backend.dart';
 import 'native_wallet_registry.dart';
@@ -51,18 +50,22 @@ enum LwsPendingApproval {
   restoreHeight,
 }
 
-/// Monero, over either a light-wallet server (LWSF) or a full node (wallet2).
+/// Monero, over either a light-wallet server or a full node, through the
+/// [MoneroBackend] the app injects.
 ///
 /// Several routines here look defensive or redundant. Each one exists because
 /// something went wrong in production, and the comment at the site says what.
 /// Removing one reintroduces the bug it was written for.
 class MoneroWallet extends CryptoWallet {
-  MoneroWallet({MoneroBackend? backend, @visibleForTesting this._networkTypeOverride})
-    : _backend = backend ?? const FfiMoneroBackend();
+  /// [backend] is the native layer (wallet_monero_oxide's, on monero-oxide);
+  /// [networkTypeOverride] selects testnet (1) or stagenet (2) instead of
+  /// mainnet.
+  MoneroWallet({required this._backend, this._networkTypeOverride});
 
   final MoneroBackend _backend;
 
-  // Both apps ship mainnet only; a test opening a stagenet fixture overrides it.
+  // Both apps ship mainnet only; a test opening a stagenet fixture overrides
+  // it, and so does a testnet build of the monero-oxide proof of concept.
   final int? _networkTypeOverride;
 
   NativeHandle? _manager;
@@ -79,11 +82,12 @@ class MoneroWallet extends CryptoWallet {
 
   /// LWS only: whether the last login or refresh reached the server.
   ///
-  /// LWSF's own `connected()` is false after every login until a refresh has
-  /// set up its `/feed` (or given up on it), and false in poll mode whenever
-  /// the keep-alive socket happens to be closed. Read straight after a
-  /// successful login, it made every connect look failed, and the reconnect
-  /// that followed re-ran `init`, which logs out again.
+  /// A backend's [MoneroBackend.connected] can say no after a login that
+  /// worked: lwsf's is false until a refresh has set up its `/feed` (or given
+  /// up on it), and false in poll mode whenever the keep-alive socket happens
+  /// to be closed. Read alone straight after a successful login, such an answer
+  /// makes every connect look failed, and the reconnect that follows re-runs
+  /// `init`, which logs out again.
   bool _lwsSessionUp = false;
 
   LwsPendingApproval? _lwsPendingApproval;
@@ -91,13 +95,14 @@ class MoneroWallet extends CryptoWallet {
   /// What the light-wallet server is waiting to approve, or null when nothing
   /// is pending (or this wallet is not on a light-wallet server).
   ///
-  /// Read from the library's error string after every login and refresh. LWSF
-  /// clears that string on the next request that succeeds, so this goes back
-  /// to null by itself once the operator approves.
+  /// Read from the wallet's error string after every login and refresh. The
+  /// backend clears that string on the next request that succeeds, so this
+  /// goes back to null by itself once the operator approves.
   LwsPendingApproval? get lwsPendingApproval => _lwsPendingApproval;
 
-  /// LWSF's own wording (lwsf `src/error.cpp`, `error::approval` and
-  /// `error::import_pending`); the library reports these only as text.
+  /// lwsf's wording (its `src/error.cpp`, `error::approval` and
+  /// `error::import_pending`), which the backend keeps; it reports these only
+  /// as text.
   static LwsPendingApproval? _pendingApprovalFrom(String error) {
     if (error.contains('Account needs approval')) return LwsPendingApproval.account;
     if (error.contains('awaiting approval')) return LwsPendingApproval.restoreHeight;
@@ -112,10 +117,10 @@ class MoneroWallet extends CryptoWallet {
 
   int? _daemonTargetHeight;
 
-  /// Last `Wallet_synchronized` reading, before [_syncedGivenHeights] narrows
-  /// it. Kept so a daemon height that arrives later can re-decide without
-  /// waiting for the next poll -- which, if the flag wrongly said synced, is
-  /// the 20s backed-off tick rather than the 3s syncing one.
+  /// Last [MoneroBackend.synchronized] reading, before [_syncedGivenHeights]
+  /// narrows it. Kept so a daemon height that arrives later can re-decide
+  /// without waiting for the next poll -- which, if the flag wrongly said
+  /// synced, is the 20s backed-off tick rather than the 3s syncing one.
   bool _reportedSynchronized = false;
   DateTime? _lastDaemonHeightFetch;
 
@@ -179,9 +184,10 @@ class MoneroWallet extends CryptoWallet {
       connectionType == 'node' ? 'node.example.com:18081' : 'lws.example.com:18090';
 
   /// The LWS client prefixes a path onto every request (`/wallet/login`, ...).
-  /// wallet2 does not: it keeps only the host and port and sends `/json_rpc`
-  /// and the rest from the root, so a node behind a path would be missed
-  /// silently, while the connection test (built here, with the path) passed.
+  /// A node backend need not: wallet2 keeps only the host and port and sends
+  /// `/json_rpc` and the rest from the root, so a node behind a path would be
+  /// missed silently, while the connection test (built here, with the path)
+  /// passed.
   @override
   bool connectionAllowsPath(String connectionType) => connectionType != 'node';
 
@@ -201,7 +207,7 @@ class MoneroWallet extends CryptoWallet {
 
   /// The one coin whose background work can be either a scan or a check.
   ///
-  /// In node mode wallet2 trial-decrypts every output on this device: a
+  /// In node mode the backend scans every output on this device: a
   /// [BackgroundSyncMode.scan], the only one in the repository, and the only
   /// place where which key the process holds is a question. In LWS mode the
   /// light-wallet server already holds the view key and did the scanning, so a
@@ -213,7 +219,7 @@ class MoneroWallet extends CryptoWallet {
     return _isNodeMode ? BackgroundSyncMode.scan : BackgroundSyncMode.check;
   }
 
-  /// `wallet2::store()` writes the scan cache, so it has to keep up with the
+  /// [MoneroBackend.store] writes the scan state, so it has to keep up with the
   /// chain; the base's default, spelled out here because it is the one coin
   /// where it is true.
   @override
@@ -238,11 +244,12 @@ class MoneroWallet extends CryptoWallet {
 
   /// 15 s in node mode, 1 s in LWS mode.
   ///
-  /// `Wallet_connected` looks like a local read, but it takes the same mutex
-  /// wallet2 holds across an entire `/getblocks.bin` download. In node mode that
-  /// lock wait blocks the sync poll, so progress appears in bursts at batch
-  /// boundaries. LWS has no scan competing for the mutex, and there the base
-  /// throttle would make a login look like a 15 s stall.
+  /// [MoneroBackend.connected] looks like a local read, but a backend may
+  /// answer it only once its scan lets go of the wallet: wallet2 holds the
+  /// same mutex across an entire `/getblocks.bin` download. In node mode that
+  /// wait would block the sync poll, so progress would appear in bursts at
+  /// batch boundaries. LWS has no scan competing for the wallet, and there the
+  /// base throttle would make a login look like a 15 s stall.
   @override
   Duration get connectivityCheckInterval =>
       _isNodeMode ? const Duration(seconds: 15) : const Duration(seconds: 1);
@@ -265,9 +272,8 @@ class MoneroWallet extends CryptoWallet {
 
   /// The view-only companion wallet `setupBackgroundSync` writes.
   ///
-  /// `wallet2::make_background_wallet_file_name` is `<wallet_file>.background`,
-  /// with `.keys` and (non-mainnet only) `.address.txt` beside it. The name is
-  /// wallet2's, not ours; an unattended run opens this path by it.
+  /// The name is wallet2's (`wallet2::make_background_wallet_file_name`), not
+  /// ours, and the backend keeps it; an unattended run opens this path by it.
   static String backgroundPathFor(String walletPath) => '$walletPath.background';
 
   Future<NativeHandle> _walletManager() async {
@@ -306,11 +312,14 @@ class MoneroWallet extends CryptoWallet {
   /// onboarding on top of an existing wallet.
   Future<bool> _adoptModeWithExistingWallet() async {
     final otherType = _isNodeMode ? 'lws' : 'node';
+    final otherKind = _isNodeMode ? MoneroManagerKind.lws : MoneroManagerKind.node;
     final otherPath = await walletPathForType(otherType);
 
-    // wallet2 (node) writes `<path>` plus `<path>.keys`; LWSF writes one file.
-    final otherExists = await File(otherPath).exists() || await File('$otherPath.keys').exists();
-    if (!otherExists) return false;
+    // The same test [hasExistingWallet] puts to this mode's file, through the
+    // other mode's manager: the backend knows which files are its wallets, and
+    // a file it cannot open (another backend's, say) is worth no switch.
+    final otherManager = await _backend.getWalletManager(otherKind);
+    if (!await _backend.walletExists(otherManager, otherPath)) return false;
 
     walletLog(
       LogLevel.warn,
@@ -380,7 +389,8 @@ class MoneroWallet extends CryptoWallet {
         // Typed so the wallet manager rebuilds it from the stored seed, as it
         // does other coins' damaged files. It does that only when the seed
         // store opened with this same password, which is what tells a damaged
-        // file from a wrong password: lwsf reports both as a failed decrypt.
+        // file from a wrong password: the backend reports both as a failed
+        // decrypt.
         throw FormatException('LWS wallet file is corrupt or unreadable: $error');
       }
       throw Exception('openWallet error: $error');
@@ -436,14 +446,14 @@ class MoneroWallet extends CryptoWallet {
   /// Opens the LWS wallet at [path] again without its unfinished save, after
   /// [failed] could not be read; null if that fails too.
   ///
-  /// lwsf saves to `<path>.new` and renames it over the wallet file. A save cut
-  /// short (a full disk, a kill mid-write) leaves a `.new` that builds before
-  /// the lwsf fix still load first, fail to decrypt, and stop at, though the
-  /// wallet file beside it is intact. So the `.new` is set aside and the open
-  /// tried once more. If that works, the `.new` did not decrypt with the
-  /// password that opens the wallet, and is deleted. If it fails as well, the
-  /// trouble is elsewhere (a wrong password, say), and the `.new`, which may be
-  /// the newest save there is, goes back where it was.
+  /// A backend may save to `<path>.new` and rename it over the wallet file, as
+  /// lwsf does. A save cut short (a full disk, a kill mid-write) then leaves a
+  /// `.new` that lwsf builds before its fix load first, fail to decrypt, and
+  /// stop at, though the wallet file beside it is intact. So the `.new` is set
+  /// aside and the open tried once more. If that works, the `.new` did not
+  /// decrypt with the password that opens the wallet, and is deleted. If it
+  /// fails as well, the trouble is elsewhere (a wrong password, say), and the
+  /// `.new`, which may be the newest save there is, goes back where it was.
   Future<NativeHandle?> _openPassingOverUnfinishedSave(
     NativeHandle manager,
     NativeHandle failed,
@@ -694,20 +704,21 @@ class MoneroWallet extends CryptoWallet {
   // ----- Native view-key background sync (node mode only) -----
   //
   // `setupBackgroundSync` writes a second wallet beside the main one:
-  // `<path>_node.background`, whose keys file had `forget_spend_key()` applied
-  // and is encrypted with the cache password alone. It holds no spend key.
+  // `<path>_node.background`, a view-only copy encrypted with the cache
+  // password alone. It holds no spend key.
   //
   // An unattended run opens that file instead of the main wallet, then does what
   // the ordinary path does: init, connectToDaemon, startRefresh, store. Do not
-  // call `startBackgroundSync` or `stopBackgroundSync`; both throw on a wallet
+  // call `startBackgroundSync` or `stopBackgroundSync`; both refuse a wallet
   // that is already a background wallet.
   //
-  // The merge back is automatic: `wallet2::load` replays the background cache
-  // into the main wallet on the next open with the real password.
+  // The merge back is automatic: the backend merges the copy into the main
+  // wallet on the next open with the real password, as `wallet2::load`
+  // replays its background cache.
   //
   // Two costs:
   //
-  //  - every `store()` on the main wallet also rewrites the background cache, so
+  //  - every `store()` on the main wallet also rewrites the background copy, so
   //    two serialisations per store. The store gate in `CryptoWallet` is a
   //    prerequisite for enabling this.
   //  - a background wallet does not scan the mempool, so a receipt is noticed
@@ -719,11 +730,11 @@ class MoneroWallet extends CryptoWallet {
   /// Where an unattended run should open, or null when it should use the normal
   /// path.
   ///
-  /// Null unless *all* of: this is an unattended run, the mode is node (LWSF
-  /// implements none of this), a cache password has been stored, and the file
-  /// exists. In an unattended run any of those missing means XMR is skipped,
-  /// never opened as the main wallet: the copy appears when the app next opens
-  /// the wallet with a sync toggle on ([applyBackgroundSyncSetting]).
+  /// Null unless *all* of: this is an unattended run, the mode is node (LWS
+  /// mode has no background copy), a cache password has been stored, and the
+  /// file exists. In an unattended run any of those missing means XMR is
+  /// skipped, never opened as the main wallet: the copy appears when the app
+  /// next opens the wallet with a sync toggle on ([applyBackgroundSyncSetting]).
   Future<({String path, String password})?> _backgroundOpenTarget() async {
     if (!unattended || !_isNodeMode) return null;
 
@@ -734,12 +745,11 @@ class MoneroWallet extends CryptoWallet {
     }
 
     final path = backgroundPathFor(await resolveWalletPath());
-    // The `.keys` file, not the cache. That is the one `wallet2::load` cannot do
-    // without; it carries the view key and is what the cache password decrypts.
-    // A missing *cache* is recoverable and wallet2 recreates it; a missing keys
-    // file means the open fails, and the honest fallback is the main wallet.
-    if (!await File('$path.keys').exists()) {
-      walletLog(LogLevel.warn, 'Unattended run: no background keys file; skipping.');
+    // Asked of the backend rather than looked up on disk: what makes a wallet
+    // openable is the backend's own layout and format. Without it the open
+    // fails, and the run skips XMR rather than open anything else.
+    if (!await _backend.walletExists(await _walletManager(), path)) {
+      walletLog(LogLevel.warn, 'Unattended run: no background copy; skipping.');
       return null;
     }
 
@@ -755,9 +765,9 @@ class MoneroWallet extends CryptoWallet {
   /// between would quietly fall back to the main wallet while the UI said
   /// background sync was on.
   ///
-  /// Both transitions are one-time: setting up writes the two background files
-  /// and rewrites the main keys file; tearing down deletes them and stops every
-  /// subsequent `store()` paying for a second cache write.
+  /// Both transitions are one-time: setting up writes the background copy and
+  /// rewrites the main wallet file; tearing down deletes the copy and stops
+  /// every subsequent `store()` paying for a second write.
   ///
   /// Gated on [unattendedRunsEnabled]: a Periodic node scan and Continuous
   /// Sync both open this copy, and nothing else does. With Sync Frequency off it
@@ -766,18 +776,18 @@ class MoneroWallet extends CryptoWallet {
   /// to open.
   @override
   Future<void> applyBackgroundSyncSetting({required String password}) async {
-    // LWSF hardcodes a `ReusePassword` answer to `getBackgroundSyncType` and
-    // implements none of the mechanism, so in LWS mode the call would report
-    // success while doing nothing, and the answer it reports would make the
-    // teardown branch below fire on every open.
+    // LWS mode has no background sync, and the contract leaves the calls below
+    // unanswered there ([MoneroBackend.setupBackgroundSync]): a backend may
+    // report success while doing nothing, and an answer like lwsf's
+    // `reusePassword` would make the teardown branch below fire on every open.
     if (!_isNodeMode) return _deleteNodeBackgroundCopy();
 
     final wallet = _wallet;
     if (wallet == null) return;
 
-    // A background wallet cannot configure anything: `setup_background_sync`
-    // refuses to run from an existing background cache, and an unattended run
-    // holds no wallet password to do it with anyway. Nor can a main wallet in
+    // A background wallet cannot configure anything: `setupBackgroundSync`
+    // refuses to run from a background copy, and an unattended run holds no
+    // wallet password to do it with anyway. Nor can a main wallet in
     // background mode.
     if (_isBackgroundWallet || _inBackgroundMode) return;
 
@@ -786,22 +796,23 @@ class MoneroWallet extends CryptoWallet {
       final configured = await _backend.getBackgroundSyncType(wallet);
 
       if (enabled == (configured == MoneroBackgroundSyncType.customPassword)) {
-        // Set up, but not with anything we hold. Older builds dropped the
-        // copy's password when sync was turned off, while their monero_c,
-        // ignoring "off", rewrote the copy under an empty password; it then
-        // stayed "set up" and was never set up again, so unattended runs
-        // skipped Monero for good. Setting it up again replaces the copy.
+        // Set up, but not with anything we hold: the copy's password is no
+        // longer stored, or the backend cannot find the copy. A backend that
+        // ignores "off" and keeps the copy, for one, leaves it "set up" after
+        // its password is dropped. Nothing would set it up again, so
+        // unattended runs would skip Monero for good. Setting it up again
+        // replaces the copy.
         if (!enabled || await _backgroundCopyUsable()) return;
         walletLog(LogLevel.warn, 'Background copy cannot be opened; setting it up again.');
       }
 
-      // Hold the timers off across the whole transition. `setup_background_sync`
-      // deletes and rewrites the background trio *and* rewrites the main keys
-      // file, and `WalletImpl::store` takes no lock at all; only
-      // `setupBackgroundSync` takes `LOCK_REFRESH`; so a timer-driven `store()`
-      // landing in the middle is two writers on the same files. Re-entrant, so
-      // the connection-change rebuild can still call the open path inside its
-      // own suspension.
+      // Hold the timers off across the whole transition. `setupBackgroundSync`
+      // replaces the background copy *and* rewrites the main wallet file, and
+      // the contract does not promise that a backend serialises it with
+      // `store` (wallet2's store takes no lock at all), so a timer-driven
+      // `store()` landing in the middle could be two writers on the same
+      // files. Re-entrant, so the connection-change rebuild can still call the
+      // open path inside its own suspension.
       await runWithSyncSuspended(() async {
         if (enabled) {
           await _setUpBackgroundSync(wallet, password);
@@ -815,21 +826,24 @@ class MoneroWallet extends CryptoWallet {
   }
 
   /// Whether an unattended run can open the background copy: its password is
-  /// stored and its keys file is there.
+  /// stored and the backend finds the copy.
   Future<bool> _backgroundCopyUsable() async {
     final password = await WalletSecrets.store.read(backgroundCachePasswordKey);
     if (password == null || password.isEmpty) return false;
-    return File('${backgroundPathFor(await resolveWalletPath())}.keys').exists();
+    return _backend.walletExists(
+      await _walletManager(),
+      backgroundPathFor(await resolveWalletPath()),
+    );
   }
 
-  /// LWS mode: removes the node wallet's background copy, which nothing reads
-  /// in this mode. One an older build turned off may still be there under an
-  /// empty password, its view key and history readable to anyone with the
+  /// LWS mode: removes the node wallet's background copy, every file of it the
+  /// backend names, which nothing reads in this mode. Left behind it is a copy
+  /// of this wallet's view key and history, and one written by a backend that
+  /// ignored "off" may be under an empty password, readable to anyone with the
   /// files. Node mode sets a new one up when a sync toggle needs it
   /// ([_backgroundCopyUsable]).
   Future<void> _deleteNodeBackgroundCopy() async {
-    final base = backgroundPathFor(await walletPathForType('node'));
-    for (final path in [base, '$base.keys', '$base.address.txt']) {
+    for (final path in _backgroundFilesFor(await walletPathForType('node'))) {
       final file = File(path);
       try {
         if (await file.exists()) await file.delete();
@@ -854,8 +868,9 @@ class MoneroWallet extends CryptoWallet {
       await WalletSecrets.store.write(backgroundCachePasswordKey, cachePassword);
     }
 
-    // wallet2 throws outright when the two match, and `genWalletPassword` is 128
-    // random bits, so this is a guard against a caller rather than against luck.
+    // The backend refuses the setup when the two match, and `genWalletPassword`
+    // is 128 random bits, so this is a guard against a caller rather than
+    // against luck.
     if (cachePassword == walletPassword) {
       walletLog(LogLevel.error, 'background cache password matches the wallet password; skipping.');
       return;
@@ -876,14 +891,14 @@ class MoneroWallet extends CryptoWallet {
   }
 
   Future<void> _tearDownBackgroundSync(NativeHandle wallet, String walletPassword) async {
-    // `Off` deletes the background files and rewrites the main keys without the
-    // background key.
+    // `off` deletes the background copy and rewrites the main wallet file
+    // without the copy's key.
     final ok = await _backend.setupBackgroundSync(
       wallet,
       type: MoneroBackgroundSyncType.off,
       walletPassword: walletPassword,
-      // Unused by `Off`, but never empty: a build that still wrote a cache must
-      // key it off a random secret we don't store, not nothing.
+      // Unused by `off`, but never empty: a backend that wrote a copy anyway
+      // must key it off a random secret we don't store, not nothing.
       backgroundCachePassword: genWalletPassword(),
     );
     if (!ok) {
@@ -943,12 +958,13 @@ class MoneroWallet extends CryptoWallet {
       isNewWallet: isNewWallet,
     );
 
-    // wallet2 refuses to recover onto an existing wallet
-    // file, which surfaces as an unexplained failure the user cannot get out
-    // of. Reaching here means the seed itself was accepted (it is decoded before
-    // the file is touched), so the mode's files can be cleared and the restore
-    // retried. Not done when creating: there would be no seed in hand to
-    // recover a clobbered file from.
+    // The backend refuses to restore onto an existing wallet file, in
+    // wallet2's words ("file already exists"), which surfaces as an
+    // unexplained failure the user cannot get out of. Reaching here means the
+    // seed itself was accepted (it is decoded before the file is touched), so
+    // the mode's files can be cleared and the restore retried. Not done when
+    // creating: there would be no seed in hand to recover a clobbered file
+    // from.
     if (!isNewWallet &&
         (await _backend.walletErrorString(wallet)).contains('file already exists')) {
       walletLog(LogLevel.warn, 'Restore hit an existing wallet file; clearing and retrying.');
@@ -969,11 +985,13 @@ class MoneroWallet extends CryptoWallet {
     _loadedKind = _desiredKind;
 
     if (!isNewWallet && restoreHeight > 0) {
-      // wallet2's polyseed factory derives the scan start from
-      // the seed's birthday and *drops the height it was handed*, so it has to
-      // be applied afterwards. Without this a node-mode polyseed restore comes
-      // up silently empty. LWSF's polyseed path honours the height once
-      // newWallet is false, and both recoveryWallet implementations set it.
+      // A backend's polyseed factory may derive the scan start from the seed's
+      // birthday and *drop the height it was handed*, as wallet2's node-mode
+      // one does, so in node mode the height is applied again afterwards.
+      // Without it such a restore comes up silently empty. In LWS mode the
+      // factory's height is what the server is asked to scan from (lwsf's
+      // factory honours it once newWallet is false), and recoveryWallet
+      // applies the height in both modes.
       if (seed.format == SeedFormat.polyseed && _isNodeMode) {
         walletLog(
           LogLevel.info,
@@ -1000,7 +1018,7 @@ class MoneroWallet extends CryptoWallet {
 
   /// Where the scan should start.
   ///
-  /// A 0 leaves wallet2's default, so the wallet scans from April 2014.
+  /// A 0 scans from the genesis block, April 2014.
   ///
   /// - [RestoreNewWallet] has no history, so today's height is right.
   /// - [RestoreFromSeedBirthday] on a non-polyseed seed keeps its 0: BIP39 and
@@ -1009,10 +1027,12 @@ class MoneroWallet extends CryptoWallet {
   ///   slow scan is the better failure; the caller must pass a date or height.
   Future<int> _resolveRestoreHeight(SeedSource seed, RestorePoint from) async => switch (from) {
     RestoreFromHeight(:final height) => height,
-    RestoreFromDate(:final date) => getHeightByDate(date: date),
-    RestoreNewWallet() => getHeightByDate(date: DateTime.now()),
+    RestoreFromDate(:final date) => getHeightByDate(date: date, networkType: networkType),
+    RestoreNewWallet() => getHeightByDate(date: DateTime.now(), networkType: networkType),
     RestoreFromSeedBirthday() =>
-      seed is PolyseedSeed ? getHeightByDate(date: seed.birthday) : _scanFromGenesisFor(seed),
+      seed is PolyseedSeed
+          ? getHeightByDate(date: seed.birthday, networkType: networkType)
+          : _scanFromGenesisFor(seed),
   };
 
   int _scanFromGenesisFor(SeedSource seed) {
@@ -1082,14 +1102,15 @@ class MoneroWallet extends CryptoWallet {
   Future<void> _throwIfRestoreFailed(NativeHandle wallet) async {
     final error = await _backend.walletErrorString(wallet);
 
-    // Restore fires an LWS rescan before connect, so a pre-connect networking
-    // error is not a restore failure; the wallet file is written and the seed
-    // was already accepted (decoded before the file is touched). "No response
-    // from HTTP server" and "Invalid argument" are both this benign case, as is
-    // a bare non-zero status with no message: that is the same cold-start artifact
-    // (first restore on a fresh install), and load() recovers it. Genuine failures
-    // always carry a message ("word list failed verification", "file already
-    // exists"), handled below. Empty message ⇒ not fatal, regardless of status.
+    // A backend may ask the light-wallet server for a rescan as part of the
+    // restore, before anything has connected (lwsf does), so a pre-connect
+    // networking error is not a restore failure; the wallet file is written
+    // and the seed was already accepted (decoded before the file is touched).
+    // "No response from HTTP server" and "Invalid argument" are both this
+    // benign case, as is a bare non-zero status with no message, which load()
+    // recovers. Genuine failures always carry a message ("word list failed
+    // verification", "file already exists"), handled below. Empty message ⇒
+    // not fatal, regardless of status.
     const connectionErrors = ['No response from HTTP server', 'Invalid argument'];
     if (error.isEmpty || connectionErrors.any(error.contains)) return;
 
@@ -1115,28 +1136,21 @@ class MoneroWallet extends CryptoWallet {
     }
   }
 
-  /// Every file wallet2 writes for one wallet path, background cache included.
+  /// Every file the backend may keep for one wallet path
+  /// ([MoneroBackend.walletFiles]), background copy included.
   ///
-  /// The background trio is not optional to sweep. The main keys file carries
-  /// the key the background cache is encrypted with, so a main file replaced
-  /// without them leaves an orphaned cache holding this wallet's view key and
-  /// the transactions it saw; with nothing that will ever open it again to
-  /// notice.
-  ///
-  /// `<path>.new` is lwsf's unfinished save. Builds of lwsf before the
-  /// full-disk fix open it in preference to the wallet file and rename it over
-  /// a fresh one at the first save, so one left behind would break the wallet
-  /// a restore had just rebuilt.
-  static List<String> _walletFilesFor(String path) {
+  /// The background copy is not optional to sweep. The main wallet file
+  /// carries the key the copy is encrypted with, so a main file replaced
+  /// without it leaves an orphaned copy holding this wallet's view key and the
+  /// transactions it saw; with nothing that will ever open it again to notice.
+  List<String> _walletFilesFor(String path) => _backend.walletFiles(path);
+
+  /// The background copy's share of [_walletFilesFor].
+  List<String> _backgroundFilesFor(String path) {
     final background = backgroundPathFor(path);
     return [
-      path,
-      '$path.keys',
-      '$path.address.txt',
-      '$path.new',
-      background,
-      '$background.keys',
-      '$background.address.txt',
+      for (final file in _walletFilesFor(path))
+        if (file.startsWith(background)) file,
     ];
   }
 
@@ -1145,20 +1159,22 @@ class MoneroWallet extends CryptoWallet {
   static String _typeOf(MoneroManagerKind kind) => kind == MoneroManagerKind.node ? 'node' : 'lws';
 
   /// Both modes' files: each mode keeps its own under the wallet password, and
-  /// a switch back opens the other. Not the background trio, which has a
-  /// password of its own.
+  /// a switch back opens the other. Every file the backend may keep for each,
+  /// less the background copy's, which has a password of its own.
   @override
   Future<List<String>> walletPasswordFilePaths() async {
     final paths = await super.walletPasswordFilePaths();
     for (final kind in MoneroManagerKind.values) {
       final path = await walletPathForType(_typeOf(kind));
-      paths.addAll([path, '$path.keys']);
+      final background = _backgroundFilesFor(path).toSet();
+      paths.addAll(_walletFilesFor(path).where((file) => !background.contains(file)));
     }
     return paths;
   }
 
-  /// The open wallet re-encrypts itself (`Wallet_setPassword`); the other
-  /// mode's file, if this wallet ever used one, is opened just to do the same.
+  /// The open wallet re-encrypts itself ([MoneroBackend.setPassword]); the
+  /// other mode's file, if this wallet ever used one, is opened just to do the
+  /// same.
   /// The open one failing throws; the other is logged and left, since a file
   /// that does not open with the old password would not have opened anyway.
   @override
@@ -1173,7 +1189,8 @@ class MoneroWallet extends CryptoWallet {
         if (!await _backend.setPassword(wallet, to)) {
           throw Exception('setPassword failed: ${await _backend.walletErrorString(wallet)}');
         }
-        // LWSF writes the file under the new password only when it stores.
+        // A backend may write the file under the new password only when it
+        // stores ([MoneroBackend.setPassword]).
         if (!await _backend.store(wallet)) throw Exception('store after setPassword failed');
       });
     }
@@ -1239,8 +1256,9 @@ class MoneroWallet extends CryptoWallet {
 
   /// Not active while [_awaitingRebuild]. In that gap the connection type
   /// already names the new mode while the open wallet is still the old one, so
-  /// every mode-dependent call goes wrong: the LWS one-shot `Wallet_refresh` on
-  /// a node wallet mid-scan blocks until the scan finishes, and the old
+  /// every mode-dependent call goes wrong: the LWS one-shot
+  /// [MoneroBackend.refresh] on a node wallet mid-scan blocks until the scan
+  /// finishes, and the old
   /// wallet's connection state is read as the new one's. The timers, [load] and
   /// the manager's sync all skip an inactive wallet; the rebuild ends the gap.
   @override
@@ -1276,10 +1294,10 @@ class MoneroWallet extends CryptoWallet {
     final seed = polyseed.isNotEmpty ? PolyseedSeed(mnemonic) : MoneroLegacySeed(mnemonic);
 
     // Leaving node mode: dismantle the background configuration while the wallet
-    // that owns it is still open and its password is in hand. The files belong
-    // to the node-mode wallet file, and LWSF neither writes nor reads them, so
-    // left in place they are an orphaned copy of this wallet's view key and the
-    // transactions it saw. `_applyBackgroundSyncSetting` mints a fresh cache if
+    // that owns it is still open and its password is in hand. The copy belongs
+    // to the node-mode wallet file, and LWS mode neither writes nor reads it,
+    // so left in place it is an orphaned copy of this wallet's view key and the
+    // transactions it saw. `applyBackgroundSyncSetting` mints a fresh copy if
     // and when node mode comes back.
     if (_loadedKind == MoneroManagerKind.node && _desiredKind == MoneroManagerKind.lws) {
       if (await _backend.getBackgroundSyncType(open) == MoneroBackgroundSyncType.customPassword) {
@@ -1340,10 +1358,11 @@ class MoneroWallet extends CryptoWallet {
     _reportedSynchronized = false;
     _isBackgroundWallet = false;
     _inBackgroundMode = false;
-    // Keyed on the handle, and a freed handle's address can be reused by the
-    // next allocation. Cake keys its equivalent cache on the FFI address alone
-    // and never clears it, which is one allocator reuse away from serving a
-    // closed wallet's transaction keys.
+    // It belongs to the handle, and a backend may give a freed handle's id to
+    // the next wallet (an FFI address is reused by the next allocation). Cake
+    // keys its equivalent cache on the FFI address alone and never clears it,
+    // which is one allocator reuse away from serving a closed wallet's
+    // transaction keys.
     _txKeyCache.clear();
     _keptPayments = null;
   }
@@ -1362,19 +1381,19 @@ class MoneroWallet extends CryptoWallet {
 
   // ----- In-process background mode -----
   //
-  // wallet2's way to keep syncing without the spend key, in this process, for
-  // when the spend wallet locks while the app keeps running.
-  // `startBackgroundSync` stores the wallet, wipes the spend key and the cache
-  // key from memory, and scanning carries on with the view key into the
-  // background cache. `stopBackgroundSync` checks the password, reloads the
-  // wallet and replays only what was saved meanwhile; no rescan.
-  // Node mode only, and only with the background cache set up
-  // ([applyBackgroundSyncSetting]).
+  // The backend's way to keep syncing without the spend key, in this process,
+  // for when the spend wallet locks while the app keeps running; wallet2's
+  // background mode, which the backend's follows. `startBackgroundSync` stores
+  // the wallet, wipes the spend key and the main file's key from memory, and
+  // scanning carries on with the view key into the background copy.
+  // `stopBackgroundSync` checks the password, reloads the wallet and merges
+  // what the copy found meanwhile; no rescan. Node mode only, and only with
+  // the background copy set up ([applyBackgroundSyncSetting]).
 
   bool _inBackgroundMode = false;
 
-  /// True while the main wallet is in wallet2's background mode: no spend key
-  /// in memory, scanning with the view key.
+  /// True while the main wallet is in background mode: no spend key in
+  /// memory, scanning with the view key.
   bool get inBackgroundMode => _inBackgroundMode;
 
   /// Puts the open main wallet into background mode. False when it cannot: LWS
@@ -1398,19 +1417,20 @@ class MoneroWallet extends CryptoWallet {
 
   int? _backgroundModeFrom;
 
-  /// The spend wallet locked: on a node with the view-only copy set up, wallet2
-  /// keeps scanning in background mode with no spend key in memory. In LWS
-  /// mode, or without the copy, false: the wallet closes, and the LWS server
-  /// keeps scanning on its own.
+  /// The spend wallet locked: on a node with the view-only copy set up, the
+  /// backend keeps scanning in background mode with no spend key in memory. In
+  /// LWS mode, or without the copy, false: the wallet closes, and the LWS
+  /// server keeps scanning on its own.
   @override
   Future<bool> enterViewOnlyMode() => startBackgroundMode();
 
-  /// Back with the password: wallet2 reloads and replays what it saw.
+  /// Back with the password: the backend reloads the wallet and merges what
+  /// it saw.
   @override
   Future<bool> leaveViewOnlyMode(String password) => stopBackgroundMode(password);
 
-  /// Takes the wallet out of background mode with its [password]: wallet2
-  /// reloads it and replays what the view key found. False, and still in
+  /// Takes the wallet out of background mode with its [password]: the backend
+  /// reloads it and merges what the view key found. False, and still in
   /// background mode, when that fails (a wrong password, say). Timed in the
   /// log: the native call, then the history read that follows.
   Future<bool> stopBackgroundMode(String password) async {
@@ -1460,7 +1480,7 @@ class MoneroWallet extends CryptoWallet {
   Future<void> deleteFiles() async {
     await _closeOpenWallet();
 
-    // Remove both modes' files plus the companion `.keys` / `.address.txt`.
+    // Remove both modes' files, every one the backend may keep for them.
     final current = await resolveWalletPath();
     final lwsBase = current.endsWith('_node')
         ? current.substring(0, current.length - '_node'.length)
@@ -1557,9 +1577,9 @@ class MoneroWallet extends CryptoWallet {
     final wallet = _wallet;
     if (wallet == null) throw Exception('No open Monero wallet.');
 
-    // The open wallet is bound to the factory of the mode it was opened in.
-    // Connecting before the manager is rebuilt would call Wallet_init with a
-    // mismatched lightWallet flag and abort.
+    // The open wallet is bound to the mode it was opened in. Connecting before
+    // the manager is rebuilt would call [MoneroBackend.init] with the other
+    // mode's lightWallet flag, which fails (wallet2 aborts on it).
     if (_loadedKind != _desiredKind) {
       walletLog(
         LogLevel.warn,
@@ -1569,7 +1589,7 @@ class MoneroWallet extends CryptoWallet {
     }
 
     // Read once: the type can change while this awaits below, and an init whose
-    // lightWallet flag disagrees with the open wallet's factory aborts.
+    // lightWallet flag disagrees with the open wallet's mode fails.
     final nodeMode = _isNodeMode;
     if (nodeMode && _hasPath(address)) throw Exception(_nodePathMessage);
 
@@ -1578,10 +1598,10 @@ class MoneroWallet extends CryptoWallet {
     final useSsl = _addressRequiresSsl(address);
 
     // TLS is verified against the bundled CA set, in both modes and on every
-    // platform, so every platform trusts the same roots. Without the file the
-    // library would trust a different store on each (the Windows store, a
-    // distro's /etc/ssl, nothing at all on Android and iOS). A library that
-    // cannot take the file is refused rather than trusted.
+    // platform, so every platform trusts the same roots. Without the file a
+    // backend's TLS stack could trust a different store on each (the Windows
+    // store, a distro's /etc/ssl, nothing at all on Android and iOS). A backend
+    // that cannot take the file is refused rather than trusted.
     if (useSsl) {
       final caFile = await CaBundle.path();
       if (!await _backend.setCaFilePath(wallet, caFile)) {
@@ -1788,10 +1808,11 @@ class MoneroWallet extends CryptoWallet {
 
     if (_isNodeMode) {
       // Nudge the background scan thread rather than scanning here. Both apps do
-      // this and the distinction is not cosmetic: `Wallet_refresh` is a blocking
-      // one-shot that takes the wallet lock, so calling it on the 20s cycle
-      // reintroduces exactly the contention `deferStatsUntilSynced` exists to
-      // avoid. It also has to be *here* and not only at connect;
+      // this and the distinction is not cosmetic: [MoneroBackend.refresh] is a
+      // blocking one-shot that waits for the scan under way, so calling it on
+      // the 20s cycle reintroduces exactly the contention
+      // `deferStatsUntilSynced` exists to avoid. It also has to be *here* and
+      // not only at connect;
       // `pauseSync()` stops the thread for a background checkpoint, and nothing
       // else would ever start it again.
       await _backend.startRefresh(wallet);
@@ -1822,13 +1843,14 @@ class MoneroWallet extends CryptoWallet {
   /// making the caller wait for it.
   ///
   /// Two changes from awaiting it on a 30-second clock. It is **not awaited**;
-  /// this ran inside `loadSyncedHeight`, on the poll the user is watching, and
-  /// `Wallet_daemonBlockChainHeight` is a real RPC over whatever the connection
-  /// is, Tor included. And it refetches when the *scan catches up* to the cached
-  /// value rather than on a timer, so a fresh figure arrives exactly when the
-  /// old one has stopped being an upper bound, and no request is made while the
-  /// scan is still hours behind. Cake's `getNodeHeightOrUpdate` has the same
-  /// shape and the same fire-and-forget.
+  /// this runs inside `loadSyncedHeight`, on the poll the user is watching, and
+  /// [MoneroBackend.daemonBlockChainHeight] can be a network round trip over
+  /// whatever the connection is, Tor included ([MoneroBackend.walletStats]
+  /// leaves it out for that reason). And it refetches when the *scan catches
+  /// up* to the cached value rather than on a timer, so a fresh figure arrives
+  /// exactly when the old one has stopped being an upper bound, and no request
+  /// is made while the scan is still hours behind. Cake's
+  /// `getNodeHeightOrUpdate` has the same shape and the same fire-and-forget.
   ///
   /// The interval survives as a backstop, so a chain that overtakes the wallet
   /// while it sits synced still updates.
@@ -1911,27 +1933,19 @@ class MoneroWallet extends CryptoWallet {
     return await SharedPreferencesService.get<int>(prefKey('walletRestoreHeight')) ?? 0;
   }
 
-  /// Node-only: sync state flips on a native background thread,
-  /// so it is polled here rather than waiting for the 20s refresh cycle. When it
-  /// has just caught up, pull fresh stats immediately.
+  /// [MoneroBackend.synchronized], narrowed by what the heights say.
   ///
-  /// One hop for both figures rather than two, and it tells nobody when nothing
-  /// moved. Every `notifyListeners()` here reaches `WalletManager`, which
-  /// debounces into a rebuild of every screen watching it; on a 3-second tick
-  /// during a multi-hour scan that is a rebuild every 3 seconds to redraw
-  /// identical numbers. Cake's tick opens with the same check.
-  /// monero_c's `Wallet_synchronized`, narrowed by what the heights say.
-  ///
-  /// The flag is raised once the refresh thread has completed a pass, which in
-  /// node mode is not the same as the scan having reached the chain -- and a
-  /// wallet rebuilt for an LWS->node switch sits at its restore height when it
-  /// first goes up. Reporting "Synced" there is untrue, and it also hides the
-  /// evidence: [syncBlocksRemaining] returns null once synced, so the block
-  /// countdown that would have contradicted it disappears too.
+  /// A backend may raise the flag once its refresh thread has completed a pass
+  /// (wallet2 does), which in node mode is not the same as the scan having
+  /// reached the chain -- and a wallet rebuilt for an LWS->node switch sits at
+  /// its restore height when it first goes up. Reporting "Synced" there is
+  /// untrue, and it also hides the evidence: [syncBlocksRemaining] returns null
+  /// once synced, so the block countdown that would have contradicted it
+  /// disappears too.
   ///
   /// Only ever demotes, and only on positive evidence. An unknown daemon height
   /// leaves the flag as reported, so a node whose height read fails still
-  /// reaches "synced" exactly as before.
+  /// reaches "synced" on the flag alone.
   bool _syncedGivenHeights(bool reported) {
     if (!reported || !_isNodeMode) return reported;
     final target = _daemonTargetHeight;
@@ -1945,6 +1959,15 @@ class MoneroWallet extends CryptoWallet {
     setIsSynced(_syncedGivenHeights(reported));
   }
 
+  /// Node-only: sync state flips on a native background thread,
+  /// so it is polled here rather than waiting for the 20s refresh cycle. When it
+  /// has just caught up, pull fresh stats immediately.
+  ///
+  /// One hop for both figures rather than two, and it tells nobody when nothing
+  /// moved. Every `notifyListeners()` here reaches `WalletManager`, which
+  /// debounces into a rebuild of every screen watching it; on a 3-second tick
+  /// during a multi-hour scan that is a rebuild every 3 seconds to redraw
+  /// identical numbers. Cake's tick opens with the same check.
   @override
   Future<void> pollSyncStatus() async {
     final wallet = _wallet;
@@ -2033,9 +2056,10 @@ class MoneroWallet extends CryptoWallet {
     await _backend.historyRefresh(history);
 
     // One isolate hop for the whole list, with the keys we already hold passed
-    // in. A background wallet is asked for no keys at all: `WalletImpl::getTxKey`
-    // refuses the call there and writes the refusal onto the wallet's *global*
-    // error status, which `openExisting` and the restore paths read.
+    // in. A wallet with no spend key is asked for no keys at all: a backend may
+    // refuse the lookup there and write the refusal onto the wallet's error
+    // string ([MoneroBackend.historyTransactions]), which `openExisting` and
+    // the restore paths read.
     final infos = await _backend.historyTransactions(
       wallet,
       history,
@@ -2076,6 +2100,8 @@ class MoneroWallet extends CryptoWallet {
           // what Skylight's transaction screen offers the user to copy. It was
           // `paymentId`, a different value that proves nothing.
           key: info.txKey,
+          // A send the backend gave up on: never mined, its inputs free again.
+          status: info.isFailed ? TxStatus.failed : TxStatus.ok,
         ),
       );
     }
@@ -2092,16 +2118,15 @@ class MoneroWallet extends CryptoWallet {
 
   /// The Unix seconds a transaction is shown and sorted at.
   ///
-  /// A transaction not yet in a block has no block time. wallet2 gives it the
-  /// time it was sent or seen, but LWSF gives it a placeholder once the light
-  /// wallet server has synced it: the largest time it can hold (the smallest
-  /// for a failed one). Multiplied into milliseconds either one wraps around
-  /// to the edge of 1970, so the send sat under "31 December" in the history
-  /// until it was mined. 0 is no time either. In its place goes the time this
-  /// wallet
-  /// showed the transaction at [before] (the send time LWSF recorded before
-  /// the server's sync replaced it, or when it was first seen), or [now] the
-  /// first time.
+  /// A transaction not yet in a block has no block time. A backend may give it
+  /// the time it was sent or seen, or a placeholder: lwsf gives the largest
+  /// time it can hold (the smallest for a failed one) once the light-wallet
+  /// server has synced it. Multiplied into milliseconds either one wraps
+  /// around to the edge of 1970, which would put the send under "31 December"
+  /// in the history until it was mined. 0 is no time either. In its place goes
+  /// the time this wallet showed the transaction at [before] (the send time
+  /// the backend reported before the server's sync replaced it, or when it was
+  /// first seen), or [now] the first time.
   @visibleForTesting
   static int shownTimestamp(int reported, {int? before, required int now}) {
     bool real(int t) => t > 0 && t <= now + _maxReportedAhead;
@@ -2115,9 +2140,9 @@ class MoneroWallet extends CryptoWallet {
   ///
   /// Caching a miss is what makes this worth having: an incoming transaction
   /// never has a key, so without it every incoming transaction is re-asked
-  /// every cycle forever, and each miss makes wallet2 write "no tx keys found
-  /// for this txid" onto the wallet's global error status. Cake had to
-  /// whitelist that exact string at an unrelated call site because of it.
+  /// every cycle forever, and a backend may write each miss onto the wallet's
+  /// error string, as wallet2 writes "no tx keys found for this txid". Cake had
+  /// to whitelist that exact string at an unrelated call site because of it.
   ///
   /// But "written at construction time, never appears later" describes a
   /// restored wallet, not the API. A transient miss; the wallet busy, a status
@@ -2179,11 +2204,11 @@ class MoneroWallet extends CryptoWallet {
 
   // ----- Payment details kept from an imported backup file -----
   //
-  // wallet2 keeps a transaction's key and destinations only for one it built
-  // itself. For a payment sent from another device, or before a restore, they
-  // come from a backup file; the wallet file's cache attributes keep them (as
-  // wallet2 keeps its own keys, user data that a rescan does not clear), in
-  // node and LWS mode alike.
+  // The backend keeps a transaction's key and destinations only for one it
+  // built itself. For a payment sent from another device, or before a
+  // restore, they come from a backup file; the wallet file's cache attributes
+  // keep them (as the backend keeps its own transaction keys, user data that a
+  // rescan does not clear), in node and LWS mode alike.
 
   @override
   BackedUpPayment? keptPaymentDetails(String txid) => _keptPayments?[txid];
@@ -2274,12 +2299,11 @@ class MoneroWallet extends CryptoWallet {
   /// Surfaced for one screen: a light-wallet server has to be given this key to
   /// scan for the wallet, so an LWS user must be able to read it out of the app
   /// and hand it over. That is the only legitimate reason to expose it, and the
-  /// FFI seam otherwise keeps it out of reach; before the seam existed the app
-  /// reached through to the native wallet object for it, from `build()`.
+  /// [MoneroBackend] seam otherwise keeps it out of reach.
   ///
-  /// **Never log the return value**, not truncated, not fingerprinted
-  /// Never log it. It is not a spend key, but anyone holding it
-  /// sees every transaction this wallet has ever received.
+  /// **Never log the return value**, not truncated, not fingerprinted. It is
+  /// not a spend key, but anyone holding it sees every transaction this wallet
+  /// has ever received.
   ///
   /// Deliberately not cached. The primary address is public and gets a field;
   /// this is read on demand so it is not sitting in the object between the two
@@ -2290,9 +2314,10 @@ class MoneroWallet extends CryptoWallet {
     return _backend.secretViewKey(wallet);
   }
 
-  /// Empty while the spend key is out of memory (background mode): wallet2
-  /// would answer a key of zeros there, which must never be shown or written
-  /// down. Waits first for a return from it that is under way.
+  /// Empty while the spend key is out of memory (background mode): a backend
+  /// may answer a key of zeros there ([MoneroBackend.secretSpendKey]), which
+  /// must never be shown or written down. Waits first for a return from it
+  /// that is under way.
   Future<String> readSecretSpendKey() async {
     await waitForSpendKeys();
     final wallet = _wallet;
@@ -2374,13 +2399,12 @@ class MoneroWallet extends CryptoWallet {
   /// outgoing entry names the subaddresses spent from), so only incoming
   /// entries count, and index 0, the primary address, is left out.
   ///
-  /// wallet2 (node mode) lists a transaction that paid two subaddresses as two
-  /// entries, each with its own index and amount.
-  ///
-  /// **Known limitation, LWS mode:** lwsf lists such a transaction once, with
-  /// every index and only the total. The whole amount, and the transaction, are
-  /// credited to the first index, as [_recipientsFor] attributes it in the
-  /// transaction's details, rather than split by a guess; the other
+  /// **Known limitation:** a backend may list a transaction that paid two
+  /// subaddresses once, with every index and only the total, as the oxide
+  /// backend does in both modes (wallet2's node mode lists two entries, each
+  /// with its own index and amount). The whole amount, and the transaction,
+  /// are then credited to the first index, as [_recipientsFor] attributes it
+  /// in the transaction's details, rather than split by a guess; the other
   /// subaddresses it paid show no receipt from it, and one that only ever
   /// received that way is missing from the list.
   @override
@@ -2422,7 +2446,7 @@ class MoneroWallet extends CryptoWallet {
   int get networkType => _networkTypeOverride ?? MoneroConsts.mainnetNetworkType;
 
   /// Payable by this wallet: [_hasAddressForm] checks its characters and
-  /// length, then monero_c decodes it and checks its checksum and network.
+  /// length, then the backend decodes it and checks its checksum and network.
   @override
   bool isAddressValid(String address) {
     if (!_hasAddressForm(address)) return false;
@@ -2432,11 +2456,11 @@ class MoneroWallet extends CryptoWallet {
   /// Whether [address] has the form of a Monero address: only characters of
   /// Monero's base58 alphabet, and 95 of them (a standard address or a
   /// subaddress) or 106 (an integrated address). Checked before any address
-  /// goes to monero_c, which reads a NUL-terminated copy: an address followed
-  /// by U+0000 and anything at all would reach C as the address alone, while
-  /// the screens show the whole string. The alphabet also refuses spaces, line
-  /// breaks and invisible characters. Prefix, checksum and network stay
-  /// monero_c's to judge.
+  /// goes to the backend, so that what it judges is what the screens show: a
+  /// backend that reads a NUL-terminated copy would take an address followed
+  /// by U+0000 and anything at all as the address alone. The alphabet also
+  /// refuses spaces, line breaks and invisible characters. Prefix, checksum
+  /// and network stay the backend's to judge.
   static bool _hasAddressForm(String address) =>
       (address.length == _addressLength || address.length == _integratedAddressLength) &&
       _base58.hasMatch(address);
@@ -2445,8 +2469,11 @@ class MoneroWallet extends CryptoWallet {
   static const _integratedAddressLength = 106;
   static final _base58 = RegExp(r'^[1-9A-HJ-NP-Za-km-z]+$');
 
-  /// `Wallet_estimateTransactionFee` exists only in `magicgrants/monero_c`,
-  /// which is why the build pins that fork.
+  /// The fee a payment of [amountBaseUnits] to [destinationAddress] would
+  /// carry at [priority] ([MoneroBackend.estimateTransactionFee]), or null when
+  /// there is none to give: no open wallet, a destination that is not an
+  /// address, or a backend that could not estimate. Each of those is logged,
+  /// with the backend's reason when it gave one; the send screen shows no fee.
   @override
   Future<BigInt?> estimateFee(
     String destinationAddress,
@@ -2469,17 +2496,16 @@ class MoneroWallet extends CryptoWallet {
         amounts: [amountBaseUnits],
         priority: priority,
       );
-      // A null here is the native call having returned 0, which the C wrapper
-      // also returns from its `catch (...)`. So it means "no estimate" and
-      // nothing more -- the wallet2 exception, if there was one, was swallowed
-      // two layers down and cannot be recovered. Logged because the caller
-      // cannot tell this apart from a fee of zero, and the send screen renders
-      // it as a bare dash with no error of any kind.
+      // Null is no estimate with no reason given for it; a backend that has a
+      // reason throws it instead (below). Logged because the caller cannot
+      // tell this apart from a fee of zero, and the send screen renders it as
+      // a bare dash with no error of any kind.
       if (fee == null) walletLog(LogLevel.warn, 'estimateFee: none ${_feeContext(priority)}');
       return fee;
     } catch (e) {
-      // Distinct from the branch above: here the FFI call itself failed, rather
-      // than the estimate coming back empty.
+      // The backend could not estimate, and [e] says why (no connection, no
+      // fee rate, too little unlocked balance). The reason goes to the log;
+      // the caller gets no estimate, exactly as for a null.
       walletLog(LogLevel.warn, 'estimateFee threw ${_feeContext(priority)}: $e');
       return null;
     }
@@ -2522,10 +2548,10 @@ class MoneroWallet extends CryptoWallet {
     // for a connect to finish meanwhile.
     final wasConnected = isConnected;
 
-    // The fee is wallet2's, chosen inside monero_c from `priority` and the
-    // daemon's own estimate. Nothing in Dart picks it and nothing here bounds
-    // it. It comes back on the pending-tx handle and is reported as
-    // `feeBaseUnits` for the application to show and judge.
+    // The fee is the backend's, chosen from `priority` and the server's fee
+    // rate. Nothing in Dart picks it and nothing here bounds it. It comes back
+    // on the pending-tx handle and is reported as `feeBaseUnits` for the
+    // application to show and judge.
     final handle = await _backend.createTransaction(
       wallet,
       destinations: [destinationAddress],
@@ -2538,10 +2564,11 @@ class MoneroWallet extends CryptoWallet {
     final error = await _backend.pendingTxErrorString(handle);
     if (error.isNotEmpty) {
       walletLog(LogLevel.error, 'Failed to create transaction: $error');
-      // Without a connection LWSF fails for want of fees, a login or decoys,
-      // worded "Tx construction: ..." or as a bare socket error, which tells
-      // the user nothing. An account awaiting the server's approval has its own
-      // state and screen, so it is not reported as a lost connection.
+      // Without a connection a build fails for want of fees, a login or
+      // decoys, in the transport's words (lwsf's "Tx construction: ...", a
+      // bare socket error), which tell the user nothing. An account awaiting
+      // the server's approval has its own state and screen, so it is not
+      // reported as a lost connection.
       final notConnected = (!wasConnected || !isConnected) && lwsPendingApproval == null;
       throw TxBuildFailure(
         notConnected ? TxBuildProblem.notConnected : TxBuildProblem.other,
@@ -2657,10 +2684,11 @@ class MoneroWallet extends CryptoWallet {
   /// Hands a payment just broadcast to the metadata backup, with its
   /// destination and transaction key.
   ///
-  /// Ideally this record is written before the broadcast; monero_c has no way
-  /// to read a pending transaction's keys yet, so it is written straight after,
-  /// before the refresh and store below. A payment wallet2 split into several
-  /// transactions is left to the history scan, which knows each one's amounts.
+  /// Ideally this record is written before the broadcast; [MoneroBackend] has
+  /// no way to read a pending transaction's keys, so it is written straight
+  /// after, before the refresh and store below. A payment the backend split
+  /// into several transactions ([MoneroBackend.pendingTxIds]) is left to the
+  /// history scan, which knows each one's amounts.
   Future<void> _recordSentPayment(
     MoneroPendingTransaction pending,
     List<String> txids,

@@ -14,6 +14,7 @@ packages/
   wallet_infra/      transport, storage, logging, at-rest crypto (no coin or app knowledge)
   wallet_domain/     CryptoWallet, WalletManager, seeds, stores, alias policy
   wallet_monero/     Monero: light-wallet server and full node; polyseed, BIP39, 25-word
+  wallet_monero_oxide/  wallet_monero's native backend, in Rust on monero-oxide (proof of concept)
   wallet_bitcoin/    Bitcoin and testnet: BIP84 over Electrum
   wallet_ethereum/   Ethereum, Sepolia and ERC-20: JSON-RPC plus Blockscout history
   wallet_openalias/  OpenAlias resolution over Tor, DNSSEC-validated (Rust FFI)
@@ -23,9 +24,9 @@ packages/
   wallet_background/ background sync and incoming-transaction notifications, view-only
   wallet_fiat/       fiat exchange rates from Kraken
   wallet_ui/         shared Flutter widgets, the route policy and the payment-link gate
-scripts/             reproducible-build tooling for monero_c and the Tor toolchain
+scripts/             reproducible-build tooling for the Rust toolchains, and the CA bundle refresh
 Dockerfile.builder   pinned build image
-test_fixtures/       manifest for the generated Monero test wallets
+test_fixtures/       wallet2's addresses for published Monero test seeds
 ```
 
 One package per capability, so an app compiles only what it uses.
@@ -67,7 +68,8 @@ cd packages/wallet_domain && flutter test
 
 Format the three directories listed above rather than `.`. `dart format` reads
 `page_width` from `analysis_options.yaml` but ignores its `exclude:`, so `.`
-rewrites the vendored cargokit build tool under `wallet_openalias`.
+rewrites the vendored cargokit build tools under `wallet_openalias` and
+`wallet_monero_oxide`.
 
 ### Working on an app and the core together
 
@@ -144,9 +146,10 @@ Copy the values from the root `pubspec.yaml`.
 
 Everything is pinned to a commit to make builds verifiable.
 
-- `monero_c`: `magicgrants/monero_c@97e2331`, a Monero-only fork with OpenSSL
-  3.5, no libunbound, polyseed 3 and lwsf, carrying
-  `Wallet_estimateTransactionFee`.
+- `monero-oxide`: every crate at one commit (`a6b4670`), and the seed crates
+  from `kayabaNerve/monero-wallet-util@797fe70`, in
+  `packages/wallet_monero_oxide/rust/Cargo.toml`. That package's README has
+  what it keeps from monero-oxide and what it does not do yet.
 - `tor_ffi_plugin`: `MAGICGrants/tor@609b2dd`, a fork of `cypherstack/tor`
   `native-0.2.0` that uses rustls (ring) instead of OpenSSL, and whose build
   hook sets a fixed `SOURCE_DATE_EPOCH` and remaps the cargo home, so the Tor
@@ -155,10 +158,9 @@ Everything is pinned to a commit to make builds verifiable.
   upstream still has.
 
 `scripts/` holds the build tooling, since this repo owns the pins. Apps get it
-as a git submodule. The F-Droid recipe already sets `submodules: true`, so
-nothing changes there, and F-Droid still builds monero_c from source.
+as a git submodule. The F-Droid recipe already sets `submodules: true`.
 
-Two of the scripts look odd:
+One of the scripts looks odd:
 
 - `pin-tor-rust-toolchain.sh` patches cargokit after it is fetched. cargokit
   hardcodes `rustup run stable`, a channel that moves over time, and its config
@@ -166,105 +168,52 @@ Two of the scripts look odd:
   fetched package is the only way to fix the compiler version. Since
   `native-0.2.0` Tor no longer uses cargokit: its native-assets build hook
   builds with the toolchain pinned in the package's own `rust-toolchain.toml`
-  (Rust 1.99.1) and `cargo --locked`, so the script now matters only for
-  `wallet_openalias`, whose cargokit copy it patches the same way.
-- `fix-linux-moneroc-execstack.sh` clears the executable-stack flag on the Linux
-  monero_c library. Without it, hardened kernels refuse to load the library.
+  (Rust 1.99.1) and `cargo --locked`, so the script matters for the two
+  cargokit copies, `wallet_openalias`'s and `wallet_monero_oxide`'s.
 
-Two more guard TLS:
-
-- `check-moneroc-openssldir.sh` fails when a monero_c library's OpenSSL would
-  look for certificates or `openssl.cnf` under its build directory. CI builds in
-  `/tmp`, so on a user's machine that path is one any local account can create.
-- `update-cacert.sh` refreshes the CA bundle (see below).
+`update-cacert.sh` refreshes the CA bundle (see below).
 
 ## TLS to Monero servers
 
 Every TLS connection to an LWS or a node is verified against one CA set,
-Mozilla's, shipped as `packages/wallet_infra/assets/cacert.pem`. The native
-library gets it as a file (`CaBundle.path()`, written into the app's own
-directory); Dart's requests to the same server use `CaBundle.securityContext()`.
-The library's OpenSSL cannot use the Android or iOS store, so this is the only
-way to verify there, and using it everywhere keeps the platforms alike.
+Mozilla's, shipped as `packages/wallet_infra/assets/cacert.pem`. The Monero
+backend gets it as a file (`CaBundle.path()`, written into the app's own
+directory, handed over with `setCaFilePath`); Dart's requests to the same
+server use `CaBundle.securityContext()`. The backend's rustls is built without
+roots of its own, so it trusts that file and nothing else, and a missing bundle
+fails closed rather than falling back to a platform store.
+
+This is a choice, not a limitation: a light-wallet server is sent the view key,
+and a node sees which outputs the wallet asks about, so these connections trust
+one known set on every platform (older Androids included) and never a root
+only the device trusts, such as an enterprise or antivirus inspection root.
+Other coins' requests use the platform's store.
 
 Refresh the bundle at least once a year with `scripts/update-cacert.sh`; the
 nightly job fails once it is 400 days old.
 
-`package:wallet_monero/testing.dart` holds the TLS checks: LWS and node, direct
-and through SOCKS, against loopback servers with a throwaway PKI
-(`package:wallet_infra/testing.dart`, regenerated by
-`packages/wallet_infra/tool/make_test_pki.sh`). They run against a host build
-here and against the shipped binaries in each app:
+## Monero test seeds
 
-```bash
-cd packages/wallet_monero
-MONERO_LIB_PATH=/path/to/libwallet2_api_c.so flutter test test/native_tls_ffi_test.dart
-```
+`test_fixtures/wallets/MANIFEST.json` records the addresses wallet2 derived
+from published stagenet seeds (a polyseed, and a 25-word seed derived from a
+BIP39 mnemonic), so none can hold real value. A changed address means the
+derivation changed, which is otherwise silent: the wallet still opens, it just
+belongs to someone else.
 
-## Light-wallet sends
-
-`test/lwsf_send_ffi_test.dart` has LWSF build, sign and submit real
-transactions through the wallet's backend, against a loopback light-wallet
-server (`test/support/fake_lws.dart`) that reports outputs the test wallet
-really owns. It covers a send with change from the first account, the same from
-a second account, and a sweep of each account back to itself; Monero refuses
-to build any of them if LWSF gets the change address wrong. It then reads the
-submitted transaction back and checks that every output pays who it should,
-and opens to the right amount, and that the amount the wallet reports sending,
-before and after the send, is the amount the transaction pays.
-
-It needs a host build. The backend loads the library by name in each isolate
-it spawns, so its directory goes on the loader path too, as in `native.yml`:
-
-```bash
-cd packages/wallet_monero
-MONERO_LIB_PATH=/path/to/monero_libwallet2_api_c.so LD_LIBRARY_PATH=/path/to \
-  flutter test test/lwsf_send_ffi_test.dart
-```
-
-## Monero test wallets
-
-Ten prebuilt wallets that pin the seed-to-address derivation. Each is a real
-wallet directory in one state (restored from a polyseed, from a 25-word seed,
-node mode, a corrupt cache) plus the answer the code should give for it. A
-changed address means the derivation changed, which is otherwise silent: the
-wallet still opens, it just belongs to someone else.
-
-Generated rather than committed; only the manifest is tracked. The seeds are
-published and the wallets are stagenet, so none can hold real value.
-
-```bash
-cd packages/wallet_monero
-dart run tool/make_fixtures.dart            # generate
-dart run tool/make_fixtures.dart --verify   # check against the tracked manifest
-```
-
-Seven of the ten need a real Monero library, so set `MONERO_LIB_PATH` to the
-built `libwallet2_api_c`. Without it the generator builds only the three that
-need no FFI, and **rewrites the tracked manifest without the rest**. CI is a
-fresh checkout, so that is harmless there. Locally, run `git checkout --
-test_fixtures/wallets/MANIFEST.json` afterwards and do not commit it.
-
-Recorded addresses are cross-checked against a second, independent Monero
-implementation, so this does not just check monero_c against itself.
+Two independent implementations are checked against it:
+`packages/wallet_monero/test/fixture_known_answers_test.dart` derives the
+addresses in pure Dart (`blockchain_utils`), and the Rust backend's seed tests
+(`packages/wallet_monero_oxide/rust/src/seed.rs`) derive them with
+monero-oxide.
 
 ## CI
 
 `ci.yml` runs on every push: analysis, formatting and the unit tests for every
 package (wallet_fhse's against its native library, built in the job), plus
-`cargo test` for the OpenAlias resolver and a native-crypto job.
-Everything there uses `FakeMoneroBackend` rather than a real Monero library.
+`cargo test` for the OpenAlias resolver and for the Monero backend, and a
+native-crypto job. `wallet_monero`'s tests run `MoneroWallet` against
+`FakeMoneroBackend`; the backend's own tests drive node mode against a mock
+daemon.
 
-`native.yml` builds monero_c and runs `wallet_monero`'s tests against it,
-generating the test wallets on the way, and runs the TLS checks against the
-Windows build on Windows. It runs nightly rather than per-push, because
-building Monero from source takes tens of minutes. So between nightly runs a
-change to `wallet_monero` has only been tested against the fake.
-
-Each app's `native-tls.yml` runs the same TLS checks inside the app on an
-Android emulator, an iOS simulator, Linux and Windows, against the binaries it
-ships. It runs on pull requests that change those binaries or the lockfile.
-
-`build-monero-c.yml` is manual (`workflow_dispatch`). It builds the library for
-each target and uploads it as an artifact. Use it when you want a library to
-develop against locally.
+`native.yml` runs nightly the checks that depend on the date rather than on a
+change, such as the CA bundle's age.

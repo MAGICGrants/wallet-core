@@ -7,16 +7,16 @@ import 'package:wallet_infra/wallet_infra.dart';
 import 'package:wallet_monero/wallet_monero.dart';
 
 /// A light-wallet server that approves accounts by hand answers login with
-/// "unapproved", which LWSF reports only as text in its error string. The apps
-/// tell the user from [MoneroWallet.lwsPendingApproval], so it has to follow
-/// that string: set after a login or refresh that reports it, and gone again
-/// once the operator approves.
+/// "unapproved", which the backend reports only as text in its error string.
+/// The apps tell the user from [MoneroWallet.lwsPendingApproval], so it has to
+/// follow that string: set after a login or refresh that reports it, and gone
+/// again once the operator approves.
 void main() {
   late Directory tmp;
   late FakeMoneroBackend backend;
   late MoneroWallet wallet;
 
-  // LWSF's own wording, from its src/error.cpp.
+  // lwsf's wording, from its src/error.cpp, which the backend keeps.
   const accountPending = 'Account needs approval on light-wallet-server';
   const importPending = 'Import/restore from height is awaiting approval';
 
@@ -84,7 +84,7 @@ void main() {
     await wallet.refresh();
     expect(wallet.lwsPendingApproval, LwsPendingApproval.account);
 
-    // LWSF clears the string on the next request that succeeds.
+    // The backend clears the string on the next request that succeeds.
     backend.refreshErrorString = '';
     await wallet.refresh();
     expect(wallet.lwsPendingApproval, isNull);

@@ -1,0 +1,4 @@
+# The toolchain monero-oxide itself pins (its rust-toolchain.toml at the
+# pinned commit). monero-wallet needs >= 1.89. rustup installs it if missing.
+[toolchain]
+channel = "1.97.1"

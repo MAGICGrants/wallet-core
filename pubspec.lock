@@ -721,15 +721,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.0.0"
-  monero:
-    dependency: transitive
-    description:
-      path: "impls/monero.dart"
-      ref: "97e2331a7eed215cea62017a2b686eab092a401e"
-      resolved-ref: "97e2331a7eed215cea62017a2b686eab092a401e"
-      url: "https://github.com/magicgrants/monero_c"
-    source: git
-    version: "0.0.0"
   native_toolchain_rust:
     dependency: transitive
     description:

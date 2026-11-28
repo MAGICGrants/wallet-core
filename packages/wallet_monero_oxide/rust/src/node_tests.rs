@@ -1,0 +1,1415 @@
+//! Node mode against a mock daemon: nodes behind the wallet, a chain that
+//! changes under it, another network, payments found by the scan, lost and
+//! refused broadcasts, the settling of unmined sends, and the pool.
+
+use super::*;
+use std::{
+  path::PathBuf,
+  sync::{Arc, Mutex},
+};
+
+use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
+
+use monero_wallet::{
+  ed25519::{Commitment, CompressedPoint},
+  ringct::{EncryptedAmount, PrunedRctProofs, RctBase, RctType},
+  transaction::Output,
+};
+
+use crate::{
+  file::FileKey,
+  keys::{hash_to_dscalar, mpoint, mscalar, AccountKeys},
+  state::{Mode, SeedRecord, SentTx, WalletData},
+  test_support::{json, random_keys, random_scalar, serve, serve_counting, temp_path, Handler},
+  wallet::{Wallet, WalletCell},
+};
+
+// ----- Just enough epee for `get_blocks.bin` -----
+
+fn varint(n: u64) -> Vec<u8> {
+  if n < 1 << 6 {
+    vec![(n << 2) as u8]
+  } else if n < 1 << 14 {
+    (((n << 2) | 1) as u16).to_le_bytes().to_vec()
+  } else if n < 1 << 30 {
+    (((n << 2) | 2) as u32).to_le_bytes().to_vec()
+  } else {
+    ((n << 2) | 3).to_le_bytes().to_vec()
+  }
+}
+fn field(name: &str, kind: u8, value: Vec<u8>) -> Vec<u8> {
+  let mut f = vec![name.len() as u8];
+  f.extend_from_slice(name.as_bytes());
+  f.push(kind);
+  f.extend(value);
+  f
+}
+fn object(fields: Vec<Vec<u8>>) -> Vec<u8> {
+  let mut o = varint(fields.len() as u64);
+  for f in fields {
+    o.extend(f);
+  }
+  o
+}
+fn string(s: &[u8]) -> Vec<u8> {
+  let mut v = varint(s.len() as u64);
+  v.extend_from_slice(s);
+  v
+}
+fn objects(items: Vec<Vec<u8>>) -> Vec<u8> {
+  let mut v = varint(items.len() as u64);
+  for i in items {
+    v.extend(i);
+  }
+  v
+}
+fn u64s(items: &[u64]) -> Vec<u8> {
+  let mut v = varint(items.len() as u64);
+  for i in items {
+    v.extend_from_slice(&i.to_le_bytes());
+  }
+  v
+}
+fn root(fields: Vec<Vec<u8>>) -> Vec<u8> {
+  let mut r = b"\x01\x11\x01\x01\x01\x01\x02\x01".to_vec();
+  r.push(1);
+  r.extend(object(fields));
+  r
+}
+const STRING: u8 = 10;
+const OBJECT_ARRAY: u8 = 12 | 0x80;
+const U64_ARRAY: u8 = 5 | 0x80;
+
+/// A `get_blocks.bin` answer: miner-transaction-only blocks, each with the
+/// first RingCT index it claims.
+fn blocks_bin(blocks: &[(Block, u64)]) -> Vec<u8> {
+  let entries = blocks
+    .iter()
+    .map(|(b, _)| object(vec![field("block", STRING, string(&b.serialize()))]))
+    .collect();
+  let indices = blocks
+    .iter()
+    .map(|(b, first)| {
+      let n = b.miner_transaction().prefix().outputs.len() as u64;
+      let idx: Vec<u64> = (0..n).map(|i| first + i).collect();
+      object(vec![field(
+        "indices",
+        OBJECT_ARRAY,
+        objects(vec![object(vec![field("indices", U64_ARRAY, u64s(&idx))])]),
+      )])
+    })
+    .collect();
+  root(vec![
+    field("status", STRING, string(b"OK")),
+    field("blocks", OBJECT_ARRAY, objects(entries)),
+    field("output_indices", OBJECT_ARRAY, objects(indices)),
+  ])
+}
+
+/// What a mock block's miner transaction pays: its public key `R` and the
+/// output's one-time key.
+type Payment = ([u8; 32], [u8; 32]);
+
+/// The miner reward every mock block pays.
+const REWARD: u64 = 600_000_000_000;
+
+/// A payment to `keys`' subaddress `(0, index)` (0: the primary address):
+/// `P = Hs(8 v R || 0) G + D`, for a random `R`.
+fn payment_to(keys: &AccountKeys, index: u32) -> Payment {
+  let r = &random_scalar() * ED25519_BASEPOINT_TABLE;
+  let shared = keys.output_shared_scalar(&r, 0);
+  let key = &shared * ED25519_BASEPOINT_TABLE + keys.subaddress_spend_public(0, index);
+  (r.compress().to_bytes(), key.compress().to_bytes())
+}
+
+/// A block whose miner transaction pays one RingCT output: `payment`, or to
+/// no one we know.
+fn fake_block(height: usize, previous: [u8; 32], payment: Option<Payment>) -> Block {
+  let g = curve25519_dalek::constants::ED25519_BASEPOINT_POINT.compress().to_bytes();
+  let (tx_public, key) = payment.unwrap_or((g, g));
+  let mut extra = vec![1u8];
+  extra.extend_from_slice(&tx_public);
+  let tx = Transaction::V2 {
+    prefix: TransactionPrefix {
+      additional_timelock: Timelock::Block(height + 60),
+      inputs: vec![Input::Gen(height)],
+      outputs: vec![Output {
+        amount: Some(REWARD),
+        key: CompressedPoint::from(key),
+        view_tag: None,
+      }],
+      extra,
+    },
+    proofs: None,
+  };
+  Block::new(
+    BlockHeader {
+      hardfork_version: 16,
+      hardfork_signal: 16,
+      timestamp: 1_700_000_000 + height as u64,
+      previous,
+      nonce: 0,
+    },
+    tx,
+    vec![],
+  )
+  .unwrap()
+}
+
+fn requested_start(body: &[u8]) -> u64 {
+  u64::from_le_bytes(body[32..40].try_into().unwrap())
+}
+
+fn requested_count(body: &[u8]) -> u64 {
+  u64::from_le_bytes(body[body.len() - 8..].try_into().unwrap())
+}
+
+fn json_rpc_method(body: &[u8]) -> (String, serde_json::Value) {
+  let v: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+  if v.is_array() {
+    return ("batch".into(), v);
+  }
+  (v["method"].as_str().unwrap_or("").to_owned(), v["params"].clone())
+}
+
+/// The hash the mock reports for block `n` (and the wallet remembers).
+fn h(n: u64) -> String {
+  hex::encode(monero_wallet::primitives::keccak256(n.to_le_bytes()))
+}
+
+/// The first RingCT index of block `n` on the mock's chain: one per block.
+fn ringct_at(n: u64) -> u64 {
+  1_000_000 + n
+}
+
+/// The hash of block `n` on the branch a reorganization switched to.
+fn h_alt(n: u64) -> String {
+  h(n + 1_000_000_000)
+}
+
+/// What the mock daemon does.
+#[derive(Default)]
+struct Chain {
+  tip: u64,
+  /// The node's chain differs from `h(n)` above this height (`h_alt`): a
+  /// reorganization the wallet has not seen.
+  reorg_above: Option<u64>,
+  /// Called once, at the first block hash request: the wallet's state moving
+  /// while a sync waits on the node.
+  on_hash: Option<Box<dyn FnOnce() + Send>>,
+  /// Added to every block's claimed first RingCT index.
+  ringct_shift: u64,
+  /// What the miner transaction of these blocks pays.
+  payments: std::collections::BTreeMap<u64, Payment>,
+  /// Block hash requests (other than the genesis block) fail.
+  fail_hashes: bool,
+  /// Block 0 is not testnet's genesis block.
+  wrong_genesis: bool,
+  /// The first block served builds on this, not on `h(start - 1)`.
+  first_previous: Option<[u8; 32]>,
+  /// `get_blocks.bin` start heights asked for.
+  starts: Vec<u64>,
+  /// The first request for the batch starting here loses its connection, as
+  /// monerod drops one over its per-address limit.
+  drop_once: Option<u64>,
+  /// Called once, at the first `get_blocks.bin` request: the wallet's state
+  /// moving while its blocks download.
+  on_blocks: Option<Box<dyn FnOnce() + Send>>,
+  /// Hashes of the blocks served, which replace `h(n)` from then on.
+  served: std::collections::BTreeMap<u64, [u8; 32]>,
+  /// `send_raw_transaction`: `None` loses the reply, `Some(reason)` refuses.
+  broadcast_refusal: Option<Option<String>>,
+  broadcasts: usize,
+  /// `get_transaction_pool_hashes`.
+  pool: Vec<String>,
+  /// `get_transactions`: what it serves for each pool transaction, by hash.
+  /// A hash not here is missing, as one that left the pool.
+  pool_txs: std::collections::BTreeMap<String, serde_json::Value>,
+  /// The hashes each `get_transactions` request asked for.
+  tx_requests: Vec<Vec<String>>,
+}
+
+/// The hash block `n` builds on: the block served below it, else `h(n - 1)`.
+/// Batches downloaded side by side can arrive out of order, so a gap above
+/// the highest block served is filled first, as its batch would have been.
+fn previous_of(c: &mut Chain, n: u64) -> [u8; 32] {
+  let before = n - 1;
+  if let Some(hash) = c.served.get(&before) {
+    return *hash;
+  }
+  let Some((&last, &hash)) = c.served.range(..before).next_back() else {
+    return hex::decode(h(before)).unwrap().try_into().unwrap();
+  };
+  let mut previous = hash;
+  for m in last + 1..=before {
+    previous = fake_block(m as usize, previous, c.payments.get(&m).copied()).hash();
+    c.served.insert(m, previous);
+  }
+  previous
+}
+
+fn daemon(chain: Arc<Mutex<Chain>>) -> Handler {
+  Arc::new(move |route, body| {
+    let mut c = chain.lock().unwrap();
+    match route {
+      "get_height" => json(serde_json::json!({"height": c.tip + 1, "status": "OK"})),
+      "json_rpc" => match json_rpc_method(body) {
+        (m, _) if m == "batch" => json(serde_json::json!([])),
+        (m, p) if m == "on_get_block_hash" => {
+          let n = p[0].as_u64().unwrap();
+          if n == 0 {
+            let genesis = if c.wrong_genesis { h(0) } else { TESTNET_GENESIS.to_owned() };
+            return json(serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": genesis}));
+          }
+          if c.fail_hashes {
+            return (500, vec![]);
+          }
+          if let Some(hook) = c.on_hash.take() {
+            hook();
+          }
+          let hash = match (c.served.get(&n), c.reorg_above) {
+            (Some(served), _) => hex::encode(served),
+            (None, Some(fork)) if n > fork => h_alt(n),
+            (None, _) => h(n),
+          };
+          json(serde_json::json!({"jsonrpc": "2.0", "id": 0, "result": hash}))
+        }
+        other => panic!("unexpected {other:?}"),
+      },
+      "get_blocks.bin" => {
+        let start = requested_start(body) as usize;
+        let count = requested_count(body) as usize;
+        c.starts.push(start as u64);
+        if let Some(hook) = c.on_blocks.take() {
+          hook();
+        }
+        if c.drop_once == Some(start as u64) {
+          c.drop_once = None;
+          return (0, vec![]);
+        }
+        let mut previous = match c.first_previous.take() {
+          Some(previous) => previous,
+          None => previous_of(&mut c, start as u64),
+        };
+        let mut blocks = vec![];
+        for n in start..start + count {
+          let b = fake_block(n, previous, c.payments.get(&(n as u64)).copied());
+          previous = b.hash();
+          c.served.insert(n as u64, previous);
+          blocks.push((b, ringct_at(n as u64) + c.ringct_shift));
+        }
+        (200, blocks_bin(&blocks))
+      }
+      "send_raw_transaction" => {
+        c.broadcasts += 1;
+        // monerod's full answer; monero-daemon-rpc reads every field.
+        let answer = |status: &str, reason: &str, double_spend: bool| {
+          json(serde_json::json!({
+            "status": status, "reason": reason, "double_spend": double_spend,
+            "fee_too_low": false, "invalid_input": false, "invalid_output": false,
+            "low_mixin": false, "not_relayed": false, "overspend": false, "too_big": false,
+            "too_few_outputs": false,
+          }))
+        };
+        match &c.broadcast_refusal {
+          Some(None) => (0, vec![]),
+          Some(Some(reason)) => answer("Failed", reason, true),
+          None => answer("OK", "", false),
+        }
+      }
+      "get_transaction_pool_hashes" => {
+        json(serde_json::json!({"status": "OK", "tx_hashes": c.pool.clone()}))
+      }
+      "get_transactions" => {
+        let asked: Vec<String> = serde_json::from_slice::<serde_json::Value>(body).unwrap()
+          ["txs_hashes"]
+          .as_array()
+          .unwrap()
+          .iter()
+          .map(|hash| hash.as_str().unwrap().to_owned())
+          .collect();
+        c.tx_requests.push(asked.clone());
+        let (found, missed): (Vec<_>, Vec<_>) =
+          asked.into_iter().partition(|hash| c.pool_txs.contains_key(hash));
+        let txs: Vec<_> = found.iter().map(|hash| c.pool_txs[hash].clone()).collect();
+        json(serde_json::json!({"status": "OK", "txs": txs, "missed_tx": missed}))
+      }
+      other => panic!("unexpected route {other}"),
+    }
+  })
+}
+
+// ----- Wallets -----
+
+fn wallet(port: u16, restore: Option<u64>) -> Wallet {
+  let keys = random_keys(Network::Testnet);
+  let spend = keys.secret_spend_bytes().map(|s| Zeroizing::new(hex::encode(*s)));
+  let view = Zeroizing::new(keys.secret_view_hex());
+  let data = WalletData::new(1, Mode::Node, spend, view, SeedRecord::None, restore);
+  Wallet {
+    path: PathBuf::from("/nonexistent/node-test-wallet"),
+    keys,
+    data,
+    file_key: None,
+    background_key: None,
+    background_mode: false,
+    daemon_height: 0,
+    lws_logged_in: false,
+    lws_fees: None,
+    ca_pem: None,
+    endpoint: Some((format!("http://127.0.0.1:{port}"), String::new(), false)),
+    conn: None,
+    connected: false,
+    pool: Default::default(),
+  }
+}
+
+/// An output whose key opens with the wallet's spend key.
+fn owned(keys: &AccountKeys, tx: &str, amount: u64, height: u64, global_index: u64) -> OwnedOutput {
+  let offset = random_scalar();
+  let spend = dscalar(*keys.secret_spend_bytes().unwrap()).unwrap();
+  let key = mpoint(&(&(spend + offset) * ED25519_BASEPOINT_TABLE));
+  OwnedOutput {
+    tx: tx.to_owned(),
+    index_in_tx: 0,
+    global_index,
+    amount,
+    height: Some(height),
+    unlock_height: height + 10,
+    account: 0,
+    subaddress: 0,
+    output_key: hex::encode(key.compress().to_bytes()),
+    key_offset: Zeroizing::new(hex::encode(offset.to_bytes())),
+    mask: Zeroizing::new(hex::encode(random_scalar().to_bytes())),
+    key_image: hex::encode(keys.key_image(&key, &offset).unwrap()),
+    wallet_output: None,
+    spent: None,
+    burnt: false,
+    spend_candidates: vec![],
+  }
+}
+
+/// A wallet restored at 1000 that has scanned to `last`, remembering the
+/// mock's hashes, with two outputs.
+fn synced(w: &mut Wallet, last: u64) {
+  w.data.node.recent.clear();
+  for height in (last + 1 - RECENT_BLOCKS as u64)..=last {
+    w.data.node.recent.push_back((height, h(height), Some(ringct_at(height))));
+  }
+  w.data.node.next_height = Some(last + 1);
+  w.data.node.next_ringct_index = Some(ringct_at(last + 1));
+  w.data.synced_height = last + 1;
+  let a = owned(&w.keys, &"aa".repeat(32), 5_000_000_000_000, 1500, 4_000_000);
+  let b = owned(&w.keys, &"bb".repeat(32), 2_000_000_000_000, 1900, 4_000_100);
+  w.data.outputs = vec![a, b];
+}
+
+async fn synced_cell(chain: &Arc<Mutex<Chain>>) -> Arc<WalletCell> {
+  let port = serve(daemon(chain.clone())).await;
+  let mut w = wallet(port, Some(1000));
+  synced(&mut w, 1999);
+  WalletCell::new(Ok(w))
+}
+
+/// (restore height, next height, next RingCT index, newest block, outputs)
+type Cursor = (Option<u64>, Option<u64>, Option<u64>, Option<u64>, usize);
+
+fn cursor(cell: &WalletCell) -> Cursor {
+  cell
+    .with(|w| {
+      Ok((
+        w.data.restore_height,
+        w.data.node.next_height,
+        w.data.node.next_ringct_index,
+        w.data.node.recent.back().map(|r| r.0),
+        w.data.outputs.len(),
+      ))
+    })
+    .unwrap()
+}
+
+const UNTOUCHED: Cursor = (Some(1000), Some(2000), Some(1_002_000), Some(1999), 2);
+
+// ----- Tests -----
+
+#[test]
+fn genesis_hashes_are_monero_s() {
+  // cryptonote_config.h: the genesis transaction and nonce of each network;
+  // the block is version 1.0, time 0, no parent (generate_genesis_block).
+  const MAIN_AND_TEST_TX: &str = "013c01ff0001ffffffffffff03029b2e4c0281c0b02e7c53291a94d1d0cbff8883f8024f5142ee494ffbbd08807121017767aafcde9be00dcfd098715ebcf7f410daebc582fda69d24a28e9d0bc890d1";
+  const STAGE_TX: &str = "013c01ff0001ffffffffffff0302df5d56da0c7d643ddd1ce61901c7bdc5fb1738bfe39fbe69c28a3a7032729c0f2101168d0c4ca86fb55a4cf6a36d31431be1c53a3bd7411bb24e8832410289fa6f3b";
+  for (tx, nonce, expected) in [
+    (MAIN_AND_TEST_TX, 10_000, MAINNET_GENESIS),
+    (MAIN_AND_TEST_TX, 10_001, TESTNET_GENESIS),
+    (STAGE_TX, 10_002, STAGENET_GENESIS),
+  ] {
+    let bytes = hex::decode(tx).unwrap();
+    let tx = Transaction::read(&mut bytes.as_slice()).unwrap();
+    let header = BlockHeader {
+      hardfork_version: 1,
+      hardfork_signal: 0,
+      timestamp: 0,
+      previous: [0; 32],
+      nonce,
+    };
+    let block = Block::new(header, tx, vec![]).unwrap();
+    assert_eq!(hex::encode(block.hash()), expected);
+  }
+}
+
+#[tokio::test]
+async fn a_node_one_block_behind_changes_nothing() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1998, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  cell.sync_once().await.unwrap();
+  assert_eq!(cursor(&cell), UNTOUCHED);
+  assert!(chain.lock().unwrap().starts.is_empty());
+}
+
+#[tokio::test]
+async fn a_node_far_behind_is_waited_for_then_followed() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1699, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  cell.sync_once().await.unwrap();
+  assert_eq!(cursor(&cell), UNTOUCHED, "nothing in common to compare: wait");
+
+  chain.lock().unwrap().tip = 2100;
+  cell.sync_once().await.unwrap();
+  let (restore, next, ringct, newest, outputs) = cursor(&cell);
+  assert_eq!(
+    (restore, next, ringct, newest, outputs),
+    (Some(1000), Some(2101), Some(ringct_at(2101)), Some(2100), 2)
+  );
+  assert_eq!(chain.lock().unwrap().starts.first(), Some(&2000));
+}
+
+#[tokio::test]
+async fn a_node_behind_the_wallet_does_not_lock_its_outputs() {
+  // The wallet has scanned to 1999. Its outputs unlock at 1510 and 1910.
+  let chain = Arc::new(Mutex::new(Chain { tip: 1699, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let figures = |cell: &WalletCell| {
+    cell.with(|w| Ok((w.daemon_height, w.unlocked_balance(), w.data.balance()))).unwrap()
+  };
+  // Before any node has answered.
+  assert_eq!(figures(&cell), (0, 7_000_000_000_000, 7_000_000_000_000));
+
+  // A node still syncing, below the second output's unlock height.
+  cell.sync_once().await.unwrap();
+  assert_eq!(figures(&cell), (1700, 7_000_000_000_000, 7_000_000_000_000));
+}
+
+#[tokio::test]
+async fn a_failed_call_while_behind_leaves_the_wallet_as_it_was() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1899, fail_hashes: true, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  assert!(cell.sync_once().await.is_err());
+  assert_eq!(cursor(&cell), UNTOUCHED);
+
+  {
+    let mut c = chain.lock().unwrap();
+    c.fail_hashes = false;
+    c.tip = 2050;
+  }
+  cell.sync_once().await.unwrap();
+  assert_eq!(cursor(&cell).1, Some(2051));
+}
+
+#[tokio::test]
+async fn a_batch_that_does_not_build_on_the_wallet_is_refused() {
+  let chain = Arc::new(Mutex::new(Chain {
+    tip: 2000,
+    first_previous: Some([0x77; 32]),
+    ..Default::default()
+  }));
+  let cell = synced_cell(&chain).await;
+  let error = cell.sync_once().await.unwrap_err().message;
+  assert!(error.contains("chain changed"), "{error}");
+  assert_eq!(cursor(&cell), UNTOUCHED);
+}
+
+#[tokio::test]
+async fn a_first_batch_that_fails_its_check_downloads_nothing_else() {
+  let chain = Arc::new(Mutex::new(Chain {
+    tip: 2900,
+    first_previous: Some([0x77; 32]),
+    ..Default::default()
+  }));
+  let cell = synced_cell(&chain).await;
+  let error = cell.sync_once().await.unwrap_err().message;
+  assert!(error.contains("chain changed"), "{error}");
+  assert_eq!(chain.lock().unwrap().starts, [2000]);
+}
+
+#[tokio::test]
+async fn a_send_uses_only_what_the_node_unlocks() {
+  // The node at 1699, below the second output's unlock height (1910).
+  let chain = Arc::new(Mutex::new(Chain { tip: 1699, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  cell.sync_once().await.unwrap();
+  let (shown, spendable) = cell
+    .with(|w| {
+      let to = w.address(0, 0)?;
+      let input = w.build_input(&[(to, 1)], false, FeeRate::new(20_000, 10_000).unwrap())?;
+      Ok((w.unlocked_balance(), input.candidates.iter().map(|o| o.amount).collect::<Vec<_>>()))
+    })
+    .unwrap();
+  assert_eq!(shown, 7_000_000_000_000);
+  assert_eq!(spendable, [5_000_000_000_000]);
+}
+
+#[tokio::test]
+async fn a_node_on_another_network_is_refused() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2100, wrong_genesis: true, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let error = cell.sync_once().await.unwrap_err().message;
+  assert!(error.contains("different network"), "{error}");
+  assert_eq!(cursor(&cell), UNTOUCHED);
+}
+
+#[test]
+fn the_subaddress_window_stops_at_the_limit() {
+  assert_eq!(window_for(150), 150 + SUBADDRESS_LOOKAHEAD);
+  assert_eq!(window_for(u32::MAX), MAX_SUBADDRESS + SUBADDRESS_LOOKAHEAD);
+}
+
+#[test]
+fn a_burnt_duplicate_does_not_take_the_real_outputs_spend() {
+  let mut w = wallet(1, Some(1000));
+  w.data.node.next_height = Some(2000);
+  let real = owned(&w.keys, &"aa".repeat(32), 5_000_000_000_000, 1500, 4_000_000);
+  // The duplicate repeats the real output's key, so has its key image too.
+  let mut dust = real.clone();
+  dust.tx = "dd".repeat(32);
+  dust.global_index = 4_000_500;
+  dust.amount = 1;
+  dust.burnt = true;
+  let image: [u8; 32] = hex::decode(&real.key_image).unwrap().try_into().unwrap();
+  w.data.outputs = vec![real, dust];
+
+  let block = BlockScan {
+    height: 2000,
+    hash: [1; 32],
+    timestamp: 0,
+    ringct_before: None,
+    ringct_after: None,
+    miner_tx: [2; 32],
+    outputs: vec![],
+    spends: vec![([3; 32], 1_000, vec![(image, vec![4_000_000])])],
+  };
+  let mut index = ScanIndex::new(&w.data);
+  apply_block(&mut w, &mut index, block).unwrap();
+
+  assert_eq!(
+    w.data.outputs[0].spent.as_ref().map(|s| s.tx.as_str()),
+    Some(hex::encode([3; 32]).as_str())
+  );
+  assert!(w.data.outputs[1].spent.is_none());
+  assert_eq!(w.data.balance(), 0);
+  assert_eq!(w.data.txs[&hex::encode([3; 32])].spent, 5_000_000_000_000);
+}
+
+/// A wallet that can save, for broadcasts (a sent transaction is saved at
+/// once).
+fn saving_wallet(port: u16) -> (Wallet, PathBuf) {
+  let mut w = wallet(port, Some(1000));
+  let path = temp_path("oxide-node-test");
+  w.path = path.clone();
+  w.file_key = Some(FileKey::new("test password").unwrap());
+  (w, path)
+}
+
+fn built() -> crate::send::BuiltTx {
+  let tx: Transaction = fake_block(5, [0; 32], None).miner_transaction().clone();
+  crate::send::BuiltTx {
+    hash: tx.hash(),
+    tx,
+    amount: 1,
+    fee: 1,
+    change: 0,
+    destinations: vec![],
+    key_images: vec!["ee".repeat(32)],
+    tx_key: Zeroizing::new("00".repeat(32)),
+  }
+}
+
+#[tokio::test]
+async fn a_lost_broadcast_reply_is_unknown_and_the_send_is_kept() {
+  let chain = Arc::new(Mutex::new(Chain { broadcast_refusal: Some(None), ..Default::default() }));
+  let port = serve(daemon(chain.clone())).await;
+  let (w, path) = saving_wallet(port);
+  let cell = WalletCell::new(Ok(w));
+
+  let error = cell.commit(&built()).await.unwrap_err().message;
+  let _ = std::fs::remove_file(&path);
+
+  assert_eq!(chain.lock().unwrap().broadcasts, 1);
+  // MoneroWallet reads "rejected" (and the like) as "nothing moved".
+  assert!(!error.to_lowercase().contains("rejected"), "{error}");
+  assert!(error.contains("may or may not be in the network"), "{error}");
+  let (sent, pending) =
+    cell.with(|w| Ok((w.data.sent.len(), w.data.pending_key_images().len()))).unwrap();
+  assert_eq!((sent, pending), (1, 1), "recorded: its key kept, its inputs reserved");
+}
+
+#[tokio::test]
+async fn a_refused_broadcast_is_a_rejection_and_nothing_is_kept() {
+  let chain = Arc::new(Mutex::new(Chain {
+    broadcast_refusal: Some(Some("double spend".to_owned())),
+    ..Default::default()
+  }));
+  let port = serve(daemon(chain.clone())).await;
+  let (w, path) = saving_wallet(port);
+  let cell = WalletCell::new(Ok(w));
+
+  let error = cell.commit(&built()).await.unwrap_err().message;
+  let _ = std::fs::remove_file(&path);
+
+  assert!(error.starts_with("transaction rejected"), "{error}");
+  assert_eq!(cell.with(|w| Ok(w.data.sent.len())).unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_built_transaction_commits_once_and_goes_with_its_wallet() {
+  use crate::api::{dispatch, register_built};
+  let chain = Arc::new(Mutex::new(Chain {
+    broadcast_refusal: Some(Some("fee too low".to_owned())),
+    ..Default::default()
+  }));
+  let port = serve(daemon(chain.clone())).await;
+  let (w, path) = saving_wallet(port);
+  let (wallet, tx) = register_built(WalletCell::new(Ok(w)), built());
+  let call = move |method: &'static str| {
+    let params = serde_json::json!({"wallet": wallet, "tx": tx, "store": false});
+    tokio::task::spawn_blocking(move || dispatch(method, &params))
+  };
+
+  // Refused: an error, and the transaction stays built for a retry.
+  assert_eq!(call("tx.commit").await.unwrap().unwrap(), serde_json::json!(false));
+  let error = call("tx.error").await.unwrap().unwrap();
+  assert!(error.as_str().unwrap().starts_with("transaction rejected"), "{error}");
+  assert_eq!(call("tx.status").await.unwrap().unwrap(), serde_json::json!(1));
+
+  // Accepted on the retry, which clears the error; a second commit sends nothing.
+  chain.lock().unwrap().broadcast_refusal = None;
+  assert_eq!(call("tx.commit").await.unwrap().unwrap(), serde_json::json!(true));
+  assert_eq!(call("tx.status").await.unwrap().unwrap(), serde_json::json!(0));
+  assert_eq!(call("tx.commit").await.unwrap().unwrap(), serde_json::json!(true));
+  assert_eq!(chain.lock().unwrap().broadcasts, 2);
+
+  // Closing the wallet drops what was built from it.
+  assert_eq!(call("wallet.close").await.unwrap().unwrap(), serde_json::json!(true));
+  let gone = call("tx.status").await.unwrap().unwrap_err().message;
+  let _ = std::fs::remove_file(&path);
+  assert_eq!(gone, "unknown transaction handle");
+}
+
+#[test]
+fn only_a_connection_never_made_counts_as_never_sent() {
+  use crate::error::ErrorKind;
+  use monero_wallet::interface::InterfaceError;
+  let kind = |message: &str| Error::from(InterfaceError::InterfaceError(message.into())).kind;
+  assert_eq!(
+    kind("could not connect: error sending request: tcp connect error"),
+    ErrorKind::NotConnected
+  );
+  assert_eq!(
+    kind("error sending request: connection closed before message completed"),
+    ErrorKind::Other
+  );
+  assert_eq!(
+    crate::wallet::unconfirmed_detail("proxy said: rejected"),
+    "no answer from the server"
+  );
+  assert_eq!(crate::wallet::unconfirmed_detail("operation timed out"), "operation timed out");
+}
+
+/// A wallet synced to 1999 with one unmined send, sent long enough ago.
+async fn wallet_with_unmined_send(chain: &Arc<Mutex<Chain>>) -> (Arc<WalletCell>, String) {
+  let port = serve(daemon(chain.clone())).await;
+  let mut w = wallet(port, Some(1000));
+  synced(&mut w, 1999);
+  let input = w.data.outputs[0].key_image.clone();
+  let hash = "5e".repeat(32);
+  w.data.sent.insert(
+    hash.clone(),
+    SentTx {
+      hash: hash.clone(),
+      tx_key: Zeroizing::new(String::new()),
+      destinations: vec![],
+      amount: 1_000_000_000_000,
+      fee: 30_000_000,
+      change: 3_999_970_000_000,
+      sent_at: 0,
+      key_images: vec![input],
+      sent_height: 1990,
+      failed: false,
+    },
+  );
+  (WalletCell::new(Ok(w)), hash)
+}
+
+#[tokio::test]
+async fn an_unmined_send_out_of_the_pool_is_given_up() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let (cell, hash) = wallet_with_unmined_send(&chain).await;
+  let before = cell.with(|w| Ok(w.data.balance())).unwrap();
+  assert_eq!(before, 2_000_000_000_000 + 3_999_970_000_000, "its change counts while it waits");
+
+  cell.sync_once().await.unwrap();
+  let (failed, pending, balance) = cell
+    .with(|w| Ok((w.data.sent[&hash].failed, w.data.pending_key_images().len(), w.data.balance())))
+    .unwrap();
+  assert!(failed);
+  assert_eq!(pending, 0, "its input is spendable again");
+  assert_eq!(balance, 7_000_000_000_000);
+  let history = cell.with(|w| Ok(w.history(false))).unwrap();
+  let entry = history.as_array().unwrap().iter().find(|t| t["hash"] == hash.as_str()).unwrap();
+  assert_eq!((entry["isFailed"].as_bool(), entry["fee"].as_str()), (Some(true), Some("0")));
+
+  // Seen in the pool again: pending again.
+  chain.lock().unwrap().pool = vec![hash.clone()];
+  cell.sync_once().await.unwrap();
+  assert!(!cell.with(|w| Ok(w.data.sent[&hash].failed)).unwrap());
+}
+
+#[tokio::test]
+async fn an_unmined_send_in_the_pool_stays_pending() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let (cell, hash) = wallet_with_unmined_send(&chain).await;
+  chain.lock().unwrap().pool = vec![hash.clone()];
+  cell.sync_once().await.unwrap();
+  let (failed, pending) =
+    cell.with(|w| Ok((w.data.sent[&hash].failed, w.data.pending_key_images().len()))).unwrap();
+  assert!(!failed);
+  assert_eq!(pending, 1);
+}
+
+#[tokio::test]
+async fn a_reorganization_is_rolled_back_to_the_fork_and_rescanned() {
+  let chain =
+    Arc::new(Mutex::new(Chain { tip: 2005, reorg_above: Some(1990), ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  // A payment and a spend in a block the reorganization removes.
+  cell
+    .with(|w| {
+      let orphaned = owned(&w.keys, &"cc".repeat(32), 1_000_000_000_000, 1995, 4_000_200);
+      w.data.outputs.push(orphaned);
+      w.data.outputs[0].spent = Some(SpentBy { tx: "dd".repeat(32), height: Some(1995) });
+      Ok(())
+    })
+    .unwrap();
+
+  cell.sync_once().await.unwrap();
+
+  assert_eq!(chain.lock().unwrap().starts, vec![1991], "rescanned from the block after the fork");
+  let (restore, next, ringct, newest, outputs) = cursor(&cell);
+  assert_eq!(
+    (restore, next, ringct, newest, outputs),
+    (Some(1000), Some(2006), Some(ringct_at(2006)), Some(2005), 2)
+  );
+  let (spent, kept_1990) = cell
+    .with(|w| {
+      let kept = w.data.node.recent.iter().find(|r| r.0 == 1990).map(|r| r.1.clone());
+      Ok((w.data.outputs[0].spent.is_some(), kept))
+    })
+    .unwrap();
+  assert!(!spent, "the orphaned spend is undone");
+  assert_eq!(kept_1990, Some(h(1990)));
+}
+
+#[tokio::test]
+async fn a_reorganization_found_while_the_wallet_moved_on_is_left_to_the_next_sync() {
+  let chain =
+    Arc::new(Mutex::new(Chain { tip: 2005, reorg_above: Some(1990), ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let moved = cell.clone();
+  // As a background copy merged while the sync waited on the node.
+  chain.lock().unwrap().on_hash = Some(Box::new(move || {
+    moved
+      .with(|w| {
+        w.data.node.recent.push_back((2000, h_alt(2000), Some(ringct_at(2000))));
+        w.data.node.next_height = Some(2001);
+        Ok(())
+      })
+      .unwrap();
+  }));
+
+  cell.sync_once().await.unwrap();
+
+  let (_, next, _, newest, outputs) = cursor(&cell);
+  assert_eq!((next, newest, outputs), (Some(2001), Some(2000), 2), "nothing rolled back");
+  assert!(chain.lock().unwrap().starts.is_empty(), "nor scanned");
+}
+
+#[tokio::test]
+async fn a_node_claiming_another_ringct_index_is_refused() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2000, ringct_shift: 5, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let error = cell.sync_once().await.unwrap_err().message;
+  assert!(error.contains("invalid node"), "{error}");
+  assert_eq!(cursor(&cell), UNTOUCHED);
+}
+
+#[tokio::test]
+async fn payments_are_found_and_move_the_subaddress_window_on() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2002, ..Default::default() }));
+  let port = serve(daemon(chain.clone())).await;
+  let mut w = wallet(port, Some(1000));
+  synced(&mut w, 1999);
+  let first = payment_to(&w.keys, 150);
+  // 300 is beyond the 200 scanned at first, but within 200 of 150.
+  let second = payment_to(&w.keys, 300);
+  chain.lock().unwrap().payments = [(2000, first), (2001, second), (2002, first)].into();
+  let cell = WalletCell::new(Ok(w));
+
+  cell.sync_once().await.unwrap();
+
+  let (found, max_subaddress, balance) = cell
+    .with(|w| {
+      let found: Vec<_> = w.data.outputs[2..]
+        .iter()
+        .map(|o| (o.height, o.subaddress, o.amount, o.burnt, o.unlock_height))
+        .collect();
+      Ok((found, w.data.max_subaddress, w.data.balance()))
+    })
+    .unwrap();
+  assert_eq!(
+    found,
+    vec![
+      (Some(2000), 150, REWARD, false, 2060),
+      (Some(2001), 300, REWARD, false, 2061),
+      // The same one-time key again: the burning bug, never counted.
+      (Some(2002), 150, REWARD, true, 2062),
+    ]
+  );
+  assert_eq!(max_subaddress, 300);
+  assert_eq!(balance, 7_000_000_000_000 + 2 * REWARD);
+}
+
+/// Blocks from `start` on, each paying the subaddress in `payments` (0: the
+/// primary address) or no one we know, with RingCT outputs from `ringct` on.
+fn scannable(
+  keys: &AccountKeys,
+  start: u64,
+  ringct: u64,
+  payments: &[Option<u32>],
+) -> Vec<ScannableBlock> {
+  let mut previous = [0; 32];
+  let mut blocks = Vec::new();
+  for (i, index) in payments.iter().enumerate() {
+    let block = fake_block(start as usize + i, previous, index.map(|n| payment_to(keys, n)));
+    previous = block.hash();
+    blocks.push(ScannableBlock {
+      block,
+      transactions: vec![],
+      output_index_for_first_ringct_output: Some(ringct + i as u64),
+    });
+  }
+  blocks
+}
+
+#[test]
+fn scanning_on_several_threads_finds_what_one_thread_finds() {
+  let keys = random_keys(Network::Testnet);
+  let mut payments = vec![None; 40];
+  // 150 is in the first window (200) and widens it to 350.
+  payments[3] = Some(150);
+  // 450 is beyond 350 here, so a scan block by block misses it.
+  payments[5] = Some(450);
+  // 300 is within 350 and widens the window to 500, which takes in 450.
+  payments[20] = Some(300);
+  payments[30] = Some(450);
+  payments[39] = Some(0);
+  let blocks = scannable(&keys, 7000, 5000, &payments);
+
+  for threads in [1, 2, 4, 16] {
+    let mut scanner = SubaddressScanner::new(keys.view_pair().unwrap());
+    let control = ScanControl::new(threads);
+    let scans = scan_blocks(&mut scanner, 0, 7000, blocks.clone(), Some(5000), None, &control);
+    let mut found = Vec::new();
+    for scan in scans.unwrap() {
+      for output in scan.outputs {
+        found.push((scan.height, output.subaddress().map_or(0, |s| s.address())));
+      }
+    }
+    assert_eq!(found, [(7003, 150), (7020, 300), (7030, 450), (7039, 0)], "{threads} threads");
+    assert_eq!(scanner.window, window_for(450), "{threads} threads");
+  }
+}
+
+#[test]
+fn the_first_block_that_fails_to_scan_is_the_one_reported() {
+  let keys = random_keys(Network::Testnet);
+  let mut blocks = scannable(&keys, 7000, 5000, &[None; 30]);
+  // monero-oxide refuses to scan blocks from a protocol it does not know.
+  for i in [12, 25] {
+    blocks[i].block.header.hardfork_version = 17;
+  }
+  let scanner = SubaddressScanner::new(keys.view_pair().unwrap());
+  for threads in [1, 4] {
+    let error =
+      scan_outputs(&scanner.scanner, &blocks, 7000, &ScanControl::new(threads)).unwrap_err();
+    assert!(error.to_string().contains("block 7012"), "{threads} threads: {error}");
+  }
+}
+
+#[test]
+fn a_stopped_sync_scans_no_further() {
+  let keys = random_keys(Network::Testnet);
+  let blocks = scannable(&keys, 7000, 5000, &[Some(0); 30]);
+  let scanner = SubaddressScanner::new(keys.view_pair().unwrap());
+  for threads in [1, 4] {
+    let control = ScanControl::new(threads);
+    drop(StopOnDrop(control.stop.clone()));
+    let error = scan_outputs(&scanner.scanner, &blocks, 7000, &control).unwrap_err();
+    assert!(error.to_string().contains("stopped"), "{threads} threads: {error}");
+  }
+}
+
+#[tokio::test]
+async fn batches_downloaded_side_by_side_are_scanned_in_order() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2949, ..Default::default() }));
+  let (port, connections) = serve_counting(daemon(chain.clone())).await;
+  let mut w = wallet(port, Some(1000));
+  synced(&mut w, 1999);
+  // In the first batch, one in the middle, and the last block.
+  let payments = [2050, 2555, 2949].map(|height| (height, payment_to(&w.keys, 0)));
+  chain.lock().unwrap().payments = payments.into();
+  let cell = WalletCell::new(Ok(w));
+
+  cell.sync_once().await.unwrap();
+
+  let (_, next, ringct, newest, _) = cursor(&cell);
+  assert_eq!((next, ringct, newest), (Some(2950), Some(ringct_at(2950)), Some(2949)));
+  let found = cell
+    .with(|w| {
+      Ok(w.data.outputs[2..].iter().map(|o| (o.height, o.global_index)).collect::<Vec<_>>())
+    })
+    .unwrap();
+  // Each with the output index the wallet tracked itself.
+  let expected = [2050, 2555, 2949].map(|h| (Some(h), ringct_at(h)));
+  assert_eq!(found, expected);
+
+  let mut starts = chain.lock().unwrap().starts.clone();
+  assert_eq!(starts.first(), Some(&2000), "the first batch alone");
+  starts.sort_unstable();
+  assert_eq!(starts, (2000..2950).step_by(BATCH).collect::<Vec<u64>>());
+  let opened = connections.load(std::sync::atomic::Ordering::SeqCst);
+  assert!((2..=LOCAL_FETCHES + 1).contains(&opened), "{opened} connections");
+}
+
+#[tokio::test]
+async fn a_download_that_fails_beside_others_is_fetched_again_alone() {
+  let chain =
+    Arc::new(Mutex::new(Chain { tip: 2949, drop_once: Some(2300), ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+
+  cell.sync_once().await.unwrap();
+
+  assert_eq!(cursor(&cell), (Some(1000), Some(2950), Some(ringct_at(2950)), Some(2949), 2));
+  let starts = chain.lock().unwrap().starts.clone();
+  assert_eq!(starts.iter().filter(|s| **s == 2300).count(), 2, "{starts:?}");
+}
+
+#[tokio::test]
+async fn a_first_download_that_fails_fails_the_sync() {
+  let chain =
+    Arc::new(Mutex::new(Chain { tip: 2949, drop_once: Some(2000), ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  assert!(cell.sync_once().await.is_err());
+  assert_eq!(cursor(&cell), UNTOUCHED);
+  assert_eq!(chain.lock().unwrap().starts, vec![2000], "nothing else downloaded");
+}
+
+#[tokio::test]
+async fn a_wallet_that_moved_on_during_the_download_is_left_to_the_next_sync() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2500, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let moved = cell.clone();
+  // As a background copy merged while the blocks downloaded.
+  chain.lock().unwrap().on_blocks = Some(Box::new(move || {
+    moved
+      .with(|w| {
+        w.data.node.recent.push_back((2000, h(2000), Some(ringct_at(2000))));
+        w.data.node.next_height = Some(2001);
+        w.data.node.next_ringct_index = Some(ringct_at(2001));
+        Ok(())
+      })
+      .unwrap();
+  }));
+
+  cell.sync_once().await.unwrap();
+
+  let (_, next, _, newest, outputs) = cursor(&cell);
+  assert_eq!((next, newest, outputs), (Some(2001), Some(2000), 2), "nothing applied");
+}
+
+#[test]
+fn nodes_on_public_addresses_get_fewer_downloads_at_once() {
+  for local in [
+    "http://127.0.0.1:18081",
+    "http://192.168.1.4:18081",
+    "http://10.0.0.2:18081",
+    "http://172.31.255.1:18081",
+    "http://[::1]:18081",
+    "http://[fe80::1]:18081",
+    "http://localhost:18081",
+    "http://node.local:18081",
+    "http://abcdefghijklmnop.onion:18081",
+    "http://example.b32.i2p",
+  ] {
+    assert_eq!(fetch_width(local), LOCAL_FETCHES, "{local}");
+  }
+  for public in [
+    "https://node.example.com:18089",
+    "http://172.32.0.1:18081",
+    "http://100.64.0.1:18081",
+    "http://8.8.8.8:18081",
+    "http://[2001:db8::1]:18081",
+    // monerod does not count IPv6 unique local addresses as private.
+    "http://[fd00::1]:18081",
+    "not a url",
+  ] {
+    assert_eq!(fetch_width(public), PUBLIC_FETCHES, "{public}");
+  }
+}
+
+#[test]
+fn a_background_copy_remembers_how_far_back_it_rescanned() {
+  let mut w = wallet(1, Some(1000));
+  synced(&mut w, 1999);
+  w.data.is_background = true;
+  rollback(&mut w, Some(1950));
+  assert_eq!(w.data.background_rescanned_from, Some(1951));
+  rollback(&mut w, Some(1940));
+  assert_eq!(w.data.background_rescanned_from, Some(1941));
+  rollback(&mut w, None);
+  assert_eq!(w.data.background_rescanned_from, Some(1000));
+
+  // The main wallet keeps no such record.
+  let mut main = wallet(1, Some(1000));
+  synced(&mut main, 1999);
+  rollback(&mut main, Some(1950));
+  assert_eq!(main.data.background_rescanned_from, None);
+}
+
+// ----- The pool -----
+
+fn random_point() -> [u8; 32] {
+  (&random_scalar() * ED25519_BASEPOINT_TABLE).compress().to_bytes()
+}
+
+/// A pool transaction and what `get_transactions` serves for it.
+struct PoolTx {
+  hash: String,
+  /// Its public key `R`.
+  tx_public: [u8; 32],
+  reply: serde_json::Value,
+}
+
+/// A pool transaction with one RingCT output paying `amount` to `to`'s
+/// subaddress `(0, index)` (to no one we know with `None`), spending the
+/// outputs whose key images are `spends` (one we do not know of when empty).
+/// `tx_public` reuses another's `R`: paid to the same subaddress, the output
+/// repeats its one-time key (the burning bug).
+fn pool_tx(
+  to: Option<(&AccountKeys, u32)>,
+  amount: u64,
+  spends: &[&str],
+  fee: u64,
+  tx_public: Option<[u8; 32]>,
+) -> PoolTx {
+  let tx_public = match tx_public {
+    Some(r) => curve25519_dalek::edwards::CompressedEdwardsY(r).decompress().unwrap(),
+    None => &random_scalar() * ED25519_BASEPOINT_TABLE,
+  };
+  let (key, encrypted, commitment) = match to {
+    Some((keys, index)) => {
+      let shared = keys.output_shared_scalar(&tx_public, 0);
+      let key = &shared * ED25519_BASEPOINT_TABLE + keys.subaddress_spend_public(0, index);
+      let pad =
+        monero_wallet::primitives::keccak256([b"amount".as_slice(), &shared.to_bytes()].concat());
+      let encrypted = (amount ^ u64::from_le_bytes(pad[..8].try_into().unwrap())).to_le_bytes();
+      let mask = hash_to_dscalar(&[b"commitment_mask".as_slice(), &shared.to_bytes()].concat());
+      let commitment = Commitment::new(mscalar(&mask), amount).commit().compress();
+      (key.compress().to_bytes(), encrypted, commitment)
+    }
+    None => (random_point(), [0; 8], CompressedPoint::from(random_point())),
+  };
+  let foreign = [hex::encode(random_point())];
+  let images: Vec<&str> =
+    if spends.is_empty() { foreign.iter().map(String::as_str).collect() } else { spends.to_vec() };
+  let inputs = images
+    .iter()
+    .map(|image| Input::ToKey {
+      amount: None,
+      key_offsets: vec![7; 16],
+      key_image: CompressedPoint::from(bytes32(image).unwrap()),
+    })
+    .collect();
+  let mut extra = vec![1u8];
+  extra.extend_from_slice(&tx_public.compress().to_bytes());
+  let tx = Transaction::<Pruned>::V2 {
+    prefix: TransactionPrefix {
+      additional_timelock: Timelock::None,
+      inputs,
+      outputs: vec![Output { amount: None, key: CompressedPoint::from(key), view_tag: None }],
+      extra,
+    },
+    proofs: Some(PrunedRctProofs {
+      rct_type: RctType::ClsagBulletproofPlus,
+      base: RctBase {
+        fee,
+        pseudo_outs: vec![],
+        encrypted_amounts: vec![EncryptedAmount::Compact { amount: encrypted }],
+        commitments: vec![commitment],
+      },
+    }),
+  };
+  let prunable = random_point();
+  let hash = hex::encode(tx.hash_with_prunable_hash(prunable).unwrap());
+  let reply = serde_json::json!({
+    "tx_hash": hash, "as_hex": "", "pruned_as_hex": hex::encode(tx.serialize()),
+    "prunable_hash": hex::encode(prunable), "in_pool": true,
+  });
+  PoolTx { hash, tx_public: tx_public.compress().to_bytes(), reply }
+}
+
+/// Put `txs` in the mock's pool.
+fn add_to_pool(chain: &Arc<Mutex<Chain>>, txs: &[&PoolTx]) {
+  let mut c = chain.lock().unwrap();
+  for tx in txs {
+    c.pool.push(tx.hash.clone());
+    c.pool_txs.insert(tx.hash.clone(), tx.reply.clone());
+  }
+}
+
+fn entry(cell: &WalletCell, hash: &str) -> Option<serde_json::Value> {
+  let history = cell.with(|w| Ok(w.history(false))).unwrap();
+  history.as_array().unwrap().iter().find(|t| t["hash"] == hash).cloned()
+}
+
+fn balances(cell: &WalletCell) -> (u64, u64) {
+  cell.with(|w| Ok((w.data.balance(), w.unlocked_balance()))).unwrap()
+}
+
+const XMR: u64 = 1_000_000_000_000;
+
+#[tokio::test]
+async fn a_pool_payment_shows_pending_until_it_leaves_the_pool() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let paid =
+    cell.with(|w| Ok(pool_tx(Some((&w.keys, 7)), 1_500_000_000_000, &[], 0, None))).unwrap();
+  let other = pool_tx(None, 0, &[], 30_000_000, None);
+  add_to_pool(&chain, &[&paid, &other]);
+  let before = balances(&cell);
+
+  cell.sync_once().await.unwrap();
+
+  let found = entry(&cell, &paid.hash).expect("the pool payment is listed");
+  assert_eq!(found["direction"], 0);
+  assert_eq!(found["amount"], "1500000000000");
+  assert_eq!(found["isPending"], true);
+  assert_eq!((found["blockHeight"].as_u64(), found["confirmations"].as_u64()), (Some(0), Some(0)));
+  assert_eq!(found["subaddrIndex"], "7");
+  assert!(found["timestamp"].as_u64().unwrap() > 0, "shown at the time it was first seen");
+  assert!(entry(&cell, &other.hash).is_none(), "another wallet's transaction is not");
+  assert_eq!(balances(&cell), before, "neither balance counts it");
+
+  // Mined or dropped: gone from the pool, gone from the history.
+  chain.lock().unwrap().pool.clear();
+  cell.sync_once().await.unwrap();
+  assert!(entry(&cell, &paid.hash).is_none());
+}
+
+#[tokio::test]
+async fn each_pool_transaction_is_downloaded_once() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let (a, b, c) = (
+    pool_tx(None, 0, &[], 0, None),
+    pool_tx(None, 0, &[], 0, None),
+    pool_tx(None, 0, &[], 0, None),
+  );
+  add_to_pool(&chain, &[&a, &b]);
+  let asked = |chain: &Arc<Mutex<Chain>>| {
+    let mut asked: Vec<String> =
+      std::mem::take(&mut chain.lock().unwrap().tx_requests).into_iter().flatten().collect();
+    asked.sort();
+    asked
+  };
+
+  cell.sync_once().await.unwrap();
+  let mut both = vec![a.hash.clone(), b.hash.clone()];
+  both.sort();
+  assert_eq!(asked(&chain), both);
+
+  cell.sync_once().await.unwrap();
+  assert!(asked(&chain).is_empty(), "nothing new in the pool");
+
+  add_to_pool(&chain, &[&c]);
+  cell.sync_once().await.unwrap();
+  assert_eq!(asked(&chain), vec![c.hash.clone()]);
+}
+
+#[tokio::test]
+async fn a_pool_spend_of_our_output_shows_as_a_pending_send() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  // Sent from another device with the same seed: spends the 5 XMR output and
+  // pays 1 XMR of change back.
+  let spend = cell
+    .with(|w| {
+      let image = w.data.outputs[0].key_image.clone();
+      Ok(pool_tx(Some((&w.keys, 0)), XMR, &[&image], 30_000_000, None))
+    })
+    .unwrap();
+  add_to_pool(&chain, &[&spend]);
+  let before = balances(&cell);
+
+  cell.sync_once().await.unwrap();
+
+  let found = entry(&cell, &spend.hash).expect("listed");
+  assert_eq!(found["direction"], 1, "a send, not its change as a payment");
+  assert_eq!(found["amount"], (5 * XMR - XMR - 30_000_000).to_string());
+  assert_eq!(found["fee"], "30000000");
+  assert_eq!(found["isPending"], true);
+  assert_eq!(balances(&cell), before, "nothing changes until it is mined");
+}
+
+#[tokio::test]
+async fn our_own_send_in_the_pool_is_listed_once() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let (cell, _) = wallet_with_unmined_send(&chain).await;
+  let ours = cell
+    .with(|w| {
+      let image = w.data.outputs[0].key_image.clone();
+      let tx = pool_tx(Some((&w.keys, 0)), 3_999_970_000_000, &[&image], 30_000_000, None);
+      let mut sent = w.data.sent.pop_first().unwrap().1;
+      sent.hash = tx.hash.clone();
+      w.data.sent.insert(tx.hash.clone(), sent);
+      Ok(tx)
+    })
+    .unwrap();
+  add_to_pool(&chain, &[&ours]);
+
+  cell.sync_once().await.unwrap();
+
+  let history = cell.with(|w| Ok(w.history(false))).unwrap();
+  let listed: Vec<_> =
+    history.as_array().unwrap().iter().filter(|t| t["hash"] == ours.hash.as_str()).collect();
+  assert_eq!(listed.len(), 1);
+  assert_eq!(
+    (&listed[0]["direction"], &listed[0]["amount"]),
+    (&serde_json::json!(1), &serde_json::json!("1000000000000"))
+  );
+  assert!(!cell.with(|w| Ok(w.data.sent[&ours.hash].failed)).unwrap());
+}
+
+#[tokio::test]
+async fn the_pool_is_not_scanned_without_the_spend_key() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let paid = cell.with(|w| Ok(pool_tx(Some((&w.keys, 0)), XMR, &[], 0, None))).unwrap();
+  add_to_pool(&chain, &[&paid]);
+  cell.sync_once().await.unwrap();
+  assert!(entry(&cell, &paid.hash).is_some());
+
+  // Background mode drops the spend key: a send's change would look like a
+  // payment, so the pool is let go.
+  cell
+    .with(|w| {
+      w.keys.forget_spend();
+      Ok(())
+    })
+    .unwrap();
+  let later = pool_tx(None, 0, &[], 0, None);
+  add_to_pool(&chain, &[&later]);
+  chain.lock().unwrap().tx_requests.clear();
+  cell.sync_once().await.unwrap();
+  assert!(chain.lock().unwrap().tx_requests.is_empty());
+  assert!(entry(&cell, &paid.hash).is_none());
+}
+
+#[tokio::test]
+async fn a_transaction_that_left_the_pool_meanwhile_holds_the_rest_back_a_sync() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let paid = cell.with(|w| Ok(pool_tx(Some((&w.keys, 0)), XMR, &[], 0, None))).unwrap();
+  let gone = pool_tx(None, 0, &[], 0, None);
+  add_to_pool(&chain, &[&paid, &gone]);
+  // Listed, then mined or dropped before it was asked for.
+  chain.lock().unwrap().pool_txs.remove(&gone.hash);
+
+  cell.sync_once().await.unwrap();
+  assert!(entry(&cell, &paid.hash).is_none());
+
+  chain.lock().unwrap().pool.retain(|hash| *hash != gone.hash);
+  cell.sync_once().await.unwrap();
+  assert!(entry(&cell, &paid.hash).is_some());
+}
+
+#[tokio::test]
+async fn a_large_pool_is_worked_through_over_several_syncs() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let flood: Vec<_> = (0..POOL_SCAN_LIMIT + 5).map(|_| pool_tx(None, 0, &[], 0, None)).collect();
+  add_to_pool(&chain, &flood.iter().collect::<Vec<_>>());
+  let requests = |chain: &Arc<Mutex<Chain>>| -> Vec<usize> {
+    std::mem::take(&mut chain.lock().unwrap().tx_requests).iter().map(Vec::len).collect()
+  };
+
+  cell.sync_once().await.unwrap();
+  assert_eq!(requests(&chain), vec![POOL_FETCH_BATCH; POOL_SCAN_LIMIT / POOL_FETCH_BATCH]);
+  cell.sync_once().await.unwrap();
+  assert_eq!(requests(&chain), vec![5]);
+  cell.sync_once().await.unwrap();
+  assert!(requests(&chain).is_empty());
+}
+
+#[tokio::test]
+async fn a_repeated_output_key_in_the_pool_counts_once() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let paid = cell.with(|w| Ok(pool_tx(Some((&w.keys, 3)), XMR, &[], 0, None))).unwrap();
+  add_to_pool(&chain, &[&paid]);
+  cell.sync_once().await.unwrap();
+
+  let repeat =
+    cell.with(|w| Ok(pool_tx(Some((&w.keys, 3)), XMR, &[], 0, Some(paid.tx_public)))).unwrap();
+  add_to_pool(&chain, &[&repeat]);
+  cell.sync_once().await.unwrap();
+  assert!(entry(&cell, &paid.hash).is_some());
+  assert!(entry(&cell, &repeat.hash).is_none(), "the burning bug: never counted twice");
+}
+
+#[tokio::test]
+async fn a_pool_payment_the_chain_lists_already_is_listed_once() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 1999, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  let paid = cell.with(|w| Ok(pool_tx(Some((&w.keys, 0)), XMR, &[], 0, None))).unwrap();
+  add_to_pool(&chain, &[&paid]);
+  cell.sync_once().await.unwrap();
+
+  // Mined: the next pool listing would drop it, but until then the history
+  // shows the mined one only.
+  cell
+    .with(|w| {
+      let mined = ChainTx {
+        hash: paid.hash.clone(),
+        height: Some(1999),
+        received: XMR,
+        ..Default::default()
+      };
+      w.data.txs.insert(paid.hash.clone(), mined);
+      Ok(())
+    })
+    .unwrap();
+  let history = cell.with(|w| Ok(w.history(false))).unwrap();
+  let listed: Vec<_> =
+    history.as_array().unwrap().iter().filter(|t| t["hash"] == paid.hash.as_str()).collect();
+  assert_eq!(listed.len(), 1);
+  assert_eq!(listed[0]["isPending"], false);
+}

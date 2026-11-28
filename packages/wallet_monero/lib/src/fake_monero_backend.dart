@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'monero_backend.dart';
 
-/// A scriptable [MoneroBackend] with no monero_c behind it.
+/// A scriptable [MoneroBackend] with no native library behind it.
 ///
 /// Exported from the package rather than hidden in `test/` on purpose: the
 /// paths worth testing here have caused real bugs in both
@@ -20,22 +20,40 @@ class FakeMoneroBackend extends MoneroBackend {
   /// mode's files; the bare path is LWS.
   final Set<String> existingWalletPaths = {};
 
-  /// Error string a wallet handle reports. Cleared once read by the code under
-  /// test, matching monero_c's behaviour closely enough for the retry paths.
+  /// What [walletFiles] names for a wallet path: by default
+  /// [wallet2LayoutFiles]. A test can name others, to see that the wallet
+  /// deletes what the backend names rather than names of its own.
+  List<String> Function(String path) walletFilesFor = wallet2LayoutFiles;
+
+  /// The wallet file with what wallet2 keeps beside it (keys file, address
+  /// file, unfinished save), and the same for its background copy.
+  static List<String> wallet2LayoutFiles(String path) => [
+    for (final file in [path, '$path.background']) ...[
+      file,
+      '$file.keys',
+      '$file.address.txt',
+      '$file.new',
+    ],
+  ];
+
+  /// Error string each wallet handle reports, by handle id: what the last call
+  /// to set it left behind.
   final Map<int, String> errorStrings = {};
 
   /// The error an [openWallet] of an existing path leaves, or null for none.
-  /// Asked on every such open, so a test can answer from the files on disk
-  /// (lwsf's unfinished `<path>.new`, say), the way the real library does.
+  /// Asked on every such open, so a test can answer from the files on disk (an
+  /// unfinished `<path>.new` beside the wallet, say), as a backend's open does.
   String? Function(String path, String password)? openError;
 
   /// Queued failures for the next `recoveryWallet` / `createWalletFromPolyseed`
   /// call, e.g. `'file already exists'`.
   final List<String> queuedRestoreErrors = [];
 
-  /// Bare non-zero status to leave on the next restore *without* an errorString;
-  /// monero_c's cold-start artifact: the first restore on a fresh install
-  /// reports a non-zero status but no message, yet still writes the file.
+  /// Bare non-zero status to leave on the next restore *without* an
+  /// errorString, the file still written. The wallet must not read a status
+  /// with no message as a failure: a backend may leave one on a restore that
+  /// worked (wallet2's C wrapper does, on the first restore of a fresh
+  /// install).
   final List<int> queuedRestoreStatuses = [];
 
   /// Explicit per-wallet statuses set via [queuedRestoreStatuses]; otherwise the
@@ -51,13 +69,13 @@ class FakeMoneroBackend extends MoneroBackend {
   /// asks the validator.
   String defaultAddress = '4${'F' * 94}';
 
-  /// Stands in for monero_c's base58-and-checksum validator.
+  /// Stands in for the backend's base58-and-checksum validator.
   ///
   /// Deliberately not a re-implementation: reproducing the check here would
   /// only prove the fake agrees with itself. It accepts the addresses this fake
   /// hands out and rejects everything else, so a test can tell "the wallet asked
-  /// the validator" from "the wallet guessed". The real decode is covered in the
-  /// native tier, where the library is actually loaded.
+  /// the validator" from "the wallet guessed". The real decode is the backend's
+  /// own (monero-oxide's address parser, for the oxide backend).
   bool Function(String address, int networkType) addressValidator = (address, _) => false;
 
   /// Every [addressValid] call, so a test can assert the wallet delegated.
@@ -91,8 +109,9 @@ class FakeMoneroBackend extends MoneroBackend {
   int refreshFromBlockHeight = 0;
   BigInt? feeEstimate = BigInt.from(30000000);
 
-  /// Thrown from [estimateTransactionFee] when set, so a test can tell the
-  /// "call failed" branch from the "came back empty" one.
+  /// Thrown from [estimateTransactionFee] when set: a backend that could not
+  /// estimate, and says why. A test can tell that branch from the one where
+  /// the estimate comes back empty.
   Object? feeEstimateError;
   List<NativeTxInfo> transactions = [];
 
@@ -126,9 +145,9 @@ class FakeMoneroBackend extends MoneroBackend {
   /// What the one-shot [refresh] answers.
   bool refreshResult = true;
 
-  /// What a [refresh] leaves in the error string, as LWSF does: its refresh
-  /// sets the string from the outcome, so `''` is a refresh that succeeded and
-  /// cleared it. Null leaves the string alone.
+  /// What a [refresh] leaves in the error string, which a backend's refresh
+  /// sets from the outcome ([MoneroBackend.refresh]): `''` is a refresh that
+  /// succeeded and cleared it. Null leaves the string alone.
   String? refreshErrorString;
 
   int _nextId = 1;
@@ -161,6 +180,7 @@ class FakeMoneroBackend extends MoneroBackend {
 
   void reset() {
     existingWalletPaths.clear();
+    walletFilesFor = wallet2LayoutFiles;
     errorStrings.clear();
     openError = null;
     queuedRestoreErrors.clear();
@@ -215,6 +235,9 @@ class FakeMoneroBackend extends MoneroBackend {
   }
 
   @override
+  List<String> walletFiles(String path) => walletFilesFor(path);
+
+  @override
   Future<String> managerErrorString(NativeHandle manager) async => '';
 
   @override
@@ -238,9 +261,9 @@ class FakeMoneroBackend extends MoneroBackend {
       errorStrings[handle.id] = error;
     }
     if (backgroundWalletPaths.contains(path)) {
-      // wallet2 recognises a background keys file by which key decrypts it, and
-      // the wallet it produces has no spend key at all. The fake models both
-      // halves: the flag, and a spend key that reads as the null key.
+      // A backend knows a background copy when it opens one, and the wallet it
+      // produces has no spend key at all. The fake models both halves: the
+      // flag, and a spend key that reads as the null key.
       _backgroundWallets.add(handle.id);
     }
     return handle;
@@ -414,8 +437,8 @@ class FakeMoneroBackend extends MoneroBackend {
   /// What [getBackgroundSyncType] reports, **per wallet path**. Absent ⇒ `off`,
   /// which is what a wallet that has never been set up returns.
   ///
-  /// Keyed on the path rather than the handle because that is where wallet2
-  /// keeps it: the type lives in the keys file, so it survives a close and a
+  /// Keyed on the path rather than the handle because that is where a backend
+  /// keeps it: the type lives in the wallet file, so it survives a close and a
   /// re-open, which is the whole reason the setup call can be made once instead
   /// of on every open.
   final Map<String, MoneroBackgroundSyncType> backgroundSyncTypes = {};
@@ -423,7 +446,7 @@ class FakeMoneroBackend extends MoneroBackend {
   /// Every [setupBackgroundSync] call, in order.
   ///
   /// The passwords are recorded because they are the property that matters: the
-  /// call throws if the two are equal, and the background cache password is the
+  /// call fails if the two are equal, and the background cache password is the
   /// one secret an unattended run is allowed to hold.
   final List<({MoneroBackgroundSyncType type, String walletPassword, String cachePassword})>
   backgroundSyncSetups = [];
@@ -461,8 +484,8 @@ class FakeMoneroBackend extends MoneroBackend {
         ? MoneroBackgroundSyncType.customPassword
         : type;
 
-    // wallet2 throws on this rather than returning false, so the fake refuses
-    // it too; a caller that reuses the wallet password has built nothing.
+    // The backend refuses this, so the fake does too; a caller that reuses the
+    // wallet password has built nothing.
     if (effectiveType == MoneroBackgroundSyncType.customPassword &&
         walletPassword == backgroundCachePassword) {
       errorStrings[wallet.id] = 'background sync password is the wallet password';
@@ -470,7 +493,7 @@ class FakeMoneroBackend extends MoneroBackend {
     }
 
     // The paths the real call writes and deletes, so a later open of the
-    // background wallet finds a file where wallet2 would have put one.
+    // background wallet finds a file where the backend would have put one.
     final path = _pathForWallet[wallet.id];
     if (path != null) {
       backgroundSyncTypes[path] = effectiveType;
@@ -503,14 +526,15 @@ class FakeMoneroBackend extends MoneroBackend {
   final Set<int> backgroundSyncing = {};
 
   /// The password each wallet handle was opened with, which
-  /// [stopBackgroundSync] checks as wallet2 checks it against the keys file.
+  /// [stopBackgroundSync] checks, as the backend checks it against the wallet
+  /// file.
   final Map<int, String> walletPasswords = {};
 
   @override
   Future<bool> startBackgroundSync(NativeHandle wallet) async {
     _record('startBackgroundSync');
     final path = _pathForWallet[wallet.id];
-    // wallet2 throws for a wallet never set up, and for a background wallet,
+    // The backend refuses a wallet never set up, and a background wallet,
     // which is always in this mode.
     if (_backgroundWallets.contains(wallet.id) ||
         path == null ||
@@ -567,7 +591,8 @@ class FakeMoneroBackend extends MoneroBackend {
     return true;
   }
 
-  /// When true, [setPassword] fails as `Wallet_setPassword` reports it.
+  /// When true, [setPassword] fails as the contract reports it: false, with a
+  /// reason in the error string.
   bool setPasswordFails = false;
 
   @override
@@ -642,14 +667,15 @@ class FakeMoneroBackend extends MoneroBackend {
     return secretViewKeyValue;
   }
 
-  /// The all-zero spend key a background wallet reports.
+  /// The all-zero spend key a background wallet reports here.
   ///
-  /// Not a fake convenience: a background keys file is written with
-  /// `forget_spend_key()` applied, so there is no encrypted spend key in it to
-  /// decrypt and `Wallet_secretSpendKey` returns the null key. That is the usual
-  /// way to detect a view-only wallet (`int.tryParse(secretSpendKey()) == 0`),
-  /// and it proves a background run holds no spendable key rather than merely
-  /// having been handed a different password.
+  /// Not a fake convenience: a wallet with no spend key in it answers with no
+  /// key ([MoneroBackend.secretSpendKey]), and the null key is wallet2's way of
+  /// saying so (its background keys file is written with `forget_spend_key()`
+  /// applied). That is the usual way to detect a view-only wallet
+  /// (`int.tryParse(secretSpendKey()) == 0`), and it proves a background run
+  /// holds no spendable key rather than merely having been handed a different
+  /// password.
   static const nullSpendKey = '0000000000000000000000000000000000000000000000000000000000000000';
 
   @override
@@ -765,8 +791,8 @@ class FakeMoneroBackend extends MoneroBackend {
   /// Every `createTransaction` request, in order.
   ///
   /// Recorded rather than merely counted because of [MoneroTxRequest.isSweepAll]:
-  /// monero_c decides between "send this amount" and "send everything, minus the
-  /// fee it works out" from that flag alone, and the amount it is passed
+  /// the backend decides between "send this amount" and "send everything, minus
+  /// the fee it works out" from that flag alone, and the amount it is passed
   /// alongside is meaningless for a sweep. A caller that drops the flag builds a
   /// transaction for whatever the send screen passed instead, zero, and
   /// nothing else in the call looks wrong.
@@ -836,7 +862,7 @@ class FakeMoneroBackend extends MoneroBackend {
   }
 }
 
-/// One recorded `createTransaction` call, as monero_c would have received it.
+/// One recorded `createTransaction` call, as the backend received it.
 class MoneroTxRequest {
   const MoneroTxRequest({
     required this.destinations,
@@ -849,10 +875,11 @@ class MoneroTxRequest {
 
   final List<String> destinations;
 
-  /// Piconero, per destination. Ignored by monero_c when [isSweepAll] is set.
+  /// Piconero, per destination. Ignored by the backend when [isSweepAll] is
+  /// set.
   final List<BigInt> amounts;
 
-  /// Send everything, less the fee monero_c computes for the transaction it
+  /// Send everything, less the fee the backend computes for the transaction it
   /// builds. A sweep therefore has exactly one destination and no change.
   final bool isSweepAll;
 

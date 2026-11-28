@@ -1,5 +1,5 @@
 name: wallet_monero
-description: "Monero CryptoWallet implementation: LWSF and full-node modes, polyseed and BIP39, subaddresses."
+description: "Monero CryptoWallet implementation: light-wallet and full-node modes, polyseed and BIP39, subaddresses. The native backend is injected."
 publish_to: "none"
 version: 0.1.0
 resolution: workspace
@@ -16,21 +16,8 @@ dependencies:
   wallet_infra:
     path: ../wallet_infra
 
-  # One monero_c for both apps: Monero v0.18.5.4. Its lwsf pin adds changes not
-  # yet in vtnerd's lwsf: the armv7 + mingw build fixes (in review as
-  # vtnerd/lwsf#17), the TLS and sweep-amount fixes, and wiping wallet secrets
-  # from memory. Track vtnerd's lwsf again once those are upstream.
-  #
-  # Only the Apple ABIs read monero_c's .exp export list, and ld turns its
-  # entries into initial undefines, so it must name only symbols
-  # wallet2_api_c.cpp actually defines. The previous pin listed 47 that are
-  # commented out there, which broke the iOS jobs and nothing else.
-  monero:
-    git:
-      url: https://github.com/magicgrants/monero_c
-      ref: 97e2331a7eed215cea62017a2b686eab092a401e
-      path: impls/monero.dart
-
+  # No native library here: the app injects the backend
+  # (`MoneroWallet(backend: ...)`), wallet_monero_oxide's on monero-oxide.
   polyseed: 0.0.7
   # dart-bitcoin/bip39 has an unresolved bug that produces LOWER SEED ENTROPY
   # than intended (dart-bitcoin/bip39#23) and is no longer maintained. Cypher
@@ -53,10 +40,11 @@ dev_dependencies:
     sdk: flutter
 
   # A **second, independent** Monero implementation, used by
-  # test/fixture_known_answers_test.dart to cross-check the fixtures' recorded
-  # addresses. Without it the manifest is only self-consistent: monero_c produced
-  # those addresses, so comparing them to monero_c proves nothing. A pure-Dart
-  # derivation agreeing with the C++ one is a real known answer.
+  # test/fixture_known_answers_test.dart to cross-check the addresses the
+  # fixture manifest records. Without it the manifest is only a record: wallet2
+  # produced those addresses, and checking a backend against them proves it
+  # agrees with wallet2, not that either is right. A pure-Dart derivation
+  # agreeing with the C++ one is a real known answer.
   #
   # A **dev** dependency, so it does not transit to consumers — Skylight taking
   # wallet_monero still resolves neither this nor bitcoin_base.

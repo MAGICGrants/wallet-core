@@ -237,7 +237,7 @@ void main() {
       expect(
         onClosed.single.lightWallet,
         isTrue,
-        reason: 'the LWS wallet was inited with the node flag, which LWSF rejects',
+        reason: 'the LWS wallet was inited with the node flag, which the backend refuses',
       );
       expect(backend.inits.last.daemonAddress, 'https://node.example.com:18081');
       expect(backend.inits.last.lightWallet, isFalse);
@@ -318,8 +318,8 @@ void main() {
   group('LWS connection state', () {
     test('a successful login counts as connected before any refresh', () async {
       await restoreIn('lws', 'lws.example.com:18090');
-      // LWSF's own connected() stays false after a login until a refresh has
-      // set up its feed.
+      // A backend's `connected` may stay false after a login that worked, as
+      // lwsf's does until a refresh has set up its feed.
       backend.connectedValue = 0;
 
       await wallet.connectToDaemon();

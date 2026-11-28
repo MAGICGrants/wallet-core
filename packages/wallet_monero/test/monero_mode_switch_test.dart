@@ -172,8 +172,8 @@ void main() {
       await wallet.applyConnectionChange(password: _password);
 
       // Recovering over an existing file is the destructive mistake here: it
-      // would rewrite a wallet the user already has, and wallet2 refuses it
-      // anyway (hence the delete-and-retry path elsewhere).
+      // would rewrite a wallet the user already has, and the backend refuses
+      // it anyway (hence the delete-and-retry path elsewhere).
       expect(backend.legacyRestores, isEmpty);
       expect(backend.polyseedRestores, isEmpty);
       expect(backend.opens.single.path, endsWith('/mywallet_node'));

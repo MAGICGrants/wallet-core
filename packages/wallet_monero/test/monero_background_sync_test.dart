@@ -12,20 +12,18 @@ import 'package:wallet_monero/wallet_monero.dart';
 /// The property under test is not "which password was passed", but that an
 /// unattended run of a Monero node wallet **cannot spend**, because the file it
 /// opened has no spend key in it: `setupBackgroundSync(CustomPassword)` writes a
-/// second keys file with `forget_spend_key()` applied, and a wallet opened from
-/// it reports the null spend key. Passing a different password is the mechanism;
-/// this is the guarantee, and the reason the feature exists.
+/// view-only copy, and a wallet opened from it reports no spend key (the fake:
+/// the null key). Passing a different password is the mechanism; this is the
+/// guarantee, and the reason the feature exists.
 ///
-/// The other half is the mode split. LWSF hardcodes a `ReusePassword` answer to
-/// `getBackgroundSyncType` and implements none of the mechanism, so calling
-/// `setupBackgroundSync` in LWS mode would report success while doing nothing;
-/// implying a protection that is not there. Several tests here exist only to say
-/// that the call is never made in that mode.
+/// The other half is the mode split. LWS mode has no background sync, and a
+/// backend may answer `setupBackgroundSync` there with success while doing
+/// nothing (lwsf reports `ReusePassword` from `getBackgroundSyncType` and
+/// implements none of it), implying a protection that is not there. Several
+/// tests here exist only to say that the call is never made in that mode.
 ///
-/// The FFI seam here is `FakeMoneroBackend`. What monero_c actually does with
-/// these calls needs a real library via `native.yml`, because every binding but
-/// `setupBackgroundSync` is `@Deprecated("TODO")` in `impls/monero.dart`;
-/// monero.dart's marker for "generated, never exercised".
+/// The backend here is `FakeMoneroBackend`. What the oxide backend does with
+/// these calls is tested in its own crate (`wallet_monero_oxide/rust`).
 
 const _legacy25 =
     'sequence atlas unveil summon pebbles tuesday beer rudely snake rockets '
@@ -91,9 +89,8 @@ void main() {
     return next;
   }
 
-  /// Whatever `setupBackgroundSync` wrote, made real on disk. The fake has no
-  /// filesystem, and `_backgroundOpenTarget` checks that the file exists before
-  /// trusting the stored password.
+  /// Whatever `setupBackgroundSync` wrote, made real on disk, in the fake's
+  /// default layout. The fake has no filesystem of its own.
   Future<void> materialiseBackgroundFiles() async {
     for (final path in backend.backgroundWalletPaths) {
       await File(path).writeAsString('background cache');
@@ -131,8 +128,9 @@ void main() {
     });
   });
 
-  // wallet2's in-process background mode, for when the spend wallet locks while
-  // the app keeps running: no spend key in memory until the password returns.
+  // The backend's in-process background mode, for when the spend wallet locks
+  // while the app keeps running: no spend key in memory until the password
+  // returns.
   group('background mode', () {
     test('drops the spend key; only the right password brings it back', () async {
       await enableBackgroundSync();
@@ -175,8 +173,8 @@ void main() {
   });
 
   // The spend wallet locked ([CryptoWallet.enterViewOnly]): with the copy set
-  // up, wallet2 keeps scanning in background mode; without it, or on LWS, the
-  // wallet closes.
+  // up, the backend keeps scanning in background mode; without it, or on LWS,
+  // the wallet closes.
   group('the spend wallet locked', () {
     test('a node wallet with the copy keeps scanning, then takes its keys back', () async {
       await enableBackgroundSync();
@@ -222,9 +220,10 @@ void main() {
       await enableBackgroundSync();
       await openMain('lws');
 
-      // LWSF answers `getBackgroundSyncType` with a hardcoded `ReusePassword`
-      // and implements nothing behind it. A call here would report success, do
-      // nothing, and leave the UI free to claim a view-only background sync.
+      // A backend may answer here without doing anything (lwsf reports
+      // `ReusePassword` and implements nothing behind it). A call here would
+      // report success, do nothing, and leave the UI free to claim a view-only
+      // background sync.
       expect(backend.backgroundSyncSetups, isEmpty);
       expect(await WalletSecrets.store.read(wallet.backgroundCachePasswordKey), isNull);
     });
@@ -246,7 +245,7 @@ void main() {
       await openMain('node');
 
       final stored = await WalletSecrets.store.read(wallet.backgroundCachePasswordKey);
-      // wallet2 throws outright when the two match. More to the point, the whole
+      // The backend refuses the two matching. More to the point, the whole
       // arrangement is two secrets with two exposure profiles: one readable with
       // nobody present, one gated behind authentication. One secret used for
       // both is the posture this replaces.
@@ -277,7 +276,7 @@ void main() {
       expect(
         backend.backgroundSyncSetups.last.type,
         MoneroBackgroundSyncType.off,
-        reason: 'Off is what makes wallet2 delete the background files',
+        reason: 'off is what makes the backend delete the background copy',
       );
       // Two secrets, two lifetimes: a password kept for a cache that no longer
       // exists is a live key with nothing to protect.
@@ -302,13 +301,13 @@ void main() {
     });
 
     test(
-      'a library that ignores the off type keeps the cache secret instead of a false success',
+      'a backend that ignores the off type keeps the cache secret instead of a false success',
       () async {
         await enableBackgroundSync();
         await openMain('node');
         expect(await WalletSecrets.store.read(wallet.backgroundCachePasswordKey), isNotNull);
 
-        // Unfixed wrapper: `off` is dropped, the cache stays configured.
+        // A backend that drops `off`: the copy stays configured.
         backend.ignoreOffType = true;
         await enableBackgroundSync(enabled: false);
         await wallet.applyBackgroundSyncSetting(password: _password);
@@ -359,8 +358,8 @@ void main() {
       await wallet.applyBackgroundSyncSetting(password: _password);
       await wallet.applyBackgroundSyncSetting(password: _password);
 
-      // Not idempotent in wallet2 for CustomPassword: a repeat call deletes and
-      // rewrites both files and resets the cache, discarding what it scanned.
+      // Not idempotent for CustomPassword: a repeat call replaces the copy,
+      // discarding what it scanned.
       expect(backend.backgroundSyncSetups, isEmpty);
     });
 
@@ -371,15 +370,15 @@ void main() {
 
       await run.applyBackgroundSyncSetting(password: _password);
 
-      // It holds no wallet password worth the name, and
-      // `setup_background_sync` refuses to run from an existing background cache.
+      // It holds no wallet password worth the name, and `setupBackgroundSync`
+      // refuses to run from a background copy.
       expect(backend.backgroundSyncSetups, isEmpty);
     });
 
     test('an LWS wallet is a no-op, not a teardown', () async {
-      // LWSF answers `getBackgroundSyncType` with a hardcoded `ReusePassword`,
-      // which is neither `off` nor `customPassword`; so a naive comparison
-      // would fire the teardown branch on every call.
+      // A backend may answer `getBackgroundSyncType` with `ReusePassword` in
+      // LWS mode, as lwsf does, which is neither `off` nor `customPassword`; so
+      // a naive comparison would fire the teardown branch on every call.
       await openMain('lws');
       backend.backgroundSyncTypes[await pathFor('lws')] = MoneroBackgroundSyncType.reusePassword;
 
@@ -399,18 +398,17 @@ void main() {
       backend.existingWalletPaths.add(await pathFor('node'));
       await second.openExisting(password: _password);
 
-      // `setup_background_sync` is not idempotent for CustomPassword: wallet2
-      // short-circuits an unchanged call for the other two types and never for
-      // this one, so a second call deletes and rewrites both files and resets
-      // the background cache; discarding whatever it had scanned.
+      // `setupBackgroundSync` is not idempotent for CustomPassword: as with
+      // wallet2, a second call replaces the copy, discarding whatever it had
+      // scanned.
       expect(backend.backgroundSyncSetups, hasLength(1));
     });
   });
 
-  // Older builds' monero_c ignored "off" and rewrote the copy under an empty
-  // password, and the app then dropped the copy's password: the wallet still
-  // reported the copy set up, so it was never set up again.
-  group('a copy left unusable by an older build', () {
+  // A copy the wallet reports set up but that cannot be opened: its password
+  // is gone (dropped while a backend that ignored "off" kept the copy), or the
+  // copy is. Unless it is set up again, unattended runs skip Monero for good.
+  group('a copy left unusable', () {
     Future<void> openAgain() async {
       final again = nextRun();
       connectOn(again, 'node');
@@ -435,9 +433,11 @@ void main() {
       );
     });
 
-    test('without its keys file, is set up again', () async {
+    test('that the backend cannot open, is set up again', () async {
       await enableBackgroundSync();
       await openMain('node');
+      // What counts as missing is the backend's to say.
+      backend.existingWalletPaths.remove(MoneroWallet.backgroundPathFor(await pathFor('node')));
 
       await openAgain();
 
@@ -487,11 +487,10 @@ void main() {
     test('holds no spendable key', () async {
       final run = await backgroundRun();
 
-      // Not an inference from which password was passed. A background keys file
-      // is written with `forget_spend_key()` applied: there is no encrypted
-      // spend key in it to decrypt, so this reads back as the null key. It is
-      // how Cake detects a view-only wallet, and it is the guarantee the whole
-      // mechanism exists to provide.
+      // Not an inference from which password was passed. A background copy
+      // holds no spend key, so this reads back as no key: here the null key, as
+      // wallet2 answers. It is how Cake detects a view-only wallet, and it is
+      // the guarantee the whole mechanism exists to provide.
       expect(await run.readSecretSpendKey(), FakeMoneroBackend.nullSpendKey);
       expect(BigInt.parse(await run.readSecretSpendKey(), radix: 16), BigInt.zero);
     });
@@ -505,10 +504,10 @@ void main() {
 
       await run.refreshTxHistory();
 
-      // `WalletImpl::getTxKey` refuses the call on a background wallet and
-      // writes the refusal onto the wallet's *global* error status; once per
-      // transaction, clobbering whatever else was there, on a status that
-      // `openExisting` and the restore paths both throw on.
+      // A backend may refuse the lookup on a background wallet and write the
+      // refusal onto the wallet's error string (wallet2's `getTxKey` does);
+      // once per transaction, clobbering whatever else was there, on a string
+      // that `openExisting` and the restore paths both throw on.
       expect(backend.txKeyRequests, isEmpty);
       expect(run.readTxHistory().map((t) => t.key).toSet(), {''});
     });
@@ -621,8 +620,8 @@ void main() {
 
       await wallet.deleteFiles();
 
-      // The main keys file carries the key the background cache is encrypted
-      // with. A main file removed without them leaves an orphaned copy of this
+      // The main wallet file carries the key the background copy is encrypted
+      // with. A main file removed without it leaves an orphaned copy of this
       // wallet's view key and the transactions it saw, with nothing that will
       // ever open it again to notice.
       expect(await File(MoneroWallet.backgroundPathFor(nodePath)).exists(), isFalse);
@@ -646,9 +645,9 @@ void main() {
       connect('lws');
       await wallet.applyConnectionChange(password: _password);
 
-      // The background files belong to the node-mode wallet file and LWSF
-      // neither writes nor reads them, so left in place they are an orphaned
-      // copy of this wallet's view key.
+      // The background copy belongs to the node-mode wallet file and LWS mode
+      // neither writes nor reads it, so left in place it is an orphaned copy of
+      // this wallet's view key.
       expect(backend.backgroundSyncSetups.first.type, MoneroBackgroundSyncType.off);
     });
   });

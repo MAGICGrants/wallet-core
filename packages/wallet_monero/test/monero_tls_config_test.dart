@@ -160,9 +160,10 @@ void main() {
     }
 
     // A server behind a reverse proxy at a path. The LWS client sends every
-    // request under it; wallet2 keeps only host:port and would quietly talk to
-    // the root, so a node with a path is refused instead.
-    test('an LWS address keeps its path all the way to the library', () async {
+    // request under it; a node backend need not (wallet2 keeps only host:port
+    // and would quietly talk to the root), so a node with a path is refused
+    // instead.
+    test('an LWS address keeps its path all the way to the backend', () async {
       const address = '192.168.1.10:18090/wallet';
       await open('lws', address);
 

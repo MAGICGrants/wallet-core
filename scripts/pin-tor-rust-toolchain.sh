@@ -11,8 +11,8 @@
 #
 # tor_ffi_plugin no longer uses cargokit (since cypherstack/tor native-0.2.0): its
 # native-assets build hook builds with the toolchain pinned in the package's own
-# rust/rust-toolchain.toml and `cargo --locked`. The only cargokit copy left to
-# patch is wallet_openalias's.
+# rust/rust-toolchain.toml and `cargo --locked`. The cargokit copies left to
+# patch are wallet_openalias's and wallet_monero_oxide's.
 #
 # Run AFTER `flutter pub get` (so the packages are in PUB_CACHE) and BEFORE the
 # flutter build. Idempotent; safe if the string is already pinned.

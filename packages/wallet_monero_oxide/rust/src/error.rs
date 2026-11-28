@@ -1,0 +1,75 @@
+//! One error type for the crate: a message the Dart layer shows or matches on,
+//! and a kind for the code here that decides on it.
+//!
+//! The messages keep wallet2's wording where `MoneroWallet` matches on it
+//! ("file already exists", "Failed polyseed decode", "double spend", ...).
+
+/// What failed, as far as code here needs to tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ErrorKind {
+  #[default]
+  Other,
+  /// The connection was never made, so nothing of the request was sent.
+  NotConnected,
+  /// The server answered with this HTTP status.
+  Status(u16),
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct Error {
+  pub kind: ErrorKind,
+  pub message: String,
+}
+
+impl Error {
+  pub fn msg(message: impl Into<String>) -> Self {
+    Error { kind: ErrorKind::Other, message: message.into() }
+  }
+
+  pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    Error { kind, message: message.into() }
+  }
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+impl From<monero_wallet::interface::InterfaceError> for Error {
+  /// The transport's errors reach here through monero-oxide's
+  /// `InterfaceError`, which carries text only, so a connection that was
+  /// never made is recognised by the prefix the transport gives it
+  /// ([`crate::http::NOT_CONNECTED`]).
+  fn from(e: monero_wallet::interface::InterfaceError) -> Self {
+    let message = e.to_string();
+    let kind = if message.contains(crate::http::NOT_CONNECTED) {
+      ErrorKind::NotConnected
+    } else {
+      ErrorKind::Other
+    };
+    Error { kind, message }
+  }
+}
+
+impl From<monero_wallet::interface::TransactionsError> for Error {
+  fn from(e: monero_wallet::interface::TransactionsError) -> Self {
+    Error::msg(e.to_string())
+  }
+}
+
+impl From<monero_wallet::send::SendError> for Error {
+  fn from(e: monero_wallet::send::SendError) -> Self {
+    Error::msg(e.to_string())
+  }
+}
+
+impl From<serde_json::Error> for Error {
+  fn from(e: serde_json::Error) -> Self {
+    Error::msg(format!("schema: {e}"))
+  }
+}
+
+impl From<std::io::Error> for Error {
+  fn from(e: std::io::Error) -> Self {
+    Error::msg(e.to_string())
+  }
+}

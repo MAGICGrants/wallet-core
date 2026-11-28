@@ -130,8 +130,9 @@ class PlainHttpTestServer {
   }
 }
 
-/// A minimal SOCKS proxy on loopback, speaking SOCKS4a (the native library's
-/// client) and SOCKS5 without authentication (Dart's client), CONNECT only.
+/// A minimal SOCKS proxy on loopback, speaking SOCKS4a and SOCKS5 without
+/// authentication (what Dart's client and the native library send), CONNECT
+/// only.
 ///
 /// It carries a CONNECT for a hostname to whichever local port [routes] maps
 /// that name to, the way Tor resolves a name inside its circuit. That lets a

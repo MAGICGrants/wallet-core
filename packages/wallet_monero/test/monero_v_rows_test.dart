@@ -79,9 +79,9 @@ void main() {
 
       await wallet.refresh();
 
-      // `Wallet_refresh` is a blocking one-shot that takes the wallet lock.
-      // Calling it on the 20s cycle reintroduces exactly the contention
-      // `deferStatsUntilSynced` exists to avoid.
+      // The backend's `refresh` is a blocking one-shot that waits for the scan
+      // under way. Calling it on the 20s cycle reintroduces exactly the
+      // contention `deferStatsUntilSynced` exists to avoid.
       expect(backend.called('startRefresh'), isTrue);
       expect(backend.called('refresh'), isFalse);
     });
@@ -187,8 +187,8 @@ void main() {
       for (final p in [path, '$path.keys', '$path.address.txt']) {
         File(p).writeAsStringSync('leftover');
       }
-      // wallet2 refuses to recover onto an existing file. That failure is what
-      // sends the restore down the delete-and-retry path.
+      // The backend refuses to restore onto an existing file. That failure is
+      // what sends the restore down the delete-and-retry path.
       backend.queuedRestoreErrors.add('file already exists');
 
       await wallet.restoreFromSeed(
@@ -221,7 +221,7 @@ void main() {
       await wallet.loadPrimaryAddress();
 
       expect(wallet.getPrimaryAddress(), backend.defaultAddress);
-      // Both apps printed `Wallet_address result: <the address>`.
+      // The address itself never reaches the log.
       expect(await logged(), isNot(contains(backend.defaultAddress)));
     });
 

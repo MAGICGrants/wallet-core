@@ -19,9 +19,9 @@ import '../logging.dart';
 ///
 /// Through CoreFoundation's C API with `dart:ffi` rather than a platform
 /// channel, so a background isolate, which may be the first to run after an
-/// update, can set it too. Set on the directory, not on each file: wallet2 and
-/// the vault replace files by rename, which drops a per-file flag, while a
-/// directory's flag covers whatever is inside it.
+/// update, can set it too. Set on the directory, not on each file: the Monero
+/// backend and the vault replace files by rename, which drops a per-file flag,
+/// while a directory's flag covers whatever is inside it.
 bool excludeFromDeviceBackup(String path) {
   if (!Platform.isIOS && !Platform.isMacOS) return false;
   try {
