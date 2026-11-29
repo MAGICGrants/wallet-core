@@ -25,6 +25,7 @@ MoneroWallet(backend: const OxideMoneroBackend());
 | `rust/src/state.rs` | What a wallet persists; balances. |
 | `rust/src/file.rs` | The encrypted wallet file (Argon2id + XChaCha20-Poly1305). |
 | `rust/src/background.rs` | Background sync: the view-only copy, and merging it back. |
+| `rust/src/notify.rs` | Change notices to the app: a wallet whose visible state changed posts its handle to a Dart `ReceivePort` (`moxw_set_notify_port`). |
 | `rust/src/http.rs` | One HTTP client (Tor SOCKS, the app's CA bundle, response caps) for daemon and server, and the feed's websocket upgrade. |
 | `rust/examples/oxide_cli.rs` | Drives the same JSON API from the command line, for testing against a network. |
 | `lib/src/oxide_monero_backend.dart` | The Dart `MoneroBackend`. |
@@ -237,6 +238,13 @@ connection lasts.
   (`blocks`) and pool payments (`mempool`). A refresh that finds the stream
   open asks the server for nothing. `MoneroWallet`'s 20-second `refresh()`
   calls are the watchdog that opens it again when it is closed.
+- **Shown when it arrives.** A wallet whose visible state changed (balances,
+  heights, history, connection state, the error) posts its handle to the app
+  (`rust/src/notify.rs`, `moxw_set_notify_port`), and `MoneroWallet` reads
+  itself then, instead of on its 20-second timer. The check runs after every
+  push and at the end of every sync, and compares a fingerprint, so nothing is
+  posted when nothing changed. On the iOS simulator a pushed pool payment was
+  on screen 0.2 s after the notice; before, it waited up to 20 s.
 - **Held in memory, checked once.** The server's lists are kept as a view,
   merged by transaction hash (the server subscribes before it reads the
   history, so the first blocks can repeat it, and a pool listing can arrive
@@ -302,7 +310,8 @@ Two departures, both forced by the protocol:
 
 The same shape as wallet2's custom-password background sync, so the app's
 Sync Frequency, App Lock and unattended-run code drives it unchanged (node
-mode only, as with wallet2; a light-wallet server already scans on its own):
+mode only, as with wallet2; a light-wallet server already scans on its own,
+see *Light-wallet unattended runs* below):
 
 - `setupBackgroundSync` writes `<wallet>.background`: the view key and the
   public spend key, outputs and history, and no spend key, seed, transaction
@@ -336,6 +345,29 @@ mode only, as with wallet2; a light-wallet server already scans on its own):
   never taken from the copy, and a merge that fails partway changes nothing.
 - **Turning it off** deletes the copy before saving the main wallet, as
   wallet2 does, so an interruption never leaves a copy nothing will remove.
+
+
+### Light-wallet unattended runs
+
+An unattended light-wallet run (Continuous Sync on Android, a Background sync
+run) holds no wallet password, so it opens no file. `wallet.open_lws_view_only`
+(`Wallet::lws_view_only`) builds a session from the primary address and the
+private view key the app keeps in the keystore for this: no spend key, no
+seed, no path, and `store` writes nothing. It is otherwise an ordinary
+light-wallet wallet: it logs in, follows the server's feed where there is one,
+checks each output, and posts change notices, so `MoneroWallet` reads it, and
+the app announces a payment, as soon as the server reports it. The address
+must be the view key's own primary address.
+
+Without the spend key a key image cannot be computed, so outputs are kept
+without one and nothing is marked spent by key image. A transaction that both
+pays this wallet and lists a possible spend of one of its outputs reads as
+outgoing: it is either the wallet's own send (the payment is its change) or
+someone else's ring using one of the wallet's outputs as a decoy, and neither
+should be announced as a payment. The cost is a missed alert for an incoming
+payment whose ring happened to pick one of this wallet's outputs. Balances in
+such a session are approximate and never shown; the next open with the
+password syncs the real wallet.
 
 ## Not done in this proof of concept
 

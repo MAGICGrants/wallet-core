@@ -1100,16 +1100,24 @@ pub async fn sync(cell: &crate::wallet::WalletCell, daemon: &Daemon) -> Result<(
     let applied = cell.with(|w| {
       // And again after the scan, which ran outside the lock.
       if w.data.node.next_height != Some(start) || previous_hash(&w.data) != previous {
-        return Ok(false);
+        return Ok(None);
       }
+      let before = (w.data.txs.len(), w.data.outputs.len());
       let mut index = ScanIndex::new(&w.data);
       for scan in scans {
         apply_block(w, &mut index, scan)?;
       }
-      Ok(true)
+      Ok(Some((w.data.txs.len(), w.data.outputs.len()) != before))
     })?;
-    if !applied {
+    let Some(found) = applied else {
       break;
+    };
+    // A batch that found something is told to the app at once, not at the end
+    // of a catch-up that can run for minutes: an unattended run announces the
+    // payment then. Only then, so the app does not read the wallet (and stall
+    // the scan) after every batch.
+    if found {
+      cell.notify_if_changed();
     }
   }
   // Stop any downloads still under way before the pool is asked for.

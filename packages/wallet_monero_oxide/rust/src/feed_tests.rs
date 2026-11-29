@@ -69,7 +69,7 @@ fn key_image(keys: &AccountKeys, output: &Value) -> String {
     Some(output["public_key"].as_str().unwrap()),
   )
   .unwrap();
-  hex::encode(image)
+  hex::encode(image.unwrap())
 }
 
 /// A mined transaction listing (`height` None: in the pool).
@@ -683,6 +683,142 @@ async fn the_feed_logs_in_brings_the_history_and_pushes_what_follows() {
   assert_eq!(server.asked("login"), 1, "still logged in");
   cell.close();
   let _ = std::fs::remove_file(&path);
+}
+
+/// How many change messages the recorder holds for wallet `id`.
+fn posted_for(id: u64) -> usize {
+  let id = id as i64;
+  crate::notify::tests::POSTED.lock().unwrap().iter().filter(|(_, w)| *w == id).count()
+}
+
+#[tokio::test]
+async fn a_push_tells_the_app_at_once_and_a_quiet_refresh_does_not() {
+  crate::notify::tests::record_into_posted();
+  let mut server = server(rest_ok(), 101).await;
+  let (cell, path) = cell_for(&server);
+  // A handle no other test uses; messages go to the shared recorder.
+  let id = 900_001;
+  cell.set_id(id);
+  let keys = cell
+    .with(|w| {
+      let spend = w.keys.secret_spend_bytes().unwrap();
+      AccountKeys::from_secrets(spend, w.keys.secret_view_bytes(), Network::Mainnet)
+    })
+    .unwrap();
+
+  let history = tx_sync(
+    100,
+    1_000,
+    vec![tx(&"aa".repeat(32), Some(900), vec![output_to(&keys, 5_000, 0, Some(1))], vec![])],
+  );
+  let (synced, conn) = refresh(&cell, &mut server, history).await;
+  synced.unwrap();
+  assert_eq!(posted_for(id), 1, "the first history is news");
+
+  // Nothing new: a refresh with the stream open tells the app nothing.
+  cell.sync_once().await.unwrap();
+  assert_eq!(posted_for(id), 1);
+
+  // A pushed pool payment is posted as soon as it is applied, no refresh asked.
+  let hash = "bb".repeat(32);
+  conn.push(mempool(&hash, &output_to(&keys, 70_000, 1, None)));
+  until(&cell, |w| w.data.txs.contains_key(&hash)).await;
+  for _ in 0..100 {
+    if posted_for(id) == 2 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert_eq!(posted_for(id), 2, "the push is news");
+
+  cell.close();
+  let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_view_only_session_follows_the_feed_from_the_address_and_view_key() {
+  crate::notify::tests::record_into_posted();
+  let mut server = server(rest_ok(), 101).await;
+  // The full wallet, only to know its keys and make outputs to it.
+  let keys = random_keys(Network::Mainnet);
+  let address = keys.address(0, 0).unwrap().to_string();
+
+  let cell = WalletCell::new(Wallet::lws_view_only(&address, &keys.secret_view_hex(), 0));
+  let id = 900_002;
+  cell.set_id(id);
+  assert!(cell.with(|w| Ok(!w.keys.has_spend() && w.is_memory_only())).unwrap());
+  cell.init(&format!("http://127.0.0.1:{}", server.port), "", true).unwrap();
+
+  // A payment received, and a send of ours: it spends one of our outputs
+  // (which a view-only wallet cannot confirm) and its change comes back.
+  let paid = "aa".repeat(32);
+  let ours = "cc".repeat(32);
+  let history = tx_sync(
+    100,
+    1_000,
+    vec![
+      tx(&paid, Some(900), vec![output_to(&keys, 5_000_000, 0, Some(1))], vec![]),
+      tx(&ours, Some(950), vec![output_to(&keys, 3_000_000, 0, Some(2))], vec![&"5e".repeat(32)]),
+    ],
+  );
+  let (synced, conn) = refresh(&cell, &mut server, history).await;
+  synced.unwrap();
+  let direction = |hash: &str| {
+    cell
+      .with(|w| {
+        let history = w.history(false);
+        Ok(
+          history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["hash"] == hash)
+            .map(|t| t["direction"].clone()),
+        )
+      })
+      .unwrap()
+  };
+  assert_eq!(direction(&paid), Some(json!(0)), "a payment is incoming");
+  assert_eq!(
+    direction(&ours),
+    Some(json!(1)),
+    "possible spends of ours: never announced as a payment"
+  );
+  assert_eq!(
+    cell.with(|w| Ok(w.data.outputs.len())).unwrap(),
+    2,
+    "outputs kept without key images"
+  );
+  assert_eq!(posted_for(id), 1);
+
+  // Pushed: a pool payment, applied and posted with no refresh asked for.
+  let pushed = "dd".repeat(32);
+  conn.push(mempool(&pushed, &output_to(&keys, 70_000, 3, None)));
+  until(&cell, |w| w.data.txs.contains_key(&pushed)).await;
+  assert_eq!(direction(&pushed), Some(json!(0)));
+  for _ in 0..100 {
+    if posted_for(id) == 2 {
+      break;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+  }
+  assert_eq!(posted_for(id), 2);
+
+  // Nothing to write, and nothing written.
+  cell.with(|w| w.store()).unwrap();
+  cell.close();
+}
+
+#[test]
+fn a_view_only_session_needs_the_primary_address_of_its_view_key() {
+  let keys = random_keys(Network::Mainnet);
+  let other = random_keys(Network::Mainnet);
+  let primary = keys.address(0, 0).unwrap().to_string();
+  let subaddress = keys.address(0, 1).unwrap().to_string();
+  assert!(Wallet::lws_view_only(&primary, &other.secret_view_hex(), 0).is_err());
+  assert!(Wallet::lws_view_only(&subaddress, &keys.secret_view_hex(), 0).is_err());
+  assert!(Wallet::lws_view_only(&primary, "zz", 0).is_err());
+  assert!(Wallet::lws_view_only(&primary, &keys.secret_view_hex(), 0).is_ok());
 }
 
 #[tokio::test]

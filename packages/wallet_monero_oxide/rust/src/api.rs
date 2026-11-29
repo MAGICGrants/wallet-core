@@ -149,7 +149,9 @@ fn mode_of(params: &Value) -> Result<Mode> {
 /// is left in the handle's error string, as wallet2's manager does.
 fn register(result: Result<Wallet>) -> Value {
   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-  registry().wallets.insert(id, WalletCell::new(result));
+  let cell = WalletCell::new(result);
+  cell.set_id(id);
+  registry().wallets.insert(id, cell);
   json!(id)
 }
 
@@ -223,6 +225,11 @@ fn wallet_call(method: &str, name: &str, params: &Value) -> Result<Value> {
       &p_secret(params, "password")?,
       p_i64(params, "network")?,
       mode_of(params)?,
+    ))),
+    "open_lws_view_only" => Ok(register(Wallet::lws_view_only(
+      p_str(params, "address")?,
+      &p_secret(params, "view_key")?,
+      p_i64(params, "network")?,
     ))),
     "restore_legacy" => {
       let mode = mode_of(params)?;

@@ -15,10 +15,50 @@ class EthReceipt {
   final int status;
 }
 
+/// One ERC-20 `Transfer(from, to, value)` event, from `eth_getLogs`.
+class EthTransferLog {
+  EthTransferLog({
+    required this.txHash,
+    required this.logIndex,
+    required this.blockNumber,
+    required this.token,
+    required this.from,
+    required this.to,
+    required this.value,
+    this.timestamp,
+  });
+
+  final String txHash;
+
+  /// Unix seconds of its block, when the node says (`blockTimestamp`).
+  final int? timestamp;
+  final int logIndex;
+  final int blockNumber;
+
+  /// The contract that emitted it, lower case.
+  final String token;
+
+  /// Lower case.
+  final String from;
+  final String to;
+  final BigInt value;
+
+  /// What identifies it in a wallet's records: one transaction can carry
+  /// several transfers.
+  String get key => '${txHash.toLowerCase()}:$logIndex';
+}
+
+/// A token's state at one block: its balance, and the transfers to or from the
+/// address over a block range, or why they could not be read.
+typedef EthTokenState = ({BigInt? balance, List<EthTransferLog>? logs, Object? logsError});
+
 class EthereumRpcException implements Exception {
-  EthereumRpcException(this.message, {this.fromNode = false});
+  EthereumRpcException(this.message, {this.fromNode = false, this.code});
 
   final String message;
+
+  /// The JSON-RPC error code the node gave, when it gave one.
+  final int? code;
 
   /// True when this carries a JSON-RPC `error` the node returned — the node saw
   /// the request and refused it. False for transport or parse failures, where no
@@ -78,4 +118,23 @@ abstract class EthereumRpcApi {
 
   /// Null while the transaction is still pending.
   Future<EthReceipt?> getTransactionReceipt(String hash);
+
+  /// [address]'s balance and mined nonce at [block], read together (one round
+  /// trip, both at the same block). Every wallet on this endpoint asking for
+  /// the same block shares one answer.
+  Future<({BigInt balance, int nonce})> accountAt(String address, int block);
+
+  /// [token]'s `Transfer` events to or from [address] in `fromBlock..block`,
+  /// and with [withBalance] its balance for [address] at [block], in one round
+  /// trip. A node that refuses the range (too many blocks for its limits) or
+  /// the logs call still answers the balance, with the reason in `logsError`.
+  /// Ask for the balance only at the latest block: a node that keeps no old
+  /// state refuses it at an older one.
+  Future<EthTokenState> tokenAt({
+    required String token,
+    required String address,
+    required int block,
+    required int fromBlock,
+    bool withBalance = true,
+  });
 }

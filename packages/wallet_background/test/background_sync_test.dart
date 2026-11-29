@@ -816,6 +816,42 @@ void main() {
       expect(registry.last('BTC').heightReads, 0);
     });
 
+    test('a light wallet is checked and announced at once, not after a scan', () async {
+      FakeBackgroundWallet.timeline.clear();
+      final registry = await runWaiting([
+        const WalletSpec('BTC'),
+        WalletSpec(
+          'XMR',
+          type: 'node',
+          synced: false,
+          heightScript: List.generate(40, (i) => 100 + i),
+        ),
+      ]);
+
+      final btc = registry.last('BTC').calls;
+      // Checked by the run itself: its 20-second timer never fired in a test
+      // this short.
+      expect(btc, contains('refresh'));
+      expect(btc.indexOf('refresh'), lessThan(btc.indexOf('announce')));
+      final timeline = FakeBackgroundWallet.timeline;
+      expect(
+        timeline.indexOf('BTC announce'),
+        lessThan(timeline.indexOf('XMR poll')),
+        reason: 'announced before the run waits on the scan',
+      );
+      expect(registry.last('XMR').heightReads, greaterThan(40), reason: 'and the scan carries on');
+      // Its history is fresh from the check; not read a second time.
+      expect(registry.histories('BTC'), 1);
+    });
+
+    test('a check that could not connect is left to the wait loop and the end', () async {
+      final registry = await runWaiting([
+        const WalletSpec('BTC', connectThrows: SocketException('refused'), synced: false),
+      ]);
+      expect(registry.last('BTC').calls, isNot(contains('refresh')));
+      expect(registry.histories('BTC'), 1, reason: 'read once at the end, as before');
+    });
+
     test('a synced wallet is never waited on', () async {
       final registry = await runWaiting([const WalletSpec('BTC')]);
 

@@ -4,15 +4,20 @@ import 'dart:io';
 
 import 'package:wallet_infra/wallet_infra.dart';
 
+import 'erc20_abi.dart';
 import 'ethereum_rpc_api.dart';
 
-export 'ethereum_rpc_api.dart' show EthReceipt, EthereumRpcException;
+export 'ethereum_rpc_api.dart' show EthReceipt, EthereumRpcException, EthTokenState, EthTransferLog;
 
 /// Minimal Ethereum JSON-RPC client over the shared Tor/clearnet HTTP path.
 ///
-/// Stateless: every call is an HTTP POST. Routes through Tor when a SOCKS port
-/// is configured (reusing [makeSocksHttpRequest]), otherwise a direct
-/// [HttpClient]. Responses are **not** all small; `eth_getBlockByNumber`
+/// Every call is an HTTP POST on a connection kept open per endpoint and
+/// shared by every client of it (the coin and its tokens): through Tor when a
+/// SOCKS port is configured ([SocksHttpConnection]), otherwise a direct
+/// [HttpClient]. A broadcast alone opens its own connection, so that "never
+/// sent" stays distinguishable from "sent, no reply". Reads go in batches
+/// ([accountAt], [tokenAt]), and the head and an account at a block are shared
+/// between the clients of an endpoint. Responses are **not** all small; `eth_getBlockByNumber`
 /// returns the block's whole txid array, tens of kilobytes on a full block, and
 /// `createTx` calls it; so [makeSocksHttpRequest] frames the body properly
 /// rather than stopping at the headers.
@@ -24,8 +29,86 @@ export 'ethereum_rpc_api.dart' show EthReceipt, EthereumRpcException;
 /// why the number is a policy choice and the existence of one is not.
 const int maxRpcResponseBytes = 2 * 1024 * 1024;
 
+/// `keccak256("Transfer(address,address,uint256)")`, the topic of an ERC-20
+/// transfer event.
+const erc20TransferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+
+/// What every client of one endpoint shares: its kept-alive connection, and the
+/// answers to reads that cannot change (pinned to a block) or change slowly
+/// (the head), so the coin and its tokens refreshing together ask once.
+class _Endpoint {
+  _Endpoint(this.socksPort);
+
+  final int? socksPort;
+  HttpClient? _http;
+  SocksHttpConnection? _socks;
+  final Map<String, _Memo> _memo = {};
+
+  HttpClient get http => _http ??= HttpClient()
+    ..idleTimeout = const Duration(seconds: 60)
+    ..connectionTimeout = const Duration(seconds: 30);
+
+  SocksHttpConnection get socks =>
+      _socks ??= SocksHttpConnection((host: InternetAddress.loopbackIPv4, port: socksPort!));
+
+  /// [read]'s answer under [key] for [ttl] after it arrives, and to every
+  /// caller while it is on its way. [Duration.zero] shares only the read in
+  /// flight. A failed read is forgotten at once.
+  Future<T> remember<T>(String key, Duration ttl, Future<T> Function() read) {
+    final now = DateTime.now();
+    _memo.removeWhere((_, e) => e.done != null && now.difference(e.done!) > e.ttl);
+    final held = _memo[key];
+    if (held != null) return held.value.then((v) => v as T);
+    final value = read();
+    final entry = _Memo(value, ttl);
+    _memo[key] = entry;
+    value.then<void>(
+      (_) {
+        if (ttl == Duration.zero) {
+          if (identical(_memo[key], entry)) _memo.remove(key);
+        } else {
+          entry.done = DateTime.now();
+        }
+      },
+      onError: (Object _) {
+        if (identical(_memo[key], entry)) _memo.remove(key);
+      },
+    );
+    return value;
+  }
+
+  void close() {
+    _http?.close(force: true);
+    _socks?.close();
+    _memo.clear();
+  }
+}
+
+class _Memo {
+  _Memo(this.value, this.ttl);
+
+  final Future<Object?> value;
+  final Duration ttl;
+
+  /// When the answer arrived; null while it is on its way.
+  DateTime? done;
+}
+
 class EthereumRpcClient implements EthereumRpcApi {
   EthereumRpcClient({this.coinSymbol});
+
+  static final Map<String, _Endpoint> _endpoints = {};
+
+  /// Closes every shared connection and forgets every shared answer.
+  static void resetSharedForTesting() {
+    for (final e in _endpoints.values) {
+      e.close();
+    }
+    _endpoints.clear();
+  }
+
+  _Endpoint _endpointFor(String url) =>
+      _endpoints.putIfAbsent('$url|${_socksPort ?? ''}', () => _Endpoint(_socksPort));
 
   /// Coin tag for log lines (e.g. `ETH`).
   final String? coinSymbol;
@@ -58,18 +141,71 @@ class EthereumRpcClient implements EthereumRpcApi {
   @override
   String? get url => _url;
 
-  Future<dynamic> call(String method, List<dynamic> params, {Duration? timeout}) async {
+  String _configuredUrl() {
     final url = _url;
     if (url == null || url.isEmpty) {
       throw EthereumRpcException('RPC URL not configured');
     }
+    return url;
+  }
+
+  /// [fresh] sends it on a connection of its own; see the class comment.
+  Future<dynamic> call(
+    String method,
+    List<dynamic> params, {
+    Duration? timeout,
+    bool fresh = false,
+  }) async {
+    final url = _configuredUrl();
     final body = jsonEncode({
       'jsonrpc': '2.0',
       'id': _nextId++,
       'method': method,
       'params': params,
     });
-    final decoded = await _post(url, body, timeout ?? _timeout);
+    final decoded = await _post(url, body, timeout ?? _timeout, fresh: fresh);
+    return _resultOf(decoded);
+  }
+
+  /// Several calls in one POST. Each answer is its result, or the
+  /// [EthereumRpcException] the node gave for it. A node that does not take
+  /// batches is asked one call at a time instead.
+  Future<List<Object?>> batch(List<(String, List<dynamic>)> calls) async {
+    final url = _configuredUrl();
+    final ids = [for (var i = 0; i < calls.length; i++) _nextId++];
+    final body = jsonEncode([
+      for (var i = 0; i < calls.length; i++)
+        {'jsonrpc': '2.0', 'id': ids[i], 'method': calls[i].$1, 'params': calls[i].$2},
+    ]);
+    final decoded = await _post(url, body, _timeout);
+    if (decoded is! List<dynamic>) {
+      return [
+        for (final (method, params) in calls)
+          await call(method, params).then<Object?>((r) => r, onError: (Object e) => e),
+      ];
+    }
+    final byId = <Object?, Object?>{};
+    for (final answer in decoded) {
+      if (answer is Map<dynamic, dynamic>) byId[answer['id']] = answer;
+    }
+    return [
+      for (final id in ids)
+        switch (byId[id]) {
+          final Map<dynamic, dynamic> answer => _resultOrError(answer),
+          _ => EthereumRpcException('No answer in the batch'),
+        },
+    ];
+  }
+
+  static Object? _resultOrError(Map<dynamic, dynamic> answer) {
+    try {
+      return _resultOf(answer);
+    } on EthereumRpcException catch (e) {
+      return e;
+    }
+  }
+
+  static dynamic _resultOf(dynamic decoded) {
     if (decoded is! Map<dynamic, dynamic>) throw EthereumRpcException('Malformed RPC response');
     final error = decoded['error'];
     if (error != null) {
@@ -82,12 +218,16 @@ class EthereumRpcClient implements EthereumRpcApi {
           : '$error';
       // The node answered with an error: it saw the request. commitTx relies on
       // this to tell a refusal from a lost reply.
-      throw EthereumRpcException(msg, fromNode: true);
+      throw EthereumRpcException(
+        msg,
+        fromNode: true,
+        code: error is Map<dynamic, dynamic> ? (error['code'] as num?)?.toInt() : null,
+      );
     }
     return decoded['result'];
   }
 
-  Future<dynamic> _post(String url, String body, Duration timeout) async {
+  Future<dynamic> _post(String url, String body, Duration timeout, {bool fresh = false}) async {
     // Most RPC calls carry the user's address in their params (balance, nonce,
     // gas), so refuse to send them over a plaintext channel to a routable host;
     // over Tor that is an arbitrary exit node. Checked before any socket is
@@ -111,29 +251,44 @@ class EthereumRpcClient implements EthereumRpcApi {
       // wrapper completed this future while the socket kept filling a buffer
       // nobody would read. A JSON-RPC reply is small: a receipt, a balance, a
       // block number; so the cap is far below the shared default.
-      final resp = await makeSocksHttpRequest(
-        'POST',
-        url,
-        (host: InternetAddress.loopbackIPv4, port: socksPort),
-        body: body,
-        maxBytes: maxRpcResponseBytes,
-        timeout: timeout,
-      );
+      final resp = fresh
+          ? await makeSocksHttpRequest(
+              'POST',
+              url,
+              (host: InternetAddress.loopbackIPv4, port: socksPort),
+              body: body,
+              maxBytes: maxRpcResponseBytes,
+              timeout: timeout,
+            )
+          : await _endpointFor(url).socks
+                .request('POST', url, body: body, maxBytes: maxRpcResponseBytes, timeout: timeout);
       final json = resp.jsonBody;
       if (json == null) {
         throw EthereumRpcException('Non-JSON response (status ${resp.statusCode})');
       }
       return json;
     }
-    return _postDirect(url, body, timeout);
+    return _postDirect(url, body, timeout, fresh ? null : _endpointFor(url).http);
   }
 
-  Future<dynamic> _postDirect(String url, String body, Duration timeout) async {
-    final client = HttpClient();
+  /// On [shared], the endpoint's kept-alive client, or on a client of its own
+  /// that is closed afterwards.
+  Future<dynamic> _postDirect(String url, String body, Duration timeout, HttpClient? shared) async {
+    final client = shared ?? HttpClient();
+    HttpClientRequest? req;
     try {
       final HttpClientResponse resp;
       try {
-        final req = await client.postUrl(Uri.parse(url)).timeout(timeout);
+        final pending = client.postUrl(Uri.parse(url));
+        req = await pending.timeout(
+          timeout,
+          onTimeout: () {
+            // One that connects after all would hold its connection out of the
+            // shared pool for good: aborted as it arrives.
+            pending.then((late) => late.abort(), onError: (Object _) {});
+            throw TimeoutException('connect', timeout);
+          },
+        );
         req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
         req.write(body);
         resp = await req.close().timeout(timeout);
@@ -146,8 +301,14 @@ class EthereumRpcClient implements EthereumRpcApi {
       // node sends, for as long as it sends it.
       final text = await readBoundedBody(resp, maxBytes: maxRpcResponseBytes, timeout: timeout);
       return jsonDecode(text);
+    } catch (e) {
+      // On the shared client, a request given up on (a timeout, an oversized
+      // answer) would otherwise leave its connection to be reused mid-answer:
+      // drop it.
+      if (shared != null) req?.abort(e);
+      rethrow;
     } finally {
-      client.close(force: true);
+      if (shared == null) client.close(force: true);
     }
   }
 
@@ -156,8 +317,12 @@ class EthereumRpcClient implements EthereumRpcApi {
   @override
   Future<int> chainId() async => _hexToInt(await call('eth_chainId', []));
 
+  /// Shared by the clients of the endpoint while it is on its way, so a coin
+  /// and its tokens refreshing together ask once; a later call asks again, and
+  /// sees a new block as soon as there is one.
   @override
-  Future<int> blockNumber() async => _hexToInt(await call('eth_blockNumber', []));
+  Future<int> blockNumber() => _endpointFor(_configuredUrl())
+      .remember('head', Duration.zero, () async => _hexToInt(await call('eth_blockNumber', [])));
 
   @override
   Future<BigInt> getBalance(String address) async =>
@@ -209,7 +374,7 @@ class EthereumRpcClient implements EthereumRpcApi {
 
   @override
   Future<String> sendRawTransaction(String rawHex) async {
-    final r = await call('eth_sendRawTransaction', [rawHex]);
+    final r = await call('eth_sendRawTransaction', [rawHex], fresh: true);
     if (r is String) return r;
     throw EthereumRpcException('Unexpected broadcast response type: ${r.runtimeType}');
   }
@@ -226,6 +391,113 @@ class EthereumRpcClient implements EthereumRpcApi {
           : BigInt.zero,
       status: r['status'] != null ? _hexToInt(r['status']) : -1,
     );
+  }
+
+  @override
+  Future<({BigInt balance, int nonce})> accountAt(String address, int block) {
+    final tag = _blockTag(block);
+    return _endpointFor(_configuredUrl())
+        .remember('account|${address.toLowerCase()}|$block', const Duration(minutes: 1), () async {
+          final answers = await batch([
+            ('eth_getBalance', [address, tag]),
+            ('eth_getTransactionCount', [address, tag]),
+          ]);
+          for (final a in answers) {
+            if (a is Exception) throw a;
+          }
+          return (balance: _hexToBigInt(answers[0]), nonce: _hexToInt(answers[1]));
+        });
+  }
+
+  @override
+  Future<EthTokenState> tokenAt({
+    required String token,
+    required String address,
+    required int block,
+    required int fromBlock,
+    bool withBalance = true,
+  }) async {
+    final tag = _blockTag(block);
+    final me = _topicFor(address);
+    Map<String, Object?> filter(List<String?> topics) => {
+      'fromBlock': _blockTag(fromBlock),
+      'toBlock': tag,
+      'address': token,
+      'topics': topics,
+    };
+    final answers = await batch([
+      if (withBalance)
+        (
+          'eth_call',
+          [
+            {'to': token, 'data': erc20BalanceOfData(address)},
+            tag,
+          ],
+        ),
+      (
+        'eth_getLogs',
+        [
+          filter([erc20TransferTopic, null, me]),
+        ],
+      ),
+      (
+        'eth_getLogs',
+        [
+          filter([erc20TransferTopic, me]),
+        ],
+      ),
+    ]);
+    final logAnswers = withBalance ? answers.skip(1) : answers;
+    final balanceAnswer = withBalance ? answers[0] : null;
+    final BigInt? balance = balanceAnswer is String ? _hexToBigInt(balanceAnswer) : null;
+    final logsError = logAnswers.whereType<Exception>().firstOrNull;
+    if (logsError != null) return (balance: balance, logs: null, logsError: logsError);
+    try {
+      final logs = <String, EthTransferLog>{};
+      for (final answer in logAnswers) {
+        if (answer is! List<dynamic>) throw EthereumRpcException('Malformed logs');
+        for (final raw in answer) {
+          final log = _transferLog(raw);
+          if (log != null) logs[log.key] = log;
+        }
+      }
+      return (balance: balance, logs: logs.values.toList(), logsError: null);
+    } catch (e) {
+      return (balance: balance, logs: null, logsError: e);
+    }
+  }
+
+  /// A `Transfer` log, or null for one that is not a well-formed one (a log
+  /// a reorganization removed, a non-standard event under the same topic).
+  static EthTransferLog? _transferLog(Object? raw) {
+    if (raw is! Map<dynamic, dynamic> || raw['removed'] == true) return null;
+    final topics = raw['topics'];
+    if (topics is! List<dynamic> || topics.length != 3) return null;
+    if ('${topics[0]}'.toLowerCase() != erc20TransferTopic) return null;
+    final hash = raw['transactionHash'];
+    final data = raw['data'];
+    if (hash is! String || data is! String) return null;
+    return EthTransferLog(
+      txHash: hash,
+      logIndex: _hexToInt(raw['logIndex']),
+      blockNumber: _hexToInt(raw['blockNumber']),
+      token: '${raw['address']}'.toLowerCase(),
+      from: _addressOfTopic('${topics[1]}'),
+      to: _addressOfTopic('${topics[2]}'),
+      value: _hexToBigInt(data == '0x' ? '0x0' : data),
+      timestamp: raw['blockTimestamp'] is String ? _hexToInt(raw['blockTimestamp']) : null,
+    );
+  }
+
+  static String _blockTag(int block) => '0x${block.toRadixString(16)}';
+
+  /// A 32-byte topic holding [address].
+  static String _topicFor(String address) =>
+      '0x${address.toLowerCase().replaceFirst('0x', '').padLeft(64, '0')}';
+
+  static String _addressOfTopic(String topic) {
+    final clean = topic.toLowerCase().replaceFirst('0x', '');
+    return '0x${clean.substring(clean.length - 40)}';
   }
 
   static int _hexToInt(dynamic hex) => _hexToBigInt(hex).toInt();

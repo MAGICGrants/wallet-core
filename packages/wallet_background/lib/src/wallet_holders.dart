@@ -25,7 +25,8 @@ abstract final class WalletHolders {
   /// `{op: holds?}` with `{op: holds, holds: true}`, so a periodic run skips.
   static const serviceName = 'wallet_core.service_holder';
 
-  static const holdsQuery = {'op': 'holds?'};
+  /// A new map each time, as [SyncMessage]'s are.
+  static Map<String, Object> get holdsQuery => {'op': 'holds?'};
 
   /// Sends [message] to the isolate registered under [name] with a port to
   /// answer on, and waits up to [timeout] for the answer. Null when nobody is

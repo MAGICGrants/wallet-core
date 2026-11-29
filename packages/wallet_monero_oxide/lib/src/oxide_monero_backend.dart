@@ -25,6 +25,9 @@ class OxideMoneroBackend extends MoneroBackend {
   // ----- Manager -----
 
   @override
+  Stream<NativeHandle> walletChanges() => OxideFfi.walletChanges.map(NativeHandle.new);
+
+  @override
   Future<NativeHandle> getWalletManager(MoneroManagerKind kind) =>
       _handle('manager.get', {'kind': kind == MoneroManagerKind.node ? 'node' : 'lws'});
 
@@ -74,6 +77,17 @@ class OxideMoneroBackend extends MoneroBackend {
     'manager': _id(manager),
     'path': path,
     'password': password,
+    'network': networkType,
+  });
+
+  @override
+  Future<NativeHandle?> openLwsViewOnly({
+    required String address,
+    required String viewKey,
+    int networkType = 0,
+  }) => _handle('wallet.open_lws_view_only', {
+    'address': address,
+    'view_key': viewKey,
     'network': networkType,
   });
 

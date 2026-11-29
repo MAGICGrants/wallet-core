@@ -16,5 +16,6 @@ export 'package:flutter_foreground_task/flutter_foreground_task.dart' show Notif
 export 'src/background_sync.dart';
 export 'src/foreground_sync_link.dart';
 export 'src/foreground_sync_service.dart';
+export 'src/incoming_tx_watch.dart';
 export 'src/sync_handoff.dart';
 export 'src/wallet_holders.dart';

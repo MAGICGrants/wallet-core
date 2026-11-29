@@ -8,6 +8,7 @@ import 'package:wallet_domain/wallet_domain.dart'
 import 'package:wallet_infra/wallet_infra.dart';
 import 'package:workmanager/workmanager.dart';
 
+import 'incoming_tx_watch.dart';
 import 'sync_handoff.dart' show SyncMessage;
 import 'wallet_holders.dart';
 
@@ -343,31 +344,46 @@ Future<bool> _runTxNotifier({
       if (release.asked) return true;
     }
 
-    // Kick each wallet's daemon connection (starts the scan thread).
-    await Future.wait(
-      wallets.map((w) async {
-        if (w.connectionAddress.isEmpty) return;
-        try {
-          await w.connectToDaemon();
-        } catch (e) {
-          log(LogLevel.warn, '[Background sync] connect failed: $e', coin: w.coinSymbol);
-        }
-      }),
-    );
-    if (release.asked) return true;
+    // From here, anything a wallet finds is announced as it lands: a payment a
+    // node scan reaches in its first minute, or one a light check finds while
+    // a scan is still running, does not wait for the end of the run.
+    final watch = IncomingTxWatch(walletManager);
+    // The light wallets whose check finished: their history is already fresh.
+    final checked = <CryptoWallet>{};
+    try {
+      // Each wallet on its own: connect (which starts a node's scan thread),
+      // then a light wallet checks at once and announces what it found,
+      // without waiting for its refresh timer or for the other wallets.
+      await Future.wait(
+        wallets.map((w) async {
+          if (w.connectionAddress.isEmpty) return;
+          try {
+            await w.connectToDaemon();
+          } catch (e) {
+            log(LogLevel.warn, '[Background sync] connect failed: $e', coin: w.coinSymbol);
+            return;
+          }
+          if (release.asked || w.backgroundSyncMode != BackgroundSyncMode.check) return;
+          if (await _checkAndAnnounce(w, stop: () => release.asked)) checked.add(w);
+        }),
+      );
+      if (release.asked) return true;
 
-    await _waitForWallets(
-      wallets,
-      budget: budget,
-      pollInterval: pollInterval,
-      stop: () => release.asked,
-    );
+      await _waitForWallets(
+        wallets,
+        budget: budget,
+        pollInterval: pollInterval,
+        stop: () => release.asked,
+      );
+    } finally {
+      watch.dispose();
+    }
 
     // The app wants the wallets, and announces from here.
     if (release.asked) return true;
 
     for (final w in wallets) {
-      if (w.connectionAddress.isEmpty) continue;
+      if (w.connectionAddress.isEmpty || checked.contains(w)) continue;
       try {
         await w.loadTxHistory(persistCount: false);
       } catch (e) {
@@ -376,9 +392,11 @@ Future<bool> _runTxNotifier({
     }
 
     // Checkpoint the scan so a killed isolate doesn't lose progress since the
-    // last store, then announce new incoming txs. The app's notifier respects
-    // the notifications toggle on mobile and records txs as seen either way, so
-    // enabling notifications later does not replay a backlog.
+    // last store, then announce what is left: what a scan found by the end,
+    // and anything the watch's own announcements had not finished. The app's
+    // notifier respects the notifications toggle on mobile and records txs as
+    // seen either way, so enabling notifications later does not replay a
+    // backlog; nothing already announced is announced again.
     await walletManager.pauseSyncAndStoreAll();
     await walletManager.notifyNewIncomingTxsAll();
     return true;
@@ -388,6 +406,23 @@ Future<bool> _runTxNotifier({
     // destroys this isolate next, and a wallet left open would stay behind in
     // a process the app or the service keeps alive.
     await _closeAll(walletManager);
+  }
+}
+
+/// One light wallet's whole job in a run: check with the server now
+/// ([CryptoWallet.checkNow], which reads balances and history) and announce
+/// what arrived. True once done. A check that could not reach the server is
+/// left to the wait loop, which gives the wallet's own reconnects their
+/// chance, and to the end of the run.
+Future<bool> _checkAndAnnounce(CryptoWallet w, {required bool Function() stop}) async {
+  try {
+    await w.checkNow();
+    if (stop() || !w.isConnected || !w.isSynced) return false;
+    await w.notifyNewIncomingTxs();
+    return true;
+  } catch (e) {
+    log(LogLevel.warn, '[Background sync] check failed: $e', coin: w.coinSymbol);
+    return false;
   }
 }
 

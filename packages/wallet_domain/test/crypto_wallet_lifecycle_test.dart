@@ -54,6 +54,21 @@ class _PollThrowsWallet extends FakeWallet {
   }
 }
 
+/// A wallet whose backend can say it changed, scanning on the device when
+/// [scanning].
+class _ChangingWallet extends FakeWallet {
+  _ChangingWallet(super.symbol);
+
+  bool scanning = false;
+
+  @override
+  bool get deferStatsUntilSynced => scanning;
+
+  void backendChanged() => readAfterChange();
+
+  Future<void> suspended(Future<void> Function() action) => runWithSyncSuspended(action);
+}
+
 void main() {
   late Directory tmp;
 
@@ -281,6 +296,62 @@ void main() {
     });
   });
 
+  group('a read the backend asks for', () {
+    Future<void> settle() async {
+      for (var i = 0; i < 20; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    test('reads at once', () async {
+      final wallet = await readyWallet(of: _ChangingWallet('XMR')) as _ChangingWallet;
+      wallet.backendChanged();
+      await settle();
+      expect(wallet.lifecycle, ['loadAllStats']);
+    });
+
+    test('not during an on-device catch-up the user is watching', () async {
+      // It would stall the scan and save a partial balance over the snapshot.
+      final wallet = await readyWallet(of: _ChangingWallet('XMR')) as _ChangingWallet;
+      wallet.scanning = true;
+      wallet.backendChanged();
+      await settle();
+      expect(wallet.lifecycle, isEmpty);
+    });
+
+    test('but in an unattended run, whose scan is there to find payments', () async {
+      final wallet = _ChangingWallet('XMR')
+        ..markUnattended()
+        ..scanning = true;
+      await readyWallet(of: wallet);
+      wallet.backendChanged();
+      await settle();
+      expect(wallet.lifecycle, ['loadAllStats']);
+    });
+
+    test("a change during a refresh cycle is left to that cycle's own read", () async {
+      final wallet = await readyWallet(of: _ChangingWallet('XMR')) as _ChangingWallet;
+      wallet.setConnectedForTesting(false);
+      final gate = wallet.connectGate = Completer<void>();
+      final cycle = wallet.refreshTask();
+      await settle();
+      wallet.backendChanged();
+      gate.complete();
+      await cycle;
+      await settle();
+      expect(wallet.lifecycle.where((c) => c == 'loadAllStats'), hasLength(1));
+    });
+
+    test('not while the timers are held off', () async {
+      final wallet = await readyWallet(of: _ChangingWallet('XMR')) as _ChangingWallet;
+      await wallet.suspended(() async {
+        wallet.backendChanged();
+        await settle();
+      });
+      expect(wallet.lifecycle, isEmpty);
+    });
+  });
+
   group('the refresh task', () {
     test('a full cycle refreshes, loads stats and checkpoints', () async {
       final wallet = await readyWallet();
@@ -289,6 +360,26 @@ void main() {
       await wallet.refreshTask();
 
       expect(wallet.lifecycle, ['refresh', 'loadAllStats', 'store']);
+    });
+
+    test('checkNow waits out a cycle under way, then runs its own', () async {
+      // An unattended run connects and checks at once; a timer cycle already
+      // inside its connect may have read the server before that, so it is not
+      // enough to join it.
+      final wallet = await readyWallet();
+      wallet.setConnectedForTesting(false);
+      final gate = wallet.connectGate = Completer<void>();
+
+      final timerCycle = wallet.refreshTask();
+      var checked = false;
+      final check = wallet.checkNow().then((_) => checked = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(checked, isFalse, reason: 'the cycle under way has not finished');
+
+      gate.complete();
+      await timerCycle;
+      await check;
+      expect(wallet.refreshCount, 2);
     });
 
     test('it connects first when the connection dropped', () async {

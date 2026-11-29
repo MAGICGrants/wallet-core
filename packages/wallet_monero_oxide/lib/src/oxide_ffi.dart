@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
@@ -69,4 +70,37 @@ abstract final class OxideFfi {
 
   static Future<Object?> call(String method, Map<String, Object?> params) =>
       Isolate.run(() => callSync(method, params));
+
+  static StreamController<int>? _changes;
+
+  /// Handles of wallets whose balance, history, heights or connection state
+  /// changed, posted by the native side as it happens: a push from the
+  /// light-wallet feed, the end of a sync. Lets a wallet read itself then
+  /// instead of waiting for its next timer.
+  ///
+  /// The first use in an isolate opens a [ReceivePort] there and registers it
+  /// with the native side (`moxw_set_notify_port`); it stays open for the
+  /// isolate's life. Empty where the library cannot be loaded (a host test).
+  static Stream<int> get walletChanges {
+    final existing = _changes;
+    if (existing != null) return existing.stream;
+    final controller = StreamController<int>.broadcast();
+    _changes = controller;
+    try {
+      final setPort = _load().lookupFunction<_SetNotifyNative, _SetNotifyDart>(
+        'moxw_set_notify_port',
+      );
+      final port = ReceivePort('monero-oxide wallet changes');
+      port.listen((message) {
+        if (message is int) controller.add(message);
+      });
+      setPort(NativeApi.postCObject.cast(), port.sendPort.nativePort);
+    } on Object {
+      // No native library here: nothing will ever be posted.
+    }
+    return controller.stream;
+  }
 }
+
+typedef _SetNotifyNative = Void Function(Pointer<Void> post, Int64 port);
+typedef _SetNotifyDart = void Function(Pointer<Void> post, int port);

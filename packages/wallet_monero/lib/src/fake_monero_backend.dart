@@ -14,6 +14,15 @@ import 'monero_backend.dart';
 class FakeMoneroBackend extends MoneroBackend {
   FakeMoneroBackend();
 
+  final StreamController<NativeHandle> _changes = StreamController.broadcast();
+
+  /// Post [wallet] on [walletChanges], as the native side does when a wallet's
+  /// visible state changes.
+  void emitWalletChange(NativeHandle wallet) => _changes.add(wallet);
+
+  @override
+  Stream<NativeHandle> walletChanges() => _changes.stream;
+
   // ----- Script -----
 
   /// Wallet file paths that "exist". `_node`-suffixed entries are the full-node
@@ -334,6 +343,30 @@ class FakeMoneroBackend extends MoneroBackend {
     }
 
     existingWalletPaths.add(path);
+    return handle;
+  }
+
+  /// Whether [openLwsViewOnly] gives a session, as monero-oxide's backend
+  /// does; false answers null, as a backend without one.
+  bool lwsViewOnlySessions = false;
+
+  /// Every [openLwsViewOnly] asked for, in order.
+  final List<({String address, String viewKey, int networkType})> lwsViewOnlyOpens = [];
+
+  /// The handles [openLwsViewOnly] gave.
+  final Set<int> lwsViewOnlyWallets = {};
+
+  @override
+  Future<NativeHandle?> openLwsViewOnly({
+    required String address,
+    required String viewKey,
+    int networkType = 0,
+  }) async {
+    _record('openLwsViewOnly');
+    if (!lwsViewOnlySessions) return null;
+    lwsViewOnlyOpens.add((address: address, viewKey: viewKey, networkType: networkType));
+    final handle = NativeHandle(_newId());
+    lwsViewOnlyWallets.add(handle.id);
     return handle;
   }
 
@@ -736,7 +769,19 @@ class FakeMoneroBackend extends MoneroBackend {
   Future<NativeHandle> history(NativeHandle wallet) async => NativeHandle(_newId());
 
   @override
-  Future<void> historyRefresh(NativeHandle history) async => _record('historyRefresh');
+  Future<void> historyRefresh(NativeHandle history) async {
+    _record('historyRefresh');
+    final gate = pauseNextHistoryRefresh;
+    if (gate == null) return;
+    pauseNextHistoryRefresh = null;
+    historyRefreshStarted?.complete();
+    await gate.future;
+  }
+
+  /// When set, the next [historyRefresh] completes [historyRefreshStarted] and
+  /// waits for it: a history read under way.
+  Completer<void>? pauseNextHistoryRefresh;
+  Completer<void>? historyRefreshStarted;
 
   @override
   Future<List<NativeTxInfo>> historyTransactions(

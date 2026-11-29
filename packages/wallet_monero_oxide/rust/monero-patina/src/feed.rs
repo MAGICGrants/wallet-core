@@ -441,9 +441,9 @@ mod tests {
       panic!("not a warning");
     };
     assert_eq!((reorg.code, reorg.height), (REORG, Some(950)));
-    let Ok(Event::Mempool(payment)) = parse(
-      r#"mempool:{"hash":"bb","amount":"70000","public_key":"","index":1,"tx_pub_key":""}"#,
-    ) else {
+    let Ok(Event::Mempool(payment)) =
+      parse(r#"mempool:{"hash":"bb","amount":"70000","public_key":"","index":1,"tx_pub_key":""}"#)
+    else {
       panic!("not a pool payment");
     };
     assert_eq!((payment.output.amount, payment.output.id), (70_000, None));

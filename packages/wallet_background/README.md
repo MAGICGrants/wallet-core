@@ -107,7 +107,7 @@ difference.
 | Coin | What a background run opens |
 |---|---|
 | Monero, node | wallet2's view-only background copy, `<wallet>_node.background` (spend key removed, its own cache password) |
-| Monero, light-wallet server | nothing: it asks the server, with the address and view key |
+| Monero, light-wallet server | no file: a view-only session from the address and view key, which follows the server's feed (a backend without one asks the server on every refresh) |
 | Bitcoin | the account xpub |
 | Ethereum and ERC-20 | the address |
 
@@ -123,6 +123,29 @@ difference.
 - The background copy does not watch the mempool, so a payment is announced at
   its first confirmation. What it scanned merges into the main wallet the next
   time that opens (wallet2 replays only the transactions it saved).
+
+## Acting on what a run finds
+
+The timers decide when a run starts; inside it, nothing waits on one once
+there is something to act on.
+
+- **A light wallet** (Bitcoin, Ethereum and its tokens, Monero on a
+  light-wallet server) checks as soon as it is connected
+  (`CryptoWallet.checkNow`) and announces what it found, without waiting for
+  its 20-second refresh timer or for the other wallets in the run.
+- **A Monero node scan** reports each batch that finds a payment as it is
+  applied (a change notice), and the run's `IncomingTxWatch` announces it then,
+  not when the scan or the run ends.
+- **Continuous Sync** announces as soon as a wallet's history grows: in the
+  service while it holds the wallets, and in the app while the app holds them
+  for a running service. Monero light-wallet mode follows the server's `/feed`,
+  Bitcoin its Electrum `scripthash` subscriptions. Ethereum has no such push in
+  JSON-RPC: each refresh reads the head and, at it, the balance and nonce (one
+  batched request, shared with its tokens), reads token transfers from the
+  token's `Transfer` logs, and asks the explorer only when the native balance
+  or nonce changes in a way the history does not explain.
+- Announcing is serialized per wallet, so the watch, the run and a timer asking
+  at once announce a payment once.
 
 ## One holder at a time
 

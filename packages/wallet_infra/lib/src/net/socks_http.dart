@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../logging.dart';
 import 'bounded_reader.dart';
@@ -50,7 +53,14 @@ class ParsedHttpResponse {
       '${headers.length} headers, ${Redact.body(body.length)}';
 }
 
-String getRawHttpRequestString(String method, String url, {Object? jsonBody}) {
+/// [keepAlive] asks the server to leave the connection open for the next
+/// request ([SocksHttpConnection]); otherwise each request closes it.
+String getRawHttpRequestString(
+  String method,
+  String url, {
+  Object? jsonBody,
+  bool keepAlive = false,
+}) {
   final uri = Uri.parse(url);
   final host = uri.host;
 
@@ -62,7 +72,7 @@ String getRawHttpRequestString(String method, String url, {Object? jsonBody}) {
 
   request.write('${method.toUpperCase()} $fullPath HTTP/1.1\r\n');
   request.write('Host: $host\r\n');
-  request.write('Connection: close\r\n');
+  request.write(keepAlive ? 'Connection: keep-alive\r\n' : 'Connection: close\r\n');
   request.write('Accept: */*\r\n');
 
   final jsonBodyStr = jsonBody?.toString();
@@ -203,4 +213,150 @@ Future<ParsedHttpResponse> makeSocksHttpRequest(
     // on every request.
     socket.destroy();
   }
+}
+
+/// One kept-alive HTTP connection through a SOCKS5 proxy, for a client that
+/// talks to the same server every few seconds (an Ethereum RPC node).
+///
+/// [makeSocksHttpRequest] opens a tunnel per request: over Tor a new stream,
+/// and over https a TLS handshake, every time. This keeps the tunnel and sends
+/// the next request on it, one request at a time (HTTP/1.1 without
+/// pipelining). It reconnects when the server closes the connection
+/// (`Connection: close` or EOF), when a request fails, or when [request] names
+/// another host.
+///
+/// A request that finds a reused connection gone (the server closed it while
+/// idle: no answer at all, or a socket error) is tried once more on a fresh
+/// one; it cannot have been read. A timeout or an oversized answer is not
+/// retried: a slow node would cost twice the wait, and hold up every request
+/// queued behind it. Only for requests that are safe to repeat; a broadcast
+/// belongs on [makeSocksHttpRequest], which tells "never sent" from "sent, no
+/// reply". The tunnel is closed after [idleTimeout] without a request.
+class SocksHttpConnection {
+  SocksHttpConnection(
+    this.proxyInfo, {
+    this.securityContext,
+    this.handshakeTimeout = kSocksHandshakeTimeout,
+    this.idleTimeout = const Duration(seconds: 60),
+  });
+
+  final ({InternetAddress host, int port}) proxyInfo;
+  final SecurityContext? securityContext;
+  final Duration handshakeTimeout;
+  final Duration idleTimeout;
+
+  SOCKSSocket? _socket;
+  String? _origin;
+  Future<void> _queue = Future.value();
+  Timer? _idle;
+  int _opened = 0;
+
+  /// Tunnels opened so far.
+  @visibleForTesting
+  int get opened => _opened;
+
+  /// Sends [method] [url] with [body] and returns the response, reusing the
+  /// open tunnel when it goes to the same origin.
+  Future<ParsedHttpResponse> request(
+    String method,
+    String url, {
+    Object? body,
+    int maxBytes = kDefaultMaxResponseBytes,
+    Duration? timeout,
+  }) {
+    final run = _queue.catchError((Object _) {}).then((_) {
+      _idle?.cancel();
+      return _send(method, url, body: body, maxBytes: maxBytes, timeout: timeout);
+    });
+    _queue = run.then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
+      if (_socket != null) _idle = Timer(idleTimeout, close);
+    });
+    return run;
+  }
+
+  Future<ParsedHttpResponse> _send(
+    String method,
+    String url, {
+    Object? body,
+    required int maxBytes,
+    Duration? timeout,
+  }) async {
+    final uri = Uri.parse(url);
+    final origin = '${uri.scheme}://${uri.host}:${uri.port}';
+    if (_origin != origin) close();
+    final reused = _socket != null;
+    try {
+      return await _once(uri, origin, method, url, body, maxBytes, timeout);
+    } catch (e) {
+      close();
+      final gone = e is _ConnectionGone || e is SocketException;
+      if (reused && gone) return _once(uri, origin, method, url, body, maxBytes, timeout);
+      if (e is _ConnectionGone) throw const SocketException('Connection closed with no reply');
+      rethrow;
+    }
+  }
+
+  Future<ParsedHttpResponse> _once(
+    Uri uri,
+    String origin,
+    String method,
+    String url,
+    Object? body,
+    int maxBytes,
+    Duration? timeout,
+  ) async {
+    var socket = _socket;
+    if (socket == null) {
+      // Anything up to the open tunnel failing means nothing was sent.
+      SOCKSSocket? opening;
+      try {
+        opening = await SOCKSSocket.create(
+          proxyHost: proxyInfo.host.address,
+          proxyPort: proxyInfo.port,
+          sslEnabled: uri.scheme == 'https',
+          securityContext: securityContext,
+          handshakeTimeout: handshakeTimeout,
+        );
+        await opening.connect();
+        await opening.connectTo(uri.host, uri.port);
+      } catch (e) {
+        opening?.destroy();
+        throw RequestNotSentException(e);
+      }
+      socket = opening;
+      _opened++;
+      _socket = socket;
+      _origin = origin;
+    }
+    final raw = await socket.sendHttpRequest(
+      getRawHttpRequestString(method, url, jsonBody: body, keepAlive: true),
+      maxBytes: maxBytes,
+      timeout: timeout,
+    );
+    // Nothing at all: the server had closed the connection.
+    if (raw.isEmpty) throw const _ConnectionGone();
+    final response = parseHttpResponse(raw);
+    // The server is closing it (and the read went to EOF), or did not say it
+    // would keep it: the next request opens a new one.
+    final connection = response.headers['connection']?.toLowerCase() ?? '';
+    final keptAlive = response.httpVersion == 'HTTP/1.1'
+        ? !connection.contains('close')
+        : connection.contains('keep-alive');
+    if (!keptAlive) close();
+    return response;
+  }
+
+  /// Tears the tunnel down; the next request opens a new one.
+  void close() {
+    _idle?.cancel();
+    _idle = null;
+    _socket?.destroy();
+    _socket = null;
+    _origin = null;
+  }
+}
+
+/// A reused connection answered nothing: the server had closed it.
+class _ConnectionGone implements Exception {
+  const _ConnectionGone();
 }

@@ -5,7 +5,7 @@ import 'dart:typed_data';
 
 // Not re-exported from the package root, so it is imported by path.
 import 'package:blockchain_utils/bip/address/eth_addr.dart' show EthAddrUtils;
-import 'package:flutter/foundation.dart' show protected;
+import 'package:flutter/foundation.dart' show protected, visibleForTesting;
 import 'package:web3dart/crypto.dart';
 import 'package:web3dart/web3dart.dart';
 
@@ -186,7 +186,16 @@ class EthereumChainWallet extends CryptoWallet {
       markStoreDirty();
     }
     _lastPassword = password;
+    _forgetWatchState();
     setIsLoaded(true);
+  }
+
+  /// Read the watch state from the keystore again at the next refresh: since
+  /// this wallet last held it, an unattended run may have moved it on (the app
+  /// and the Continuous Sync service take turns holding the wallets).
+  void _forgetWatchState() {
+    _nativeWatch = null;
+    _nativeWatchRead = false;
   }
 
   @override
@@ -348,6 +357,7 @@ class EthereumChainWallet extends CryptoWallet {
     final address = await WalletSecrets.store.read(_viewOnlyAddressKey);
     if (address == null || address.isEmpty) return false;
     _address = address;
+    _forgetWatchState();
     setIsLoaded(true);
     walletLog(LogLevel.info, 'Unattended run: checking with the address only.');
     return true;
@@ -367,6 +377,11 @@ class EthereumChainWallet extends CryptoWallet {
     _connected = false;
     _feeInputs = null;
     _txRecords.clear();
+    _unlisted.clear();
+    _historyFetched = false;
+    _historyCursor = null;
+    _forgetWatchState();
+    await WalletSecrets.store.delete(_nativeWatchKey);
   }
 
   // ----- Connection / refresh -----
@@ -453,9 +468,13 @@ class EthereumChainWallet extends CryptoWallet {
   @override
   Future<void> refresh() async {
     if (!_rpc.isConfigured || _address == null) return;
+    final ({BigInt balance, int nonce}) account;
     try {
       _bestHeight = await _rpc.blockNumber();
-      _balanceWei = await _rpc.getBalance(_address!);
+      // Balance and mined nonce at that block, together: the watch below
+      // compares both, and they must describe the same block.
+      account = await _rpc.accountAt(_address!, _bestHeight);
+      _balanceWei = account.balance;
       _connected = true;
     } catch (e) {
       _connected = false;
@@ -482,7 +501,13 @@ class EthereumChainWallet extends CryptoWallet {
       }
     }
 
-    await _reconcileUnresolved();
+    await _reconcileUnresolved(account.nonce);
+
+    try {
+      await _watchChain(_bestHeight, account);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'chain watch failed: ${e.runtimeType}');
+    }
   }
 
   /// Removes an unresolved (lost-reply) send once the account's mined nonce has
@@ -490,26 +515,18 @@ class EthereumChainWallet extends CryptoWallet {
   /// slot, so this one never landed. Dropped from history rather than kept, since
   /// nothing happened on chain. Only acts on an explicit "no receipt" so a
   /// transient receipt-fetch error can never discard a tx that is actually mined.
-  Future<void> _reconcileUnresolved() async {
+  Future<void> _reconcileUnresolved(int minedNonce) async {
     final candidates = _txRecords.values
         .where((r) => r.blockNumber == 0 && r.broadcastUnresolved && r.nonce != null)
         .toList();
     if (candidates.isEmpty || _address == null) return;
-
-    final int minedNonce;
-    try {
-      minedNonce = await _rpc.getTransactionCount(_address!, pending: false);
-    } catch (e) {
-      walletLog(LogLevel.warn, 'reconcile nonce fetch failed: ${e.runtimeType}');
-      return;
-    }
 
     for (final r in candidates) {
       if (minedNonce <= r.nonce!) continue; // slot not mined yet; still genuinely unknown
       try {
         final receipt = await _rpc.getTransactionReceipt(r.hash);
         if (receipt == null) {
-          _txRecords.remove(r.hash);
+          _txRecords.remove(r.key);
           walletLog(
             LogLevel.info,
             'removed unresolved tx superseded at its nonce (never sent): ${Redact.id(r.hash)}',
@@ -606,44 +623,206 @@ class EthereumChainWallet extends CryptoWallet {
     return r.broadcastUnresolved ? TxStatus.unknown : TxStatus.ok;
   }
 
+  /// History from before this session comes from the explorer once, in a
+  /// session the user is in. After that the explorer is asked only when the
+  /// chain watch finds something it cannot explain ([_watchChain]), not on
+  /// every refresh: it used to be asked every 20 seconds, with the address in
+  /// the URL each time.
   @override
   Future<void> loadTxHistory({bool persistCount = true}) async {
-    // Optional explorer fills in incoming + historical txs (RPC can't list an
-    // address's history). Local records (current outgoing) take precedence.
-    if (explorerAddress.isNotEmpty && _address != null) {
-      try {
-        final socks = await _explorerSocksPort();
-        if (explorerUseTor && socks == null) {
-          walletLog(
-            LogLevel.warn,
-            'explorerUseTor set but no Tor proxy; skipping explorer history',
-          );
-          await super.loadTxHistory(persistCount: persistCount);
-          return;
-        }
-        final txs = await fetchExplorerTransfers(socks);
-        final me = _address!.toLowerCase();
-        for (final t in txs) {
-          final isOut = t.from.toLowerCase() == me;
-          _txRecords.putIfAbsent(
-            t.hash,
-            () => _EthTxRecord(
-              hash: t.hash,
-              direction: isOut ? txDirectionOutgoing : txDirectionIncoming,
-              to: isOut ? t.to : t.from,
-              valueWei: t.valueWei,
-              feeWei: isOut ? t.feeWei : BigInt.zero,
-              blockNumber: t.blockNumber,
-              status: t.status,
-              timestamp: t.timestamp,
-            ),
-          );
-        }
-      } catch (e) {
-        walletLog(LogLevel.warn, 'explorer history fetch failed: ${e.runtimeType}');
-      }
+    if (!_historyFetched && !unattended && _address != null && explorerAddress.isNotEmpty) {
+      _historyFetched = await _fetchExplorer();
     }
     await super.loadTxHistory(persistCount: persistCount);
+  }
+
+  /// Whether this session has had its one history fetch from the explorer.
+  bool _historyFetched = false;
+
+  /// How far a token's transfer logs have been read into [_txRecords]; saved
+  /// with them ([persistWalletSnapshot]). Null for the native coin.
+  int? _historyCursor;
+
+  /// Asks the explorer for this wallet's transactions ([fetchExplorerTransfers],
+  /// or with [internal] the native transfers contracts made to it) and adds
+  /// what it does not already hold. False when the explorer could not be
+  /// asked or did not answer. Local records (our own sends) take precedence.
+  Future<bool> _fetchExplorer({bool internal = false}) async {
+    if (explorerAddress.isEmpty || _address == null) return false;
+    try {
+      final socks = await _explorerSocksPort();
+      if (explorerUseTor && socks == null) {
+        walletLog(LogLevel.warn, 'explorerUseTor set but no Tor proxy; skipping explorer history');
+        return false;
+      }
+      final txs = internal
+          ? await _explorer.fetchInternalTransfers(explorerAddress, _address!, socksPort: socks)
+          : await fetchExplorerTransfers(socks);
+      _mergeExplorer(txs, internal: internal);
+      return true;
+    } catch (e) {
+      walletLog(LogLevel.warn, 'explorer history fetch failed: ${e.runtimeType}');
+      return false;
+    }
+  }
+
+  void _mergeExplorer(List<ExplorerTx> txs, {required bool internal}) {
+    final me = _address!.toLowerCase();
+    for (final t in txs) {
+      final isOut = t.from.toLowerCase() == me;
+      // A contract's transfer out of a plain account is not something it can
+      // make; only what was paid to us counts.
+      if (internal && (isOut || t.to.toLowerCase() != me)) continue;
+      final index = t.index;
+      final key = index == null
+          ? t.hash.toLowerCase()
+          : internal
+          ? '${t.hash.toLowerCase()}#$index'
+          : '${t.hash.toLowerCase()}:$index';
+      // Our own token send, recorded at broadcast, already stands for its
+      // transfer. Not a contract's payment to us inside our own transaction
+      // (a refund, a withdrawal): that is money in, and its key differs.
+      if (index != null && !internal && _txRecords.containsKey(t.hash.toLowerCase())) continue;
+      _txRecords.putIfAbsent(
+        key,
+        () => _EthTxRecord(
+          key: key,
+          hash: t.hash,
+          direction: isOut ? txDirectionOutgoing : txDirectionIncoming,
+          to: isOut ? t.to : t.from,
+          valueWei: t.valueWei,
+          feeWei: isOut ? t.feeWei : BigInt.zero,
+          blockNumber: t.blockNumber,
+          status: t.status,
+          timestamp: t.timestamp,
+        ),
+      );
+    }
+  }
+
+  // ----- Watching the chain -----
+  //
+  // Each refresh reads the head and, at that block, the balance and the mined
+  // nonce: one batched request, which this chain's token wallets share. The
+  // native coin then compares them with the last state its history explains.
+  // Nothing changed: nothing more is asked. The nonce moved (a send of ours,
+  // from here or another device) or the balance rose with the nonce still (a
+  // payment to a plain account, whatever made it): the explorer is asked,
+  // and, if its transaction list does not show a payment in those blocks, its
+  // internal transfers, for a payment a contract made. An explorer that is
+  // still indexing gets a few tries; a balance that rose with nothing to show
+  // for it is then announced from the balance alone ([unlistedReceipts]), as
+  // it is at once when no explorer is configured.
+  //
+  // The state lives in the keystore, not the wallet's encrypted cache: an
+  // unattended run (Continuous Sync, Background sync) holds no password to
+  // open that, and it is exactly the run that has to compare.
+
+  /// Receipts known only from the balance; see [unlistedReceipts].
+  final List<TxDetails> _unlisted = [];
+
+  @override
+  List<TxDetails> get unlistedReceipts => List.unmodifiable(_unlisted);
+
+  @override
+  void forgetUnlistedReceipts(Iterable<String> hashes) {
+    final gone = hashes.toSet();
+    _unlisted.removeWhere((t) => gone.contains(t.hash));
+  }
+
+  _NativeWatch? _nativeWatch;
+  bool _nativeWatchRead = false;
+
+  String get _nativeWatchKey => prefKey('ethWatch');
+
+  /// Explorer tries for an unexplained change, and how long they may take,
+  /// before the balance alone speaks for it.
+  static const _explainTries = 3;
+  static const _explainWindow = Duration(minutes: 2);
+
+  /// What a refresh does with the head and the account it read. The native
+  /// coin watches its balance and nonce; a token reads its transfer logs.
+  Future<void> _watchChain(int head, ({BigInt balance, int nonce}) account) async {
+    if (!_nativeWatchRead) {
+      _nativeWatch = await _NativeWatch.read(_nativeWatchKey);
+      _nativeWatchRead = true;
+    }
+    final w = _nativeWatch;
+    if (w == null) {
+      // First sight: the starting point, not news.
+      _nativeWatch = _NativeWatch.at(head, account);
+      await _nativeWatch!.write(_nativeWatchKey);
+      return;
+    }
+    // A node behind the last answer (a server switch) has nothing new.
+    if (head < w.seenBlock) return;
+
+    final before = w.persisted;
+    w.see(head, account);
+    if (!w.unexplained) {
+      if (w.gain < BigInt.zero) {
+        // Our fees move the nonce. A fall without that is delegated code
+        // (EIP-7702) spending, never a payment.
+        walletLog(LogLevel.info, 'balance fell with no transaction of ours');
+      }
+      w.settle();
+    } else {
+      if (w.sinceMs == 0) w.sinceMs = DateTime.now().millisecondsSinceEpoch;
+      await _explain(w);
+    }
+    if (w.persisted != before) await w.write(_nativeWatchKey);
+  }
+
+  Future<void> _explain(_NativeWatch w) async {
+    if (explorerAddress.isNotEmpty) {
+      final explained = await _explorerExplains(w);
+      // Our own transaction needs no announcement: once the explorer has
+      // answered, whatever came with it is in the history.
+      if (explained == true || (explained == false && w.ownTransaction)) {
+        w.settle();
+        return;
+      }
+      w.tries++;
+      final age = DateTime.now().millisecondsSinceEpoch - w.sinceMs;
+      if (w.tries < _explainTries && age < _explainWindow.inMilliseconds) return;
+    }
+    if (!w.ownTransaction && w.gain > BigInt.zero) _unlisted.add(_receiptFromBalance(w));
+    w.settle();
+  }
+
+  /// True when the explorer shows a payment to us in the unexplained blocks,
+  /// false when it answered and does not, null when it could not be asked.
+  Future<bool?> _explorerExplains(_NativeWatch w) async {
+    bool shown() => _txRecords.values.any(
+      (r) =>
+          r.direction == txDirectionIncoming &&
+          r.blockNumber > w.block &&
+          r.blockNumber <= w.seenBlock,
+    );
+    if (!await _fetchExplorer()) return null;
+    if (shown()) return true;
+    // Not in the transaction list: a contract's payment, perhaps inside a
+    // transaction of ours (a withdrawal, a refund).
+    if (!await _fetchExplorer(internal: true)) return null;
+    return shown();
+  }
+
+  TxDetails _receiptFromBalance(_NativeWatch w) {
+    final gain = w.gain;
+    return TxDetails(
+      index: null,
+      direction: txDirectionIncoming,
+      hash: 'balance:$_chainId:${w.seenBlock}',
+      amountBaseUnits: gain,
+      feeBaseUnits: BigInt.zero,
+      recipients: [TxRecipient(_address ?? '', gain)],
+      accountIndex: 0,
+      subaddrIndexList: const [],
+      timestamp: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      height: w.seenBlock,
+      confirmations: _bestHeight >= w.seenBlock ? _bestHeight - w.seenBlock + 1 : 1,
+      key: '',
+    );
   }
 
   /// Address history from the explorer. Native transfers by default; ERC-20
@@ -1034,7 +1213,7 @@ class EthereumChainWallet extends CryptoWallet {
   /// broadcast we never saw accepted (lost reply or hash mismatch), which
   /// [readTxHistory] surfaces as [TxStatus.unknown].
   void _recordOutgoing(EthereumPendingTx tx, {required bool unresolved}) {
-    _txRecords[tx.txHash] = _EthTxRecord(
+    _txRecords[tx.txHash.toLowerCase()] = _EthTxRecord(
       hash: tx.txHash,
       direction: txDirectionOutgoing,
       to: tx.to,
@@ -1091,10 +1270,15 @@ class EthereumChainWallet extends CryptoWallet {
   @override
   Future<void> persistWalletSnapshot() async {
     await super.persistWalletSnapshot();
-    if (_txRecords.isEmpty) return;
+    // An empty list is written too once logs have been read: a reorganization
+    // can take the last record away, and the cursor moves on past it.
+    if (_txRecords.isEmpty && _historyCursor == null) return;
     try {
+      // The records and how far the logs behind them were read, in one entry
+      // and one write: whatever saves the cache saves a matching pair.
       final json = jsonEncode({
         'txs': [for (final r in _txRecords.values) r.toJson()],
+        'log_cursor': ?_historyCursor,
       });
       cachePut('cachedEthTxs', json);
     } catch (e) {
@@ -1111,6 +1295,9 @@ class EthereumChainWallet extends CryptoWallet {
       final raw = cacheGetString('cachedEthTxs');
       if (raw == null || raw.isEmpty) return;
       final decoded = jsonDecode(raw);
+      if (decoded is Map<dynamic, dynamic> && decoded['log_cursor'] is int) {
+        _historyCursor = decoded['log_cursor'] as int;
+      }
       final txs = decoded is Map<dynamic, dynamic> ? decoded['txs'] : null;
       if (txs is! List<dynamic>) return;
       for (final t in txs) {
@@ -1120,7 +1307,7 @@ class EthereumChainWallet extends CryptoWallet {
         // A failed tx is a receipt verdict, so it always has a block. A "failed"
         // record with no block is impossible state — drop it on load.
         if (r.status == 0 && r.blockNumber == 0) continue;
-        _txRecords[r.hash] = r;
+        _txRecords[r.key] = r;
       }
     } catch (e) {
       // A FormatException from jsonDecode carries a snippet of its source.
@@ -1134,6 +1321,7 @@ class EthereumChainWallet extends CryptoWallet {
 /// resolves.
 class _EthTxRecord {
   _EthTxRecord({
+    String? key,
     required this.hash,
     required this.direction,
     required this.to,
@@ -1144,7 +1332,17 @@ class _EthTxRecord {
     required this.timestamp,
     this.broadcastUnresolved = false,
     this.nonce,
-  });
+    this.fromLog = false,
+  }) : key = key ?? hash.toLowerCase();
+
+  /// Where it sits in the wallet's records: the transaction hash, or for one
+  /// of several transfers in a transaction, `hash:logIndex` (a token
+  /// transfer) or `hash#index` (a contract's native transfer).
+  final String key;
+
+  /// Read from the chain's transfer logs; such a record goes when a recheck of
+  /// its block no longer finds it (a reorganization).
+  final bool fromLog;
 
   final String hash;
   final int direction;
@@ -1187,12 +1385,15 @@ class _EthTxRecord {
     // Omitted in the common case, so an older reader sees the same bytes.
     if (broadcastUnresolved) 'unresolved': true,
     if (nonce != null) 'nonce': nonce,
+    if (key != hash.toLowerCase()) 'key': key,
+    if (fromLog) 'log': true,
   };
 
   static _EthTxRecord? fromJson(Map<String, dynamic> j) {
     final hash = j['hash'] as String?;
     if (hash == null) return null;
     return _EthTxRecord(
+      key: j['key'] as String?,
       hash: hash,
       direction: (j['direction'] as num?)?.toInt() ?? txDirectionOutgoing,
       to: j['to'] as String? ?? '',
@@ -1203,6 +1404,116 @@ class _EthTxRecord {
       timestamp: (j['ts'] as num?)?.toInt() ?? 0,
       broadcastUnresolved: j['unresolved'] == true,
       nonce: (j['nonce'] as num?)?.toInt(),
+      fromLog: j['log'] == true,
     );
+  }
+}
+
+/// The native coin's watch state ([EthereumChainWallet._watchChain]), kept in
+/// the keystore.
+class _NativeWatch {
+  _NativeWatch({
+    required this.block,
+    required this.balance,
+    required this.nonce,
+    required this.seenBlock,
+    required this.seenBalance,
+    required this.seenNonce,
+    this.sinceMs = 0,
+    this.tries = 0,
+  });
+
+  _NativeWatch.at(int head, ({BigInt balance, int nonce}) account)
+    : this(
+        block: head,
+        balance: account.balance,
+        nonce: account.nonce,
+        seenBlock: head,
+        seenBalance: account.balance,
+        seenNonce: account.nonce,
+      );
+
+  /// The last state the history explains.
+  int block;
+  BigInt balance;
+  int nonce;
+
+  /// The latest read.
+  int seenBlock;
+  BigInt seenBalance;
+  int seenNonce;
+
+  /// When the change still to explain was first seen (epoch ms), and the
+  /// explorer tries since.
+  int sinceMs;
+  int tries;
+
+  /// A transaction of ours was mined (here or from another device).
+  bool get ownTransaction => seenNonce != nonce;
+
+  BigInt get gain => seenBalance - balance;
+
+  /// Something the history has to explain: a transaction of ours, or a balance
+  /// that rose. A plain account's balance rises with its nonce unchanged only
+  /// when it was paid.
+  bool get unexplained => ownTransaction || gain > BigInt.zero;
+
+  void see(int head, ({BigInt balance, int nonce}) account) {
+    seenBlock = head;
+    seenBalance = account.balance;
+    seenNonce = account.nonce;
+  }
+
+  /// The latest read is explained (or nothing more can explain it): it is the
+  /// new starting point.
+  void settle() {
+    block = seenBlock;
+    balance = seenBalance;
+    nonce = seenNonce;
+    sinceMs = 0;
+    tries = 0;
+  }
+
+  /// What is written. The blocks are left out of the comparison: they move on
+  /// every refresh, and one written only with a balance or nonce change is
+  /// still a sound starting point, since nothing was paid in between.
+  String get persisted => '$balance|$nonce|$seenBalance|$seenNonce|$sinceMs|$tries';
+
+  Map<String, Object> toJson() => {
+    'block': block,
+    'balance': '$balance',
+    'nonce': nonce,
+    'seen_block': seenBlock,
+    'seen_balance': '$seenBalance',
+    'seen_nonce': seenNonce,
+    'since': sinceMs,
+    'tries': tries,
+  };
+
+  Future<void> write(String key) => WalletSecrets.store.write(key, jsonEncode(toJson()));
+
+  /// Null when there is none yet. A keystore that cannot be read throws, so
+  /// the caller skips rather than starting over (a payment still being
+  /// explained would be lost); an entry that does not decode is treated as
+  /// none, since nothing better can be made of it.
+  static Future<_NativeWatch?> read(String key) async {
+    final raw = await WalletSecrets.store.read(key);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final j = jsonDecode(raw) as Map<String, dynamic>;
+      return _NativeWatch(
+        block: j['block'] as int,
+        balance: BigInt.parse(j['balance'] as String),
+        nonce: j['nonce'] as int,
+        seenBlock: j['seen_block'] as int,
+        seenBalance: BigInt.parse(j['seen_balance'] as String),
+        seenNonce: j['seen_nonce'] as int,
+        sinceMs: j['since'] as int? ?? 0,
+        tries: j['tries'] as int? ?? 0,
+      );
+    } catch (_) {
+      // Does not decode: start again from the next read, as on first sight.
+      return null;
+    }
   }
 }

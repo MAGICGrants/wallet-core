@@ -1001,6 +1001,33 @@ async fn batches_downloaded_side_by_side_are_scanned_in_order() {
 }
 
 #[tokio::test]
+async fn a_catch_up_tells_the_app_of_each_batch_that_found_something() {
+  crate::notify::tests::record_into_posted();
+  let posted = |id: u64| {
+    crate::notify::tests::POSTED.lock().unwrap().iter().filter(|(_, w)| *w == id as i64).count()
+  };
+
+  // Ten batches, two of them with a payment.
+  let chain = Arc::new(Mutex::new(Chain { tip: 2949, ..Default::default() }));
+  let port = serve(daemon(chain.clone())).await;
+  let mut w = wallet(port, Some(1000));
+  synced(&mut w, 1999);
+  let payments = [2050, 2555].map(|height| (height, payment_to(&w.keys, 0)));
+  chain.lock().unwrap().payments = payments.into();
+  let cell = WalletCell::new(Ok(w));
+  cell.set_id(900_101);
+  cell.sync_once().await.unwrap();
+  // One for each batch with a payment, as it is applied, and the end.
+  assert_eq!(posted(900_101), 3);
+
+  // The same catch-up with nothing in it: only the end.
+  let quiet = synced_cell(&Arc::new(Mutex::new(Chain { tip: 2949, ..Default::default() }))).await;
+  quiet.set_id(900_102);
+  quiet.sync_once().await.unwrap();
+  assert_eq!(posted(900_102), 1);
+}
+
+#[tokio::test]
 async fn a_download_that_fails_beside_others_is_fetched_again_alone() {
   let chain =
     Arc::new(Mutex::new(Chain { tip: 2949, drop_once: Some(2300), ..Default::default() }));

@@ -143,14 +143,19 @@ fn open_commitment(
   Ok(mask)
 }
 
-/// What an output's key opens to, checked: `(key offset, key image)`.
+/// What an output's key opens to, checked: `(shared secret, key offset, output
+/// key, key image)`. The key image needs the spend key, so a view-only wallet
+/// gets `None` and still keeps every output it can open.
+pub(crate) type OpenedOutput = (DScalar, DScalar, [u8; 32], Option<[u8; 32]>);
+
+/// Opens an output's key; see [`OpenedOutput`].
 pub(crate) fn open_output(
   keys: &AccountKeys,
   tx_pub_key: &str,
   index: u64,
   meta: AddressMeta,
   output_key: Option<&str>,
-) -> Result<(DScalar, DScalar, [u8; 32], [u8; 32])> {
+) -> Result<OpenedOutput> {
   let r = dpoint(&decompress(hex32(tx_pub_key)?)?);
   let shared = keys.output_shared_scalar(&r, index);
   let offset = shared + keys.subaddress_offset(meta.maj_i, meta.min_i);
@@ -162,7 +167,8 @@ pub(crate) fn open_output(
       return Err(Error::msg("output key does not match our keys"));
     }
   }
-  let image = keys.key_image(&decompress(key)?, &offset)?;
+  let image =
+    if keys.has_spend() { Some(keys.key_image(&decompress(key)?, &offset)?) } else { None };
   Ok((shared, offset, key, image))
 }
 
@@ -250,8 +256,23 @@ async fn poll(
   cell.with(|w| apply(w, txs, outs))
 }
 
+/// What a transaction spent of ours, as the wallet shows it. A view-only wallet
+/// cannot check a key image, so a transaction that pays it and lists possible
+/// spends of its outputs may be its own send, whose change came back: shown as
+/// outgoing (at least what came back was spent), never as a payment received.
+/// The other case, someone's ring that used one of our outputs as a decoy, is
+/// shown the same way; the cost is a missed alert for that rare payment.
+pub(crate) fn shown_spent(view_only: bool, received: u64, spent: u64, lists_spends: bool) -> u64 {
+  if view_only && received > 0 && lists_spends {
+    spent.max(received)
+  } else {
+    spent
+  }
+}
+
 fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> {
   let keys = &wallet.keys;
+  let view_only = !keys.has_spend();
   // Every figure from the server is added with saturation: the crate panics
   // on overflow, and a made-up height or amount must not stop refreshes or
   // break every later balance call.
@@ -279,7 +300,7 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
   for tx in &txs.transactions {
     for spend in &tx.spent_outputs {
       let meta = spend.sender.unwrap_or_default();
-      let Ok((.., image)) = open_output(keys, &spend.tx_pub_key, spend.out_index, meta, None)
+      let Ok((.., Some(image))) = open_output(keys, &spend.tx_pub_key, spend.out_index, meta, None)
       else {
         continue;
       };
@@ -312,7 +333,9 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
     let height =
       out.height.filter(|_| tx_heights.get(out.tx_hash.as_str()).copied().flatten().is_some());
     let unlock_time = unlock_times.get(out.tx_hash.as_str()).copied().unwrap_or(0);
-    let spent = spends.get(&image).map(|(tx, height)| SpentBy { tx: tx.clone(), height: *height });
+    let spent = image
+      .and_then(|image| spends.get(&image))
+      .map(|(tx, height)| SpentBy { tx: tx.clone(), height: *height });
     if !burnt {
       let entry = received.entry(out.tx_hash.clone()).or_insert((0, BTreeSet::new(), meta.maj_i));
       entry.0 = entry.0.saturating_add(out.amount);
@@ -332,7 +355,7 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
       output_key: hex::encode(key),
       key_offset: Zeroizing::new(hex::encode(offset.to_bytes())),
       mask: Zeroizing::new(hex::encode(mask.to_bytes())),
-      key_image: hex::encode(image),
+      key_image: image.map(hex::encode).unwrap_or_default(),
       wallet_output: None,
       spent,
       burnt,
@@ -373,6 +396,7 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
     if got == 0 && spent == 0 {
       continue;
     }
+    let spent = shown_spent(view_only, got, spent, !tx.spent_outputs.is_empty());
     let payment_id = tx.payment_id.clone().unwrap_or_default();
     chain_txs.insert(
       tx.hash.clone(),
@@ -490,6 +514,38 @@ mod tests {
   fn unspent(outputs: Value) -> UnspentOuts {
     serde_json::from_value(json!({"per_byte_fee": 20, "fee_mask": 10_000, "outputs": outputs}))
       .unwrap()
+  }
+
+  #[test]
+  fn a_view_only_wallet_never_shows_a_possible_send_of_its_own_as_received() {
+    let full = wallet();
+    let address = full.keys.address(0, 0).unwrap().to_string();
+    let mut w = Wallet::lws_view_only(&address, &full.keys.secret_view_hex(), 1).unwrap();
+    // A spend of one of ours that a view-only wallet cannot check.
+    let possible_spend = json!({
+      "amount": "9000", "key_image": "11".repeat(32),
+      "tx_pub_key": hex::encode((&random_scalar() * ED25519_BASEPOINT_TABLE).compress().to_bytes()),
+      "out_index": 0,
+    });
+    let (paid, ours) = ("aa".repeat(32), "bb".repeat(32));
+    let txs = address_txs(json!([
+      {"hash": paid, "height": 900, "total_received": "5000"},
+      {"hash": ours, "height": 950, "total_received": "3000", "spent_outputs": [possible_spend]},
+    ]));
+    let outs = unspent(json!([
+      unspent_output(&output_to(&full.keys, 5_000, 0), &paid, 900),
+      unspent_output(&output_to(&full.keys, 3_000, 0), &ours, 950),
+    ]));
+
+    apply(&mut w, txs, outs).unwrap();
+
+    let history = w.history(false);
+    let direction = |hash: String| {
+      history.as_array().unwrap().iter().find(|t| t["hash"] == json!(hash)).unwrap()["direction"]
+        .clone()
+    };
+    assert_eq!(direction("aa".repeat(32)), json!(0), "a payment");
+    assert_eq!(direction("bb".repeat(32)), json!(1), "perhaps our own send: not announced");
   }
 
   #[test]
@@ -652,7 +708,7 @@ mod tests {
         fee: 30_000,
         change: 3_970_000,
         sent_at: 0,
-        key_images: vec![hex::encode(image)],
+        key_images: vec![hex::encode(image.unwrap())],
         sent_height: 0,
         failed: false,
       },
@@ -663,7 +719,7 @@ mod tests {
         list.push(json!({
           "hash": sent, "mempool": true,
           "spent_outputs": [{
-            "amount": "5000000", "key_image": hex::encode(image),
+            "amount": "5000000", "key_image": hex::encode(image.unwrap()),
             "tx_pub_key": output["tx_pub_key"], "out_index": 0,
           }],
         }));

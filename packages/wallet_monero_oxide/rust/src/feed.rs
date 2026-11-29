@@ -125,7 +125,8 @@ struct Received {
   key: [u8; 32],
   key_offset: Zeroizing<String>,
   mask: Zeroizing<String>,
-  key_image: [u8; 32],
+  /// `None` in a view-only wallet, which has no spend key to compute it.
+  key_image: Option<[u8; 32]>,
 }
 
 /// One transaction as the server lists it.
@@ -309,6 +310,7 @@ pub(crate) fn unlock_height(height: u64, coinbase: bool, unlock_time: u64) -> u6
 /// REST lists. `pool_known`: the view lists the pool in full (right after a
 /// `tx_sync`), so a send it does not list may be given up on.
 fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
+  let view_only = !wallet.keys.has_spend();
   // As in node mode and `lws_sync.rs`: an additional timelock hides an output,
   // except a miner transaction's usual one.
   let timelocked = |tx: &ViewTx| !tx.coinbase && tx.unlock_time != 0;
@@ -334,7 +336,9 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
     let repeat = !seen_keys.insert(r.key);
     burnt.push(repeat);
     if !repeat {
-      ours.entry(r.key_image).or_insert(r.amount);
+      if let Some(image) = r.key_image {
+        ours.entry(image).or_insert(r.amount);
+      }
     }
   }
 
@@ -392,10 +396,11 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
       output_key: hex::encode(r.key),
       key_offset: r.key_offset.clone(),
       mask: r.mask.clone(),
-      key_image: hex::encode(r.key_image),
+      key_image: r.key_image.map(hex::encode).unwrap_or_default(),
       wallet_output: None,
-      spent: spent_by
-        .get(&r.key_image)
+      spent: r
+        .key_image
+        .and_then(|image| spent_by.get(&image))
         .map(|(tx, height)| SpentBy { tx: (*tx).clone(), height: *height }),
       burnt,
       spend_candidates: vec![],
@@ -422,6 +427,7 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
     if got == 0 && spent == 0 {
       continue;
     }
+    let spent = crate::lws_sync::shown_spent(view_only, got, spent, !tx.spends.is_empty());
     let payment_id = &tx.payment_id;
     chain_txs.insert(
       hash.clone(),
@@ -588,7 +594,10 @@ async fn run(cell: Weak<WalletCell>, mut stream: FeedStream, generation: u64) {
     };
     // Held only to apply, so that the stream never keeps a closed wallet.
     let Some(this) = cell.upgrade() else { return };
-    match this.with(|w| ingest(w, generation, event)) {
+    let flow = this.with(|w| ingest(w, generation, event));
+    // What the push brought reaches the app now, not on its next timer.
+    this.notify_if_changed();
+    match flow {
       Ok(Flow::Continue) => {}
       Ok(Flow::Stop) => break Ok(()),
       Err(e) => break Err(e),
@@ -605,6 +614,7 @@ async fn run(cell: Weak<WalletCell>, mut stream: FeedStream, generation: u64) {
       Ok(())
     });
     this.set_error(e.message);
+    this.notify_if_changed();
   }
 }
 

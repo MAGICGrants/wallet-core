@@ -20,6 +20,7 @@ mod http;
 mod keys;
 mod lws_sync;
 mod node;
+mod notify;
 mod send;
 mod seed;
 mod state;
@@ -63,6 +64,22 @@ pub unsafe extern "C" fn moxw_call(request: *const c_char) -> *mut c_char {
   CString::new(answer)
     .unwrap_or_else(|_| CString::new(r#"{"err":"answer contained NUL"}"#).expect("no NUL"))
     .into_raw()
+}
+
+/// Post wallet-change messages to `port` (a Dart `ReceivePort`'s native port)
+/// through `post` (Dart's `NativeApi.postCObject`). Each message is the handle
+/// of a wallet whose balance, history, heights or connection state changed.
+/// Several ports may be registered (one per isolate that asks); a null `post`
+/// removes `port`.
+///
+/// # Safety
+///
+/// `post`, when not null, must be Dart's `Dart_PostCObject` (or a function
+/// with its signature and thread safety); it is called from any thread until
+/// replaced.
+#[no_mangle]
+pub unsafe extern "C" fn moxw_set_notify_port(post: Option<notify::PostCObject>, port: i64) {
+  notify::set_target(post, port);
 }
 
 /// Wipe and free an answer from [`moxw_call`]. Answers can hold keys and

@@ -8,8 +8,12 @@
 //! only one sync runs at a time.
 
 use std::{
+  hash::{Hash as _, Hasher},
   path::PathBuf,
-  sync::{Arc, Mutex, Weak},
+  sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, Weak,
+  },
   time::Duration,
 };
 
@@ -170,6 +174,10 @@ impl Wallet {
   /// wallet2 store does with background sync set up; in background mode only
   /// the copy is written.
   pub fn store(&self) -> Result<()> {
+    // A memory-only view-only session ([`Self::lws_view_only`]) has no file.
+    if self.is_memory_only() {
+      return Ok(());
+    }
     if self.background_mode {
       let key = self.background_key.as_ref().ok_or_else(|| Error::msg("no background copy"))?;
       let plaintext = Zeroizing::new(serde_json::to_vec(&self.data)?);
@@ -347,6 +355,67 @@ impl Wallet {
     })
   }
 
+  /// A light-wallet wallet held only in memory, from the primary address and
+  /// the private view key: how an unattended run (Continuous Sync) follows the
+  /// server's `/feed` without the wallet file, its password or the spend key.
+  /// It sees what the wallet receives as the server pushes it, and holds
+  /// nothing it could sign with.
+  ///
+  /// Without the spend key it computes no key images, so it cannot tell the
+  /// wallet's own sends from other people's rings: a transaction the server
+  /// lists with possible spends of ours is shown as outgoing
+  /// (`lws_sync::apply`, `feed::derive`), never as a payment. It has no path
+  /// and no file key, and [`Self::store`] writes nothing for it.
+  pub fn lws_view_only(address: &str, view_key: &str, network: i64) -> Result<Self> {
+    let net = network_from(network)?;
+    let parsed = MoneroAddress::from_str(net, address)
+      .map_err(|e| Error::msg(format!("invalid address: {e}")))?;
+    let view = Zeroizing::new(
+      hex::decode(view_key)
+        .ok()
+        .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .ok_or_else(|| Error::msg("invalid view key"))?,
+    );
+    let spend_public = crate::keys::dpoint(&parsed.spend()).compress().to_bytes();
+    let keys = AccountKeys::view_only(spend_public, view, net)?;
+    // Also refuses a subaddress or an integrated address: only the primary
+    // address re-derives from its own keys.
+    if keys.address(0, 0)?.to_string() != address {
+      return Err(Error::msg("the view key does not belong to this primary address"));
+    }
+    let mut data = WalletData::new(
+      network_to(net),
+      Mode::Lws,
+      None,
+      Zeroizing::new(keys.secret_view_hex()),
+      SeedRecord::None,
+      None,
+    );
+    data.spend_public = Some(keys.public_spend_hex());
+    Ok(Self {
+      path: PathBuf::new(),
+      keys,
+      data,
+      file_key: None,
+      background_key: None,
+      background_mode: false,
+      daemon_height: 0,
+      lws_logged_in: false,
+      lws_fees: None,
+      lws_feed: None,
+      ca_pem: None,
+      endpoint: None,
+      conn: None,
+      connected: false,
+      pool: node::PoolView::default(),
+    })
+  }
+
+  /// Held only in memory: no path and no file key ([`Self::lws_view_only`]).
+  pub fn is_memory_only(&self) -> bool {
+    self.path.as_os_str().is_empty() && self.file_key.is_none() && !self.keys.has_spend()
+  }
+
   /// Create a wallet file from keys. Refuses to overwrite: wallet2's
   /// "file already exists", which MoneroWallet matches on.
   pub fn create(
@@ -499,6 +568,24 @@ impl Wallet {
     Value::Array(out)
   }
 
+  /// What [`Self::history`] shows, hashed from its inputs rather than built:
+  /// the change check ([`WalletCell::notify_if_changed`]) runs after every feed
+  /// message and sync, under the wallet's lock, and building the whole history
+  /// as JSON each time costs in proportion to it. Covers every field that
+  /// changes an entry: confirmations through the chain height, the pool
+  /// entries, and sends the chain has not shown yet.
+  pub fn history_fingerprint(&self, hasher: &mut impl Hasher) {
+    self.chain_height().hash(hasher);
+    for tx in self.data.txs.values().chain(self.pool.txs()) {
+      (&tx.hash, tx.height, tx.timestamp, tx.received, tx.spent, tx.fee, tx.account).hash(hasher);
+      tx.subaddresses.hash(hasher);
+      tx.payment_id.hash(hasher);
+    }
+    for sent in self.data.sent.values() {
+      (&sent.hash, sent.amount, sent.fee, sent.sent_at, sent.failed).hash(hasher);
+    }
+  }
+
   fn record_sent(&mut self, built: &BuiltTx) {
     let hash = hex::encode(built.hash);
     self.data.sent.insert(
@@ -531,6 +618,10 @@ pub struct WalletCell {
   /// Itself, for the tasks it starts (the light-wallet feed), which must not
   /// keep it alive.
   me: Weak<WalletCell>,
+  /// Its handle in the API's registry, for change messages; 0 until set.
+  id: AtomicU64,
+  /// A fingerprint of what the app shows from this wallet, as last told.
+  shown: Mutex<Option<u64>>,
   state: Mutex<Option<Wallet>>,
   error: Mutex<String>,
   sync_lock: tokio::sync::Mutex<()>,
@@ -545,6 +636,8 @@ impl WalletCell {
     };
     Arc::new_cyclic(|me| Self {
       me: me.clone(),
+      id: AtomicU64::new(0),
+      shown: Mutex::new(None),
       state: Mutex::new(state),
       error: Mutex::new(error),
       sync_lock: tokio::sync::Mutex::new(()),
@@ -554,6 +647,46 @@ impl WalletCell {
 
   pub fn weak(&self) -> Weak<Self> {
     self.me.clone()
+  }
+
+  pub fn set_id(&self, id: u64) {
+    self.id.store(id, Ordering::Relaxed);
+  }
+
+  /// Tell the app this wallet changed, if what it shows did: balances,
+  /// heights, history (with confirmations), connection state and the error.
+  /// Called at the end of every sync and after every push from the
+  /// light-wallet feed, so the app reads the wallet when there is something
+  /// new instead of on its next timer.
+  pub fn notify_if_changed(&self) {
+    let id = self.id.load(Ordering::Relaxed);
+    if id == 0 {
+      return;
+    }
+    let error = self.error();
+    let Ok(fingerprint) = self.with(|w| {
+      let mut hasher = std::collections::hash_map::DefaultHasher::new();
+      (
+        w.data.balance(),
+        w.unlocked_balance(),
+        w.data.synced_height,
+        w.daemon_height,
+        w.connected,
+        w.synchronized(),
+        &error,
+      )
+        .hash(&mut hasher);
+      w.history_fingerprint(&mut hasher);
+      Ok(hasher.finish())
+    }) else {
+      return;
+    };
+    let mut shown = self.shown.lock().unwrap_or_else(|p| p.into_inner());
+    if *shown != Some(fingerprint) {
+      *shown = Some(fingerprint);
+      drop(shown);
+      crate::notify::wallet_changed(id);
+    }
   }
 
   /// Close: stop refreshing and drop the wallet itself, so its keys, seed and
@@ -667,7 +800,9 @@ impl WalletCell {
       }
       Ok(())
     });
-    self.track(result)
+    let result = self.track(result);
+    self.notify_if_changed();
+    result
   }
 
   pub fn start_refresh(self: &Arc<Self>, runtime: &tokio::runtime::Runtime) {

@@ -448,6 +448,14 @@ abstract class CryptoWallet with ChangeNotifier {
   bool _disposed = false;
   bool _connectionCheckInFlight = false;
   bool _refreshInFlight = false;
+
+  /// Completes when the [refreshTask] under way ends; see [checkNow].
+  Completer<void>? _refreshDone;
+
+  /// The [refreshTask] under way has not yet started its read of balances and
+  /// history, so a change the backend reports now is covered by that read
+  /// ([readAfterChange]).
+  bool _refreshReadAhead = false;
   // Held during a connection-change rebuild that closes and reopens the native
   // wallet: the refresh/connection timers must not touch a handle being freed.
   bool _syncSuspended = false;
@@ -1065,6 +1073,12 @@ abstract class CryptoWallet with ChangeNotifier {
   @protected
   bool get cacheDirty => _cacheDirty;
 
+  /// Whether this session can save the encrypted cache: it holds the password.
+  /// An unattended run does not, so what it learns lives only as long as it
+  /// does.
+  @protected
+  bool get cacheWritable => _cachePassword != null;
+
   @protected
   String? cacheGetString(String key) => _cache[key] as String?;
 
@@ -1370,7 +1384,40 @@ abstract class CryptoWallet with ChangeNotifier {
   /// on screen is not re-announced by a background isolate afterwards. It marks
   /// only the transactions actually in history (hash + confirmed-only cutoff),
   /// so a receipt that has not synced yet is still announced later.
-  Future<void> notifyNewIncomingTxs({bool announce = true}) async {
+  Future<void> notifyNewIncomingTxs({bool announce = true}) {
+    // One at a time. Several callers can ask at once (a run's own call, a
+    // history-growth watch, a timer), and two that both read the state before
+    // either wrote it would both announce the same payment.
+    final next = _notifying.catchError((Object _) {}).then((_) => _notifyNow(announce: announce));
+    _notifying = next;
+    return next;
+  }
+
+  Future<void> _notifying = Future.value();
+
+  Future<void> _notifyNow({required bool announce}) async {
+    final unlisted = unlistedReceipts;
+    try {
+      await _notifyFrom([..._txHistory, ...unlisted], announce: announce);
+    } finally {
+      // Decided either way (announced, or seen while the user watched), so
+      // none is offered twice.
+      if (unlisted.isNotEmpty) forgetUnlistedReceipts(unlisted.map((tx) => tx.hash));
+    }
+  }
+
+  /// Receipts this wallet knows of with no transaction to show for them: an
+  /// Ethereum balance that rose while nothing in the history explains it (no
+  /// explorer configured, or one that does not list the transfer). Announced
+  /// like a history entry, never shown in the history; [forgetUnlistedReceipts]
+  /// is told once they have been through a notification pass.
+  @protected
+  List<TxDetails> get unlistedReceipts => const [];
+
+  @protected
+  void forgetUnlistedReceipts(Iterable<String> hashes) {}
+
+  Future<void> _notifyFrom(List<TxDetails> history, {required bool announce}) async {
     final state = await TxNotificationStore.read(txNotificationStateKey);
 
     // Never seeded (fresh install, or an upgrade from a counter-based scheme): take the
@@ -1381,7 +1428,7 @@ abstract class CryptoWallet with ChangeNotifier {
     }
 
     final decision = decideTxNotifications(
-      txHistory: _txHistory,
+      txHistory: history,
       cutoff: state.cutoff!,
       announcedHashes: state.announcedHashes,
     );
@@ -1993,6 +2040,8 @@ abstract class CryptoWallet with ChangeNotifier {
     if (!isActive || _refreshInFlight || _torRequirementBroken || _syncSuspended) return;
 
     _refreshInFlight = true;
+    _refreshReadAhead = true;
+    final done = _refreshDone = Completer<void>();
     try {
       try {
         if (!_isConnected) await connectToDaemon();
@@ -2024,8 +2073,9 @@ abstract class CryptoWallet with ChangeNotifier {
       } catch (e) {
         walletLog(LogLevel.warn, 'refresh failed: $e');
       }
+      _refreshReadAhead = false;
       try {
-        await loadAllStats().timeout(const Duration(seconds: 20));
+        await loadAllStats().timeout(_statsTimeout);
       } catch (e) {
         walletLog(LogLevel.error, 'Error loading all stats: $e');
       }
@@ -2036,6 +2086,75 @@ abstract class CryptoWallet with ChangeNotifier {
       await _storeIfDirty();
     } finally {
       _refreshInFlight = false;
+      _refreshReadAhead = false;
+      done.complete();
+    }
+  }
+
+  static const _statsTimeout = Duration(seconds: 20);
+
+  /// One refresh cycle now ([refreshTask]: connect if needed, the coin's own
+  /// refresh, then balances and history), returning once it is done.
+  ///
+  /// For an unattended run, which acts on what the check found as soon as it
+  /// has it, instead of waiting for the 20-second timer to run the check and a
+  /// poll to notice. A cycle the timer already started is waited out first, and
+  /// then one more runs, since the one under way may have read the server
+  /// before the connection this run made.
+  Future<void> checkNow() async {
+    final running = _refreshDone;
+    if (running != null && !running.isCompleted) await running.future;
+    await refreshTask();
+  }
+
+  // ----- Reads the backend asks for -----
+
+  /// The read [readAfterChange] started, while it runs.
+  Future<void>? _changeRead;
+
+  /// Another change arrived during [_changeRead]: read once more after it.
+  bool _changeAgain = false;
+
+  /// Reads balances and history now, because the backend says they changed (a
+  /// push from a light-wallet server, the end of a sync, a scan batch that
+  /// found a payment), rather than on the next 20-second [refreshTask].
+  /// Changes that arrive during a read fold into one more read after it.
+  ///
+  /// Under the timer read's own rules. Not while the timers are held off
+  /// ([runWithSyncSuspended], which also waits for a read under way). Not
+  /// during an on-device catch-up ([deferStatsUntilSynced]) in a session the
+  /// user is in: that read would stall the scan and save a partial balance
+  /// over the snapshot, and [pollSyncStatus] reads once it catches up. An
+  /// unattended run reads anyway: what the scan found is what it is there to
+  /// announce, and it saves no snapshot.
+  @protected
+  void readAfterChange() {
+    if (!isActive || _syncSuspended || _torRequirementBroken) return;
+    final deferring = deferStatsUntilSynced && !_isSynced;
+    if (deferring && !unattended) return;
+    // A refresh cycle that has yet to read reads it anyway: a sync the app
+    // asked for reports its own change at its end, just before that read.
+    if (_refreshInFlight && _refreshReadAhead && !deferring) return;
+    if (_changeRead != null) {
+      _changeAgain = true;
+      return;
+    }
+    walletLog(LogLevel.info, 'Wallet changed; reading it now.');
+    _changeRead = _readChanges();
+  }
+
+  Future<void> _readChanges() async {
+    try {
+      do {
+        _changeAgain = false;
+        // Bounded as the timer's read is: [runWithSyncSuspended] waits for
+        // this one, and a stuck read must not hold up a rebuild or a close.
+        await loadAllStats().timeout(_statsTimeout);
+      } while (_changeAgain && isActive && !_syncSuspended);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'Reading the wallet after a change failed: $e');
+    } finally {
+      _changeRead = null;
     }
   }
 
@@ -2063,6 +2182,9 @@ abstract class CryptoWallet with ChangeNotifier {
       try {
         await _retryInFlight;
       } catch (_) {}
+      // And a read the backend asked for ([readAfterChange]); no new one
+      // starts while suspended.
+      await _changeRead;
       return await action();
     } finally {
       _syncSuspendDepth--;

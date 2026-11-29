@@ -141,6 +141,13 @@ enum MoneroBackgroundSyncType {
 abstract class MoneroBackend {
   const MoneroBackend();
 
+  /// Wallets whose balance, history, heights or connection state changed, as
+  /// the native side notices it: a push from a light-wallet server, the end of
+  /// a sync. [MoneroWallet] reads itself when its handle appears here, so what
+  /// arrives shows at once rather than on its next timer. A backend that
+  /// cannot tell returns an empty stream, and the timers still apply.
+  Stream<NativeHandle> walletChanges() => const Stream.empty();
+
   // ----- Manager -----
 
   Future<NativeHandle> getWalletManager(MoneroManagerKind kind);
@@ -168,6 +175,22 @@ abstract class MoneroBackend {
     required String password,
     int networkType = 0,
   });
+
+  /// A light-wallet session from the primary [address] and its private
+  /// [viewKey] alone: no spend key, no file, nothing stored. An unattended run
+  /// uses it to follow the server (and its feed, where it has one) and read
+  /// incoming payments without the wallet password. Without the spend key a
+  /// key image cannot be checked, so a transaction that may spend one of this
+  /// wallet's outputs reads as outgoing.
+  ///
+  /// Null when the backend has no such session; the caller then asks the
+  /// server itself. Errors read through [walletErrorString], as for
+  /// [openWallet].
+  Future<NativeHandle?> openLwsViewOnly({
+    required String address,
+    required String viewKey,
+    int networkType = 0,
+  }) async => null;
 
   /// The word-list factory: 25-word legacy, or a BIP39 phrase already converted
   /// to one.

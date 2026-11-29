@@ -60,9 +60,22 @@ class MoneroWallet extends CryptoWallet {
   /// [backend] is the native layer (wallet_monero_oxide's, on monero-oxide);
   /// [networkTypeOverride] selects testnet (1) or stagenet (2) instead of
   /// mainnet.
-  MoneroWallet({required this._backend, this._networkTypeOverride});
+  MoneroWallet({required this._backend, this._networkTypeOverride}) {
+    _changes = _backend.walletChanges().listen(_onWalletChange);
+  }
 
   final MoneroBackend _backend;
+
+  /// The backend's change notices ([MoneroBackend.walletChanges]).
+  late final StreamSubscription<NativeHandle> _changes;
+
+  /// Read the wallet when the backend says it changed: a push from the
+  /// light-wallet feed, the end of a sync, a scan batch that found a payment.
+  /// The read itself, and its rules, are the base class's
+  /// ([readAfterChange]).
+  void _onWalletChange(NativeHandle wallet) {
+    if (wallet == _wallet) readAfterChange();
+  }
 
   // Both apps ship mainnet only; a test opening a stagenet fixture overrides
   // it, and so does a testnet build of the monero-oxide proof of concept.
@@ -504,11 +517,16 @@ class MoneroWallet extends CryptoWallet {
   //
   //  - **Node mode** opens the view-only background cache, which has its own
   //    password in the keystore; the same file as without a guard.
-  //  - **LWS mode** opens nothing. The light-wallet server already holds the
-  //    view key and did the scanning, so the run asks it, with the address and
-  //    view key [prepareViewOnly] kept in the keystore for exactly this, and
-  //    reports what arrived. No spend key, no wallet file, nothing written; the
-  //    next foreground open syncs the real wallet.
+  //  - **LWS mode** opens no file. The light-wallet server already holds the
+  //    view key and did the scanning, so the run follows it with the address
+  //    and view key [prepareViewOnly] kept in the keystore for exactly this:
+  //    a view-only session in the backend ([MoneroBackend.openLwsViewOnly]),
+  //    which logs in, keeps the server's feed open where it has one, and says
+  //    when something arrives, so a payment is announced as it lands. A
+  //    backend without such a session falls back to asking the server for the
+  //    wallet's transactions on every refresh. Either way no spend key, no
+  //    wallet file, nothing written; the next foreground open syncs the real
+  //    wallet.
 
   /// Keystore entry for the LWS check: `{"address", "viewKey"}`. The view key
   /// is what this wallet already hands its LWS server; storing it lets a run
@@ -516,6 +534,14 @@ class MoneroWallet extends CryptoWallet {
   String get _viewOnlyCredentialKey => prefKey('viewOnlyLwsCredential');
 
   ({String address, String viewKey})? _viewOnlyLws;
+  ({String address, String? proxyPort})? _viewOnlyServer;
+
+  /// When a connect's own check of the server finished. The [refresh] that
+  /// follows it within moments ([CryptoWallet.refreshTask] connects, then
+  /// refreshes) does not ask again; one that comes later (the connect was the
+  /// connection tick's, with no refresh behind it) does.
+  DateTime? _viewOnlyConnectChecked;
+  static const _connectCheckCovers = Duration(seconds: 5);
   bool _viewOnlyConnected = false;
 
   /// True while an unattended run is checking the LWS with the view key only.
@@ -557,10 +583,45 @@ class MoneroWallet extends CryptoWallet {
     final viewKey = decoded['viewKey'] as String?;
     if (address == null || address.isEmpty || viewKey == null || viewKey.isEmpty) return false;
 
+    if (await _openLwsSession(address: address, viewKey: viewKey)) return true;
+
     _viewOnlyLws = (address: address, viewKey: viewKey);
     _primaryAddress = address;
     setIsLoaded(true);
     walletLog(LogLevel.info, 'Unattended run: checking the LWS server with the view key only.');
+    return true;
+  }
+
+  /// Opens the backend's view-only light-wallet session as this wallet; false
+  /// when the backend has none, or it did not open. From then on it is an
+  /// ordinary LWS wallet to the rest of this class (connect, refresh, history,
+  /// change notices), marked as a background wallet so that nothing asks it
+  /// for a transaction key, writes the display snapshot or touches the
+  /// background-sync setup. Its store writes nothing.
+  Future<bool> _openLwsSession({required String address, required String viewKey}) async {
+    final wallet = await _backend.openLwsViewOnly(
+      address: address,
+      viewKey: viewKey,
+      networkType: networkType,
+    );
+    if (wallet == null) return false;
+    final manager = await _walletManager();
+    final error = await _backend.walletErrorString(wallet);
+    if (error.isNotEmpty) {
+      await _backend.closeWallet(manager, wallet, store: false);
+      walletLog(LogLevel.warn, 'View-only LWS session did not open ($error); asking the server.');
+      return false;
+    }
+
+    _isBackgroundWallet = true;
+    _wallet = wallet;
+    _history = await _backend.history(wallet);
+    _loadedKind = _desiredKind;
+    await loadPersistedSubaddressState();
+    await loadPrimaryAddress();
+    await _refreshSubaddressCache();
+    setIsLoaded(true);
+    walletLog(LogLevel.info, 'Unattended run: following the LWS server with the view key only.');
     return true;
   }
 
@@ -572,6 +633,9 @@ class MoneroWallet extends CryptoWallet {
   /// so, and refused outright over an unconfidential channel.
   Future<void> _checkLwsViewOnly({required String address, String? proxyPort}) async {
     final credential = _viewOnlyLws!;
+    // Kept for [refresh], which asks again on every cycle: the base class
+    // connects only while disconnected, so this would otherwise run once.
+    _viewOnlyServer = (address: address, proxyPort: proxyPort);
     final useSsl = _addressRequiresSsl(address);
     final url = Uri.parse('${useSsl ? 'https' : 'http'}://$address/get_address_txs');
     final viaProxy = proxyPort != null && proxyPort.isNotEmpty;
@@ -1333,6 +1397,8 @@ class MoneroWallet extends CryptoWallet {
   Future<void> closeFiles() async {
     await _closeOpenWallet();
     _viewOnlyLws = null;
+    _viewOnlyServer = null;
+    _viewOnlyConnectChecked = null;
     _viewOnlyConnected = false;
     _cachedHistory = const [];
   }
@@ -1526,6 +1592,7 @@ class MoneroWallet extends CryptoWallet {
 
   @override
   void dispose() {
+    unawaited(_changes.cancel());
     // Close the native wallet so its decrypted keys and background threads
     // aren't left behind. Skylight never does this.
     final wallet = _wallet;
@@ -1572,7 +1639,13 @@ class MoneroWallet extends CryptoWallet {
 
   @override
   Future<void> connectToDaemonImpl({required String address, String? proxyPort}) async {
-    if (_viewOnlyLws != null) return _checkLwsViewOnly(address: address, proxyPort: proxyPort);
+    if (_viewOnlyLws != null) {
+      await _checkLwsViewOnly(address: address, proxyPort: proxyPort);
+      // Measured from the answer, so a slow check (over Tor) still covers the
+      // refresh right after it.
+      _viewOnlyConnectChecked = DateTime.now();
+      return;
+    }
 
     final wallet = _wallet;
     if (wallet == null) throw Exception('No open Monero wallet.');
@@ -1801,6 +1874,18 @@ class MoneroWallet extends CryptoWallet {
 
   @override
   Future<void> refresh() async {
+    if (_viewOnlyLws != null) {
+      // Asked again each cycle, but not straight after the connect that just
+      // asked.
+      final server = _viewOnlyServer;
+      final checked = _viewOnlyConnectChecked;
+      _viewOnlyConnectChecked = null;
+      final covered = checked != null && DateTime.now().difference(checked) < _connectCheckCovers;
+      if (!covered && server != null) {
+        await _checkLwsViewOnly(address: server.address, proxyPort: server.proxyPort);
+      }
+      return;
+    }
     final wallet = _wallet;
     // Not on a wallet awaiting its rebuild: with the type flipped to LWS, a
     // node wallet would get the blocking one-shot below; see [isActive].
@@ -2033,13 +2118,23 @@ class MoneroWallet extends CryptoWallet {
 
   /// Reads the transaction list out of the wallet's own cache.
   Future<void> refreshTxHistory() async {
-    // Join an in-flight read rather than starting a second one: the callers all
-    // want "the history is now up to date", and the second read would return the
-    // same answer having fought the first for the native object.
+    // Never two reads at once (they would fight for the native object), but a
+    // caller arriving during one is not handed its answer either: that read
+    // may have started before what the caller is asking about (a payment the
+    // feed just pushed). The read under way is followed by one more, and
+    // every caller waits for that.
     final existing = _historyRefreshInFlight;
-    if (existing != null) return existing;
+    if (existing != null) {
+      _historyReadAgain = true;
+      return existing;
+    }
 
-    final future = _refreshTxHistoryOnce();
+    final future = () async {
+      do {
+        _historyReadAgain = false;
+        await _refreshTxHistoryOnce();
+      } while (_historyReadAgain);
+    }();
     _historyRefreshInFlight = future;
     try {
       await future;
@@ -2047,6 +2142,9 @@ class MoneroWallet extends CryptoWallet {
       _historyRefreshInFlight = null;
     }
   }
+
+  /// A caller asked during the history read under way; see [refreshTxHistory].
+  bool _historyReadAgain = false;
 
   Future<void> _refreshTxHistoryOnce() async {
     final history = _history;

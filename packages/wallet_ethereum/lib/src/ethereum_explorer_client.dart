@@ -15,9 +15,15 @@ class ExplorerTx {
     required this.blockNumber,
     required this.status,
     required this.timestamp,
+    this.index,
   });
 
   final String hash;
+
+  /// Where in the transaction: a token transfer's log index, or an internal
+  /// transfer's index. Null for the transaction itself. One transaction can
+  /// carry several transfers to the same address.
+  final int? index;
   final String from;
   final String to;
 
@@ -57,6 +63,11 @@ abstract class EthereumExplorerApi {
     String contractAddress, {
     int? socksPort,
   });
+
+  /// Transfers of the native coin to or from [address] made by a contract
+  /// during a transaction (a payout, a withdrawal), which the transaction list
+  /// does not show: the transaction's own `to` is the contract.
+  Future<List<ExplorerTx>> fetchInternalTransfers(String baseUrl, String address, {int? socksPort});
 
   /// Throws unless [baseUrl] answers as a Blockscout v2 instance.
   Future<void> probe(String baseUrl, {int? socksPort});
@@ -156,6 +167,44 @@ class EthereumExplorerClient implements EthereumExplorerApi {
           // emitted, and a reverted transaction emits nothing.
           status: 1,
           timestamp: _parseTimestamp(t['timestamp']),
+          index: (t['log_index'] as num?)?.toInt(),
+        ),
+      );
+    }
+    return out;
+  }
+
+  @override
+  Future<List<ExplorerTx>> fetchInternalTransfers(
+    String baseUrl,
+    String address, {
+    int? socksPort,
+  }) async {
+    final normalizedBase = _normalizeBase(baseUrl);
+    final url = '$normalizedBase/api/v2/addresses/$address/internal-transactions';
+    final json = await _getJson(url, socksPort);
+    final items = json is Map<dynamic, dynamic> ? json['items'] : null;
+    if (items is! List<dynamic>) return const [];
+
+    final out = <ExplorerTx>[];
+    for (final t in items) {
+      if (t is! Map<dynamic, dynamic>) continue;
+      final hash = (t['transaction_hash'] ?? t['tx_hash']) as String?;
+      if (hash == null) continue;
+      final valueWei = BigInt.tryParse('${t['value']}') ?? BigInt.zero;
+      // A failed call moved nothing, and a zero-value call is not a payment.
+      if (valueWei == BigInt.zero || t['success'] == false) continue;
+      out.add(
+        ExplorerTx(
+          hash: hash,
+          from: _nestedHash(t['from']),
+          to: _nestedHash(t['to']),
+          valueWei: valueWei,
+          feeWei: BigInt.zero,
+          blockNumber: ((t['block_number'] ?? t['block']) as num?)?.toInt() ?? 0,
+          status: 1,
+          timestamp: _parseTimestamp(t['timestamp']),
+          index: (t['index'] as num?)?.toInt() ?? 0,
         ),
       );
     }
@@ -264,6 +313,13 @@ class FakeEthereumExplorer implements EthereumExplorerApi {
   /// contract address.
   Map<String, List<ExplorerTx>> tokenTransfers = const {};
 
+  /// Internal transfers returned by [fetchInternalTransfers].
+  List<ExplorerTx> internalTransfers = const [];
+
+  /// Which list each call asked for: `transactions`, `token-transfers` or
+  /// `internal-transactions`.
+  final List<String> endpoints = [];
+
   /// When set, every method throws it.
   Object? error;
 
@@ -273,6 +329,7 @@ class FakeEthereumExplorer implements EthereumExplorerApi {
   @override
   Future<List<ExplorerTx>> fetchTxList(String baseUrl, String address, {int? socksPort}) async {
     calls.add((baseUrl: baseUrl, address: address, socksPort: socksPort));
+    endpoints.add('transactions');
     final e = error;
     if (e != null) throw e;
     return transfers;
@@ -286,9 +343,23 @@ class FakeEthereumExplorer implements EthereumExplorerApi {
     int? socksPort,
   }) async {
     calls.add((baseUrl: baseUrl, address: address, socksPort: socksPort));
+    endpoints.add('token-transfers');
     final e = error;
     if (e != null) throw e;
     return tokenTransfers[contractAddress.toLowerCase()] ?? const [];
+  }
+
+  @override
+  Future<List<ExplorerTx>> fetchInternalTransfers(
+    String baseUrl,
+    String address, {
+    int? socksPort,
+  }) async {
+    calls.add((baseUrl: baseUrl, address: address, socksPort: socksPort));
+    endpoints.add('internal-transactions');
+    final e = error;
+    if (e != null) throw e;
+    return internalTransfers;
   }
 
   @override

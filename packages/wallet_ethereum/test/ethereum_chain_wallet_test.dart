@@ -395,7 +395,7 @@ void main() {
       await connectAndRefresh();
       await wallet.loadTotalBalance();
 
-      rpc.failing['getBalance'] = StateError('node down');
+      rpc.failing['accountAt'] = StateError('node down');
       await wallet.refresh();
       expect(await wallet.getIsConnected(), isFalse);
       expect(wallet.totalBalanceBaseUnits, _twoEth);
@@ -1103,7 +1103,9 @@ void main() {
       await dai.loadUnlockedBalance();
       expect(dai.totalBalanceBaseUnits, fiveDai);
       expect(dai.unlockedBalanceBaseUnits, fiveDai);
-      expect(tokenRpc.countOf('ethCall'), 1);
+      // balanceOf, in the same request as the transfer logs.
+      expect(tokenRpc.countOf('tokenAt'), 1);
+      expect(tokenRpc.countOf('getBalance'), 0);
     });
 
     test('the connection is shared with the parent chain coin', () async {

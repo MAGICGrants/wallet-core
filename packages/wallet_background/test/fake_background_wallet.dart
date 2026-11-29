@@ -64,9 +64,20 @@ class FakeBackgroundWallet extends CryptoWallet {
   @override
   bool get isSynced => synced;
 
+  /// What every fake wallet did, in order across wallets, for the tests that
+  /// are about one wallet not waiting for another. Cleared by the test.
+  static final List<String> timeline = [];
+
+  @override
+  Future<void> notifyNewIncomingTxs({bool announce = true}) async {
+    calls.add('announce');
+    timeline.add('$symbol announce');
+  }
+
   @override
   int? get syncedHeight {
     heightReads++;
+    if (backgroundSyncMode == BackgroundSyncMode.scan) timeline.add('$symbol poll');
     final script = heightScript;
     if (script != null && script.isNotEmpty) return height = script.removeAt(0);
     return height;
@@ -186,7 +197,7 @@ class FakeBackgroundWallet extends CryptoWallet {
   @override
   Future<bool> getIsConnected() async => connected;
   @override
-  Future<void> refresh() async {}
+  Future<void> refresh() async => calls.add('refresh');
   @override
   Future<void> loadIsSynced() async {}
   @override
