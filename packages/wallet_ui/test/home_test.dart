@@ -317,8 +317,7 @@ void main() {
       final history = [
         _tx(daysAgo: 0, amount: 200, confirmations: 3, direction: txDirectionOutgoing, hash: 'out'),
         _tx(daysAgo: 0, amount: 300, confirmations: 4, hash: 'in'),
-        // In the total for a light wallet, not for a local node: taken off
-        // either way, so a receipt is never called change.
+        // Not in the total while in the pool, so nothing of it is taken off.
         _tx(daysAgo: 0, amount: 50, confirmations: 0, height: -1, hash: 'pool'),
         _tx(daysAgo: 5, amount: 9, direction: txDirectionOutgoing, hash: 'old-out'),
       ];
@@ -330,9 +329,55 @@ void main() {
         unlockedNow: BigInt.from(500),
       );
       final change = a.lockedChange!;
-      expect(change.amount, BigInt.from(450));
+      expect(change.amount, BigInt.from(500));
       expect(change.send.hash, 'out');
       expect(change.sends, 1, reason: 'a confirmed send has nothing left to unlock');
+    });
+
+    test('a receipt in the pool does not cut the change short, nor once mined', () {
+      // A send of 0.1 XMR leaves 0.59963472 change while a 0.25 XMR payment
+      // waits in the pool, then the payment is mined.
+      final coin = _Coin('XMR');
+      final send = _tx(
+        daysAgo: 0,
+        amount: 100000000000,
+        fee: 122080000,
+        confirmations: 0,
+        height: -1,
+        direction: txDirectionOutgoing,
+        hash: 'out',
+      );
+      final unlocked = BigInt.from(247900000000);
+      final change = BigInt.from(599634720000);
+      LockedChange? of(TxDetails receipt, BigInt total) => HomeActivity.compute(
+        coin,
+        [receipt, send],
+        total,
+        _now,
+        unlockedNow: unlocked,
+      ).lockedChange;
+
+      // Monero's history gives a pool transaction height 0; other chains -1.
+      for (final height in [0, -1]) {
+        final pool = _tx(
+          daysAgo: 0,
+          amount: 250000000000,
+          confirmations: 0,
+          height: height,
+          hash: 'in',
+        );
+        expect(
+          of(pool, unlocked + change)?.amount,
+          change,
+          reason: 'a pool receipt (height $height) is not in the total',
+        );
+      }
+      final mined = _tx(daysAgo: 0, amount: 250000000000, confirmations: 1, hash: 'in');
+      expect(
+        of(mined, unlocked + change + BigInt.from(250000000000))?.amount,
+        change,
+        reason: 'mined, it is in the total, and taken off',
+      );
     });
 
     test('no locked change without a send still locking, or once it unlocks', () {
