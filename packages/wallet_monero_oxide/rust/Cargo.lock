@@ -953,6 +953,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "monero-patina"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "monero-primitives"
 version = "0.1.0"
 source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
@@ -1003,6 +1014,7 @@ dependencies = [
  "futures-util",
  "hex",
  "monero-daemon-rpc",
+ "monero-patina",
  "monero-seed",
  "monero-wallet",
  "polyseed",

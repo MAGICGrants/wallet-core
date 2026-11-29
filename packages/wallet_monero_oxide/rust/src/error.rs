@@ -50,6 +50,26 @@ impl From<monero_wallet::interface::InterfaceError> for Error {
   }
 }
 
+impl From<monero_patina::Error<Error>> for Error {
+  /// A light-wallet request's failure: the transport's own error as it was
+  /// (so a connection never made stays [`ErrorKind::NotConnected`]), the
+  /// server's status as the kind, and monero-patina's words, which keep
+  /// lwsf's where `MoneroWallet` matches on them.
+  fn from(e: monero_patina::Error<Error>) -> Self {
+    match e {
+      monero_patina::Error::Transport(e) => e,
+      e => Error::new(e.status().map_or(ErrorKind::Other, ErrorKind::Status), e.to_string()),
+    }
+  }
+}
+
+impl From<monero_patina::Error> for Error {
+  /// A light-wallet failure with no transport in it (a feed message).
+  fn from(e: monero_patina::Error) -> Self {
+    Error::from(e.widen::<Error>())
+  }
+}
+
 impl From<monero_wallet::interface::TransactionsError> for Error {
   fn from(e: monero_wallet::interface::TransactionsError) -> Self {
     Error::msg(e.to_string())

@@ -16,6 +16,7 @@ use std::{
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use monero_patina::Submitted;
 use monero_wallet::{address::MoneroAddress, interface::prelude::*};
 
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
   file::{self, FileKey},
   http::Http,
   keys::{network_from, network_to, AccountKeys},
-  lws::{self, LwsClient, Submitted},
+  lws_sync::{self, LwsClient},
   seed,
   node::{self, Daemon},
   send::{self, BuildInput, BuiltTx, Source},
@@ -653,7 +654,7 @@ impl WalletCell {
       let conn = self.connection().await?;
       match &conn {
         Connection::Node(daemon) => node::sync(self, daemon).await,
-        Connection::Lws(client) => lws::sync(self, client).await,
+        Connection::Lws(client) => lws_sync::sync(self, client).await,
       }
     }
     .await;
@@ -724,7 +725,7 @@ impl WalletCell {
             let (address, view) = self.with(|w| {
               Ok((w.keys.address(0, 0)?.to_string(), Zeroizing::new(w.keys.secret_view_hex())))
             })?;
-            let outs = client.unspent_outs(&address, &view).await?;
+            let outs = client.api.unspent_outs(&address, &view).await?;
             let fees = (outs.per_byte_fee, outs.fee_mask, outs.fees);
             // Kept until the next block, which clears it.
             self.with(|w| {
@@ -796,13 +797,16 @@ impl WalletCell {
         }
         Err(PublishTransactionError::InterfaceError(e)) => Some(Error::from(e)),
       },
-      Connection::Lws(client) => match client.submit(&hex::encode(built.tx.serialize())).await {
-        Ok(Submitted::Accepted) => None,
-        Ok(Submitted::Rejected(reason)) => {
-          return Err(Error::msg(format!("transaction rejected: {reason}")));
+      Connection::Lws(client) => {
+        match client.api.submit(&hex::encode(built.tx.serialize())).await {
+          Ok(Submitted::Accepted) => None,
+          Ok(Submitted::Rejected(reason)) => {
+            return Err(Error::msg(format!("transaction rejected: {reason}")));
+          }
+          Ok(Submitted::Unknown(reason)) => Some(Error::msg(reason)),
+          Err(e) => Some(Error::from(e)),
         }
-        Err(e) => Some(e),
-      },
+      }
     };
     if let Some(error) = &unknown {
       if error.kind == ErrorKind::NotConnected {

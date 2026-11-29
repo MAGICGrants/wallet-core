@@ -7,6 +7,14 @@ license = "MIT"
 description = "Proof of concept: a Monero wallet backend for wallet-core, built on monero-oxide, replacing monero_c."
 publish = false
 
+# monero-patina, the light-wallet server client, is a crate of its own: it
+# speaks the protocol and has no part of monero-oxide or of the wallet.
+# cargokit builds this package alone (`-p`), and cargo rebuilds it when
+# monero-patina changes. cargokit's crate hash covers `src/` only, which would
+# matter if precompiled binaries were ever turned on (they are not).
+[workspace]
+members = [".", "monero-patina"]
+
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
@@ -23,6 +31,8 @@ monero-daemon-rpc = { git = "https://github.com/monero-oxide/monero-oxide", rev 
 # the crates.io release monero-oxide itself uses, so serai is never fetched.
 polyseed = { git = "https://github.com/kayabaNerve/monero-wallet-util", rev = "797fe701a6f9e99ae614c49479bb981de1afe8ec", default-features = false, features = ["std"] }
 monero-seed = { git = "https://github.com/kayabaNerve/monero-wallet-util", rev = "797fe701a6f9e99ae614c49479bb981de1afe8ec", default-features = false, features = ["std"] }
+
+monero-patina = { path = "monero-patina" }
 
 curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
 zeroize = { version = "1.5", features = ["zeroize_derive", "serde"] }

@@ -9,6 +9,7 @@ use std::{
 };
 
 use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
+use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{json, Value};
 use tokio::{
   io::{AsyncReadExt, AsyncWriteExt},
@@ -20,6 +21,7 @@ use tokio_tungstenite::{
   tungstenite::{
     handshake::server::{Request, Response},
     http::HeaderValue,
+    Message,
   },
 };
 

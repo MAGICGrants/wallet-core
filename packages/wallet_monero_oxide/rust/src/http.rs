@@ -1,7 +1,8 @@
 //! One HTTP client for both servers: the Monero daemon (as
 //! monero-daemon-rpc's `HttpTransport`, which leaves the transport to the
 //! caller "such that users can use ... a Tor/i2p-based transport") and the
-//! light-wallet server.
+//! light-wallet server (as monero-patina's `Transport` and `FeedTransport`,
+//! likewise).
 //!
 //! - Through the app's Tor SOCKS proxy when one is set (`socks5h`, so names,
 //!   onion or not, resolve at the exit and never locally).
@@ -17,6 +18,7 @@
 
 use std::{future::Future, sync::Arc, time::Duration};
 
+use futures_util::{SinkExt as _, StreamExt as _};
 use monero_daemon_rpc::HttpTransport;
 use monero_wallet::interface::InterfaceError;
 use reqwest::header;
@@ -24,6 +26,7 @@ use tokio_tungstenite::{
   tungstenite::{
     handshake::{client::generate_key, derive_accept_key},
     protocol::{Role, WebSocketConfig},
+    Message,
   },
   WebSocketStream,
 };
@@ -34,7 +37,8 @@ use crate::error::{Error, ErrorKind, Result};
 /// a monerod response.
 const DEFAULT_RESPONSE_LIMIT: usize = 100 * 1024 * 1024;
 
-pub type WebSocket = WebSocketStream<reqwest::Upgraded>;
+/// The light-wallet server's `/feed` websocket, as monero-patina reads it.
+pub struct FeedSocket(WebSocketStream<reqwest::Upgraded>);
 
 #[derive(Clone)]
 pub struct Http {
@@ -63,7 +67,7 @@ impl Http {
   /// A server that answers anything but the upgrade (an older server without
   /// the route, or a proxy that passes no websockets) gives
   /// [`ErrorKind::Status`] with its status.
-  pub async fn websocket(&self, route: &str, protocol: &str, limit: usize) -> Result<WebSocket> {
+  pub async fn websocket(&self, route: &str, protocol: &str, limit: usize) -> Result<FeedSocket> {
     // HTTP/1.1 only: an upgrade cannot be made over HTTP/2, which ALPN might
     // otherwise pick behind a proxy.
     let client = client(&self.proxy, self.ca_pem.as_deref().map(Vec::as_slice), true)?;
@@ -95,7 +99,64 @@ impl Http {
     let upgraded = response.upgrade().await.map_err(describe)?;
     let config =
       WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit));
-    Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await)
+    Ok(FeedSocket(WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await))
+  }
+}
+
+fn feed_error(e: tokio_tungstenite::tungstenite::Error) -> Error {
+  Error::msg(format!("light-wallet feed: {e}"))
+}
+
+impl monero_patina::feed::Socket for FeedSocket {
+  type Error = Error;
+
+  fn send(&mut self, text: &str) -> impl Send + Future<Output = Result<()>> {
+    let message = Message::text(text);
+    async move { self.0.send(message).await.map_err(feed_error) }
+  }
+
+  /// Answers pings on the way (tungstenite queues the pong; the next read or
+  /// write sends it).
+  fn next(&mut self) -> impl Send + Future<Output = Option<Result<String>>> {
+    async move {
+      loop {
+        let message = match self.0.next().await? {
+          Ok(message) => message,
+          Err(e) => return Some(Err(feed_error(e))),
+        };
+        match message {
+          Message::Text(text) => return Some(Ok(text.as_str().to_owned())),
+          Message::Binary(bytes) => {
+            return Some(
+              String::from_utf8(bytes.to_vec())
+                .map_err(|_| Error::msg("light-wallet feed sent a message that is not text")),
+            );
+          }
+          Message::Close(_) => return None,
+          Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+        }
+      }
+    }
+  }
+
+  /// Politely, without waiting long for the server's answer.
+  fn close(mut self) -> impl Send + Future<Output = ()> {
+    async move {
+      let _ = tokio::time::timeout(Duration::from_secs(5), self.0.close(None)).await;
+    }
+  }
+}
+
+impl monero_patina::feed::FeedTransport for Http {
+  type Socket = FeedSocket;
+
+  fn websocket(
+    &self,
+    route: &str,
+    protocol: &str,
+    limit: usize,
+  ) -> impl Send + Future<Output = Result<FeedSocket>> {
+    Http::websocket(self, route, protocol, limit)
   }
 }
 
@@ -233,6 +294,19 @@ impl HttpTransport for Http {
       }
       Ok(body)
     }
+  }
+}
+
+impl monero_patina::Transport for Http {
+  type Error = Error;
+
+  fn post_json(
+    &self,
+    route: &str,
+    body: Vec<u8>,
+    limit: usize,
+  ) -> impl Send + Future<Output = Result<(u16, Vec<u8>)>> {
+    self.post(route, body, true, limit)
   }
 }
 

@@ -18,7 +18,7 @@ mod feed;
 mod file;
 mod http;
 mod keys;
-mod lws;
+mod lws_sync;
 mod node;
 mod send;
 mod seed;

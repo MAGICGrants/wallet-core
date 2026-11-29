@@ -210,8 +210,8 @@ monero-oxide.
 
 `ci.yml` runs on every push: analysis, formatting and the unit tests for every
 package (wallet_fhse's against its native library, built in the job), plus
-`cargo test` for the OpenAlias resolver and for the Monero backend, and a
-native-crypto job. `wallet_monero`'s tests run `MoneroWallet` against
+`cargo test` for the OpenAlias resolver and for the Monero backend (with its
+light-wallet client, monero-patina), and a native-crypto job. `wallet_monero`'s tests run `MoneroWallet` against
 `FakeMoneroBackend`; the backend's own tests drive node mode against a mock
 daemon.
 

@@ -143,15 +143,16 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      # wallet_monero_oxide's crate: scanning, sends, the wallet file and
-      # background sync, with node mode driven against a mock daemon. The unit
-      # job never loads it (wallet_monero runs on FakeMoneroBackend), so this is
-      # the only place it is tested. rust-toolchain.toml pins the toolchain
-      # monero-oxide itself pins; `--locked` keeps the dependency tree as
-      # committed.
+      # wallet_monero_oxide's crates: scanning, sends, the wallet file and
+      # background sync, with node mode driven against a mock daemon, and
+      # monero-patina (the light-wallet server client) against a mock
+      # transport. The unit job never loads them (wallet_monero runs on
+      # FakeMoneroBackend), so this is the only place they are tested.
+      # rust-toolchain.toml pins the toolchain monero-oxide itself pins;
+      # `--locked` keeps the dependency tree as committed.
       - name: cargo test
         working-directory: packages/wallet_monero_oxide/rust
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
   native-crypto:
     name: Native crypto (webcrypto BoringSSL)

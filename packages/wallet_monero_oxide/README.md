@@ -18,8 +18,9 @@ MoneroWallet(backend: const OxideMoneroBackend());
 | `rust/src/keys.rs` | Account keys, addresses, subaddress offsets, key images. |
 | `rust/src/seed.rs` | Polyseed and 25-word seeds (`polyseed`, `monero-seed`). |
 | `rust/src/node.rs` | Node mode: scanning with monero-oxide's `Scanner` over a daemon. |
-| `rust/src/lws.rs` | Light-wallet mode: a monero-lws REST client, every answer checked against the keys. |
-| `rust/src/feed.rs` | Light-wallet mode's push channel: monero-lws's `/feed` websocket. |
+| `rust/src/lws_sync.rs` | Light-wallet mode: the server's answers checked against the keys and turned into the wallet's outputs and history. |
+| `rust/src/feed.rs` | Light-wallet mode's push channel, monero-lws's `/feed` websocket, applied to the wallet: the view, checks, and the background stream. |
+| `rust/monero-patina/` | monero-patina, a crate of its own: the light-wallet server client (monero-lws), over REST and the `/feed` websocket. Protocol only: no keys, no monero-oxide, and the transport (`Http`, with its websocket) is the caller's. |
 | `rust/src/send.rs` | Coin selection and `SignableTransaction` for both modes. |
 | `rust/src/state.rs` | What a wallet persists; balances. |
 | `rust/src/file.rs` | The encrypted wallet file (Argon2id + XChaCha20-Poly1305). |
@@ -178,7 +179,14 @@ has, so a server that lies deliberately can make up outputs that pass every
 check. A light-wallet balance is the server's word. The checks catch a
 server's mistakes and inconsistent answers, and keep its data from reaching
 places where a lie would do more harm (the real input's key and commitment in
-a ring, the key image of a spend):
+a ring, the key image of a spend).
+
+The requests and answers, over REST and the `/feed` websocket, are
+monero-patina's (`rust/monero-patina`), which speaks the protocol and nothing
+more: the lookahead retry, how a broadcast's answer is read, and the feed's
+messages, login and history (all below) are done there. Everything that needs
+the wallet's keys is in `rust/src/lws_sync.rs` and `rust/src/feed.rs`, and
+the transport (Tor, the CA bundle, size caps, timeouts) in `rust/src/http.rs`.
 
 - Every reported output must open with our keys: its key must equal
   `Hs(8vR || i) G + B_sub`. Over REST its commitment must also equal

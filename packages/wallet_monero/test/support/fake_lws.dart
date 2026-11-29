@@ -71,8 +71,8 @@ final class FakeLwsOutput {
 /// wallet in, reports [outputs] as received and unlocked, quotes a fee, hands
 /// out decoys, and accepts the transactions the wallet submits.
 ///
-/// It speaks the MyMonero-compatible REST API that monero-lws serves, with the
-/// fields a light-wallet client reads. The client must choose the outputs to
+/// It speaks the REST API that monero-lws serves, with the fields a
+/// light-wallet client reads. The client must choose the outputs to
 /// spend, build the rings, and sign; nothing here checks a transaction, so
 /// whoever reads [submitted] does.
 final class FakeLws {

@@ -1,11 +1,11 @@
-//! Light-wallet mode: a client for monero-lws's REST API (the MyMonero
-//! protocol), with every answer checked against the wallet's keys using
-//! monero-oxide's primitives.
+//! Light-wallet mode: a wallet's outputs and history rebuilt from a
+//! light-wallet server's answers, and every answer checked against the
+//! wallet's keys using monero-oxide's primitives.
 //!
-//! The REST API logs in (creating the account), asks for rescans, fees and
-//! decoys, and publishes. What the wallet owns comes from the server's
-//! `/feed` websocket (`feed.rs`) where it has one, and otherwise from polling
-//! `get_address_txs` and `get_unspent_outs` here, at every refresh.
+//! The REST API (monero-patina) logs in (creating the account), asks for
+//! rescans, fees and decoys, and publishes. What the wallet owns comes from the
+//! server's `/feed` websocket (`feed.rs`) where it has one, and otherwise from
+//! polling `get_address_txs` and `get_unspent_outs` here, at every refresh.
 //!
 //! A light-wallet server holds the private view key, so it already knows what
 //! the wallet receives; the trust model is the server's, not monero-oxide's
@@ -39,9 +39,9 @@ use std::{
 };
 
 use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, scalar::Scalar as DScalar};
-use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
+use monero_patina::{unix_time, AddressMeta, AddressTxs, UnspentOuts};
 use monero_wallet::ed25519::{Commitment, CompressedPoint};
 
 use crate::{
@@ -53,428 +53,34 @@ use crate::{
   wallet::{Wallet, WalletCell},
 };
 
-/// Light-wallet answers are JSON lists of a wallet's outputs and
-/// transactions; generous, but bounded.
-const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
 /// Subaddresses the server is asked to scan beyond the highest handed out.
 /// Smaller than node mode's: servers cap it (monero-lws's
 /// `--max-subaddresses`), and refuse a lookahead above the cap.
 const SUBADDRESS_LOOKAHEAD: u32 = 50;
 
-#[derive(Clone)]
-pub struct LwsClient {
-  http: Http,
-  /// The server refused the `/feed` upgrade on this connection: poll.
-  no_feed: Arc<AtomicBool>,
-}
-
-/// A u64 the API may send as a string ("uint64 as string") or a number.
-fn u64_str<'de, D: Deserializer<'de>>(d: D) -> core::result::Result<u64, D::Error> {
-  #[derive(Deserialize)]
-  #[serde(untagged)]
-  enum Either {
-    S(String),
-    N(u64),
-  }
-  match Either::deserialize(d)? {
-    Either::S(s) => s.parse().map_err(serde::de::Error::custom),
-    Either::N(n) => Ok(n),
-  }
-}
-
-fn u64_str_opt<'de, D: Deserializer<'de>>(d: D) -> core::result::Result<Option<u64>, D::Error> {
-  #[derive(Deserialize)]
-  #[serde(untagged)]
-  enum Either {
-    S(String),
-    N(u64),
-  }
-  Ok(match Option::<Either>::deserialize(d)? {
-    None => None,
-    Some(Either::S(s)) => Some(s.parse().map_err(serde::de::Error::custom)?),
-    Some(Either::N(n)) => Some(n),
-  })
-}
-
-#[derive(Deserialize, Default, Clone, Copy)]
-pub(crate) struct AddressMeta {
-  #[serde(default)]
-  pub maj_i: u32,
-  #[serde(default)]
-  pub min_i: u32,
-}
-
-/// monero-lws's `address_meta` as a lookahead: how many accounts, and how
-/// many subaddresses in each, to scan for.
-#[derive(Serialize)]
-struct Lookahead {
-  maj_i: u32,
-  min_i: u32,
-}
-
-impl Lookahead {
-  fn account0(subaddresses: u32) -> Self {
-    Lookahead { maj_i: 1, min_i: subaddresses }
-  }
-}
-
-#[derive(Deserialize)]
-struct LoginResponse {
-  #[serde(default)]
-  new_address: bool,
-}
-
-#[derive(Deserialize)]
-struct Spend {
-  #[serde(deserialize_with = "u64_str")]
-  amount: u64,
-  key_image: String,
-  tx_pub_key: String,
-  out_index: u64,
-  #[serde(default)]
-  sender: Option<AddressMeta>,
-}
-
-#[derive(Deserialize)]
-struct Tx {
-  hash: String,
-  #[serde(default)]
-  timestamp: Option<String>,
-  #[serde(default, deserialize_with = "u64_str_opt")]
-  fee: Option<u64>,
-  #[serde(default)]
-  height: Option<u64>,
-  #[serde(default)]
-  payment_id: Option<String>,
-  #[serde(default)]
-  coinbase: bool,
-  #[serde(default)]
-  mempool: bool,
-  /// The transaction's `unlock_time`: a block height below
-  /// [`MAX_BLOCK_NUMBER`], a Unix time above it, 0 for none.
-  #[serde(default, deserialize_with = "u64_str_opt")]
-  unlock_time: Option<u64>,
-  #[serde(default)]
-  spent_outputs: Vec<Spend>,
-  #[serde(default)]
-  receives: Vec<Receive>,
-}
-
 /// Monero's `CRYPTONOTE_MAX_BLOCK_NUMBER`: `unlock_time`s below it are block
 /// heights.
 pub(crate) const MAX_BLOCK_NUMBER: u64 = 500_000_000;
 
-/// One of a transaction's outputs to us, as monero-lws lists them in
-/// `get_address_txs` when asked for `receives`.
-#[derive(Deserialize)]
-struct Receive {
-  #[serde(deserialize_with = "u64_str")]
-  amount: u64,
-  public_key: String,
-  index: u64,
-  tx_pub_key: String,
-  #[serde(default)]
-  rct: Option<String>,
-  #[serde(default)]
-  recipient: Option<AddressMeta>,
+/// One light-wallet server connection.
+#[derive(Clone)]
+pub struct LwsClient {
+  /// The REST API and the `/feed` websocket, over the same HTTP client as the
+  /// daemon.
+  pub api: monero_patina::Client<Http>,
+  /// The server refused the `/feed` upgrade on this connection: poll.
+  no_feed: Arc<AtomicBool>,
 }
 
-#[derive(Deserialize)]
-struct AddressTxs {
-  #[serde(default)]
-  transactions: Vec<Tx>,
-  scanned_block_height: u64,
-  start_height: u64,
-  blockchain_height: u64,
-}
-
-#[derive(Deserialize)]
-struct Output {
-  #[serde(deserialize_with = "u64_str")]
-  amount: u64,
-  public_key: String,
-  index: u64,
-  #[serde(deserialize_with = "u64_str")]
-  global_index: u64,
-  #[serde(default)]
-  rct: Option<String>,
-  tx_hash: String,
-  tx_pub_key: String,
-  #[serde(default)]
-  timestamp: Option<String>,
-  #[serde(default)]
-  height: Option<u64>,
-  #[serde(default)]
-  spend_key_images: Vec<String>,
-  #[serde(default)]
-  recipient: Option<AddressMeta>,
-}
-
-#[derive(Deserialize)]
-pub struct UnspentOuts {
-  #[serde(default)]
-  pub per_byte_fee: u64,
-  #[serde(default)]
-  pub fee_mask: u64,
-  #[serde(default)]
-  pub fees: Vec<u64>,
-  #[serde(default)]
-  outputs: Vec<Output>,
-}
-
-#[derive(Deserialize)]
-pub struct RandomOut {
-  #[serde(deserialize_with = "u64_str")]
-  pub global_index: u64,
-  pub public_key: String,
-  pub rct: String,
-}
-
-#[derive(Deserialize)]
-pub struct RandomOutsForAmount {
-  #[serde(default)]
-  pub outputs: Vec<RandomOut>,
-}
-
-#[derive(Deserialize)]
-struct RandomOuts {
-  #[serde(default)]
-  amount_outs: Vec<RandomOutsForAmount>,
-}
-
-/// `YYYY-MM-DDTHH:MM:SSZ` to Unix seconds.
-fn parse_iso(s: &str) -> Option<u64> {
-  let b = s.as_bytes();
-  if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':'
-  {
-    return None;
+impl LwsClient {
+  pub fn new(http: Http) -> Self {
+    Self { api: monero_patina::Client::new(http), no_feed: Arc::new(AtomicBool::new(false)) }
   }
-  let num = |r: core::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-  let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-  let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
-  // Days from civil (Howard Hinnant's algorithm).
-  let y = if m <= 2 { y - 1 } else { y };
-  let era = y.div_euclid(400);
-  let yoe = y - era * 400;
-  let mp = (m + 9) % 12;
-  let doy = (153 * mp + 2) / 5 + d - 1;
-  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  let days = era * 146097 + doe - 719468;
-  u64::try_from(days * 86400 + hh * 3600 + mm * 60 + ss).ok()
-}
-
-/// A lookahead the server will not scan (monero-lws answers 409 when it is
-/// above its `--max-subaddresses`; another server may answer another 4xx).
-/// 403 is the account's approval, not the lookahead.
-fn lookahead_refused(error: &Error) -> bool {
-  matches!(error.kind, ErrorKind::Status(status) if (400..500).contains(&status) && status != 403)
 }
 
 pub(crate) fn hex32(s: &str) -> Result<[u8; 32]> {
   let v = hex::decode(s).map_err(|_| Error::msg("light-wallet server sent invalid hex"))?;
   v.try_into().map_err(|_| Error::msg("light-wallet server sent a value of the wrong length"))
-}
-
-impl LwsClient {
-  pub fn new(http: Http) -> Self {
-    Self { http, no_feed: Arc::new(AtomicBool::new(false)) }
-  }
-
-  async fn call<T: for<'de> Deserialize<'de>>(
-    &self,
-    route: &str,
-    body: &impl Serialize,
-  ) -> Result<T> {
-    let body = Zeroizing::new(serde_json::to_vec(body)?);
-    let (status, response) = self.http.post(route, body.to_vec(), true, RESPONSE_LIMIT).await?;
-    match status {
-      200 => Ok(serde_json::from_slice(&response)?),
-      // monero-lws answers 403 for an account it has not approved yet; lwsf
-      // words that "Account needs approval", which MoneroWallet matches on.
-      403 => Err(Error::new(ErrorKind::Status(403), "Account needs approval")),
-      _ => Err(Error::new(
-        ErrorKind::Status(status),
-        format!(
-          "light-wallet server answered HTTP {status} to {route}: {}",
-          String::from_utf8_lossy(&response[..response.len().min(200)])
-        ),
-      )),
-    }
-  }
-
-  /// Log in, creating the account if the server has none. `lookahead` asks
-  /// the server to scan that many subaddresses of account 0 from the start,
-  /// as lwsf does: a subaddress registered later (`upsert_subaddrs`) is only
-  /// scanned from then on, so one already handed out needs to be covered
-  /// here. A server whose subaddress limit is lower refuses it
-  /// ([`lookahead_refused`]); the login is then retried without, and the
-  /// app's own `upsert_subaddrs` takes over.
-  pub async fn login(
-    &self,
-    address: &str,
-    view_key: &str,
-    generated_locally: bool,
-    lookahead: u32,
-  ) -> Result<bool> {
-    #[derive(Serialize)]
-    struct Login<'a> {
-      address: &'a str,
-      view_key: &'a str,
-      #[serde(skip_serializing_if = "Option::is_none")]
-      lookahead: Option<Lookahead>,
-      create_account: bool,
-      generated_locally: bool,
-    }
-    let request =
-      |lookahead| Login { address, view_key, lookahead, create_account: true, generated_locally };
-    let r: LoginResponse =
-      match self.call("login", &request(Some(Lookahead::account0(lookahead)))).await {
-        Ok(r) => r,
-        Err(e) if lookahead_refused(&e) => self.call("login", &request(None)).await?,
-        Err(e) => return Err(e),
-      };
-    Ok(r.new_address)
-  }
-
-  /// Ask for a rescan from `from_height` (with the same lookahead as `login`).
-  /// `false` while the request waits for the server's approval, including
-  /// when one is already waiting (monero-lws answers that with 403).
-  pub async fn import_from(
-    &self,
-    address: &str,
-    view_key: &str,
-    from_height: u64,
-    lookahead: u32,
-  ) -> Result<bool> {
-    #[derive(Serialize)]
-    struct Import<'a> {
-      address: &'a str,
-      view_key: &'a str,
-      from_height: u64,
-      #[serde(skip_serializing_if = "Option::is_none")]
-      lookahead: Option<Lookahead>,
-    }
-    #[derive(Deserialize)]
-    struct ImportResponse {
-      #[serde(default)]
-      request_fulfilled: bool,
-    }
-    let request = |lookahead| Import { address, view_key, from_height, lookahead };
-    let r: ImportResponse = match self
-      .call("import_wallet_request", &request(Some(Lookahead::account0(lookahead))))
-      .await
-    {
-      Ok(r) => r,
-      Err(e) if e.kind == ErrorKind::Status(403) => return Ok(false),
-      Err(e) if lookahead_refused(&e) => self.call("import_wallet_request", &request(None)).await?,
-      Err(e) => return Err(e),
-    };
-    Ok(r.request_fulfilled)
-  }
-
-  async fn address_txs(&self, address: &str, view_key: &str) -> Result<AddressTxs> {
-    #[derive(Serialize)]
-    struct Req<'a> {
-      address: &'a str,
-      view_key: &'a str,
-      receives: bool,
-    }
-    // `receives` makes monero-lws list each transaction's outputs to us, the
-    // only place it reports those of a transaction still in the pool.
-    self.call("get_address_txs", &Req { address, view_key, receives: true }).await
-  }
-
-  pub async fn unspent_outs(&self, address: &str, view_key: &str) -> Result<UnspentOuts> {
-    #[derive(Serialize)]
-    struct Req<'a> {
-      address: &'a str,
-      view_key: &'a str,
-      amount: &'a str,
-      mixin: u32,
-      use_dust: bool,
-      dust_threshold: &'a str,
-    }
-    self
-      .call(
-        "get_unspent_outs",
-        // mixin 0, as lwsf asks: monero-lws drops outputs whose creating
-        // transaction had fewer ring members than this, which with 15 would
-        // drop every coinbase output.
-        &Req { address, view_key, amount: "0", mixin: 0, use_dust: true, dust_threshold: "0" },
-      )
-      .await
-  }
-
-  /// `count` ring members for each of `inputs` RingCT inputs.
-  pub async fn random_outs(&self, inputs: usize, count: u32) -> Result<Vec<RandomOutsForAmount>> {
-    #[derive(Serialize)]
-    struct Req {
-      amounts: Vec<String>,
-      count: u32,
-    }
-    let r: RandomOuts =
-      self.call("get_random_outs", &Req { amounts: vec!["0".to_owned(); inputs], count }).await?;
-    if r.amount_outs.len() != inputs {
-      return Err(Error::msg("light-wallet server returned the wrong number of rings"));
-    }
-    Ok(r.amount_outs)
-  }
-
-  /// Publish. An `Err` means the outcome is unknown: the request may have
-  /// reached the server and the transaction the network.
-  pub async fn submit(&self, tx_hex: &str) -> Result<Submitted> {
-    #[derive(Serialize)]
-    struct Req<'a> {
-      tx: &'a str,
-    }
-    #[derive(Deserialize)]
-    struct Resp {
-      #[serde(default)]
-      status: String,
-      #[serde(default)]
-      reason: String,
-      #[serde(default)]
-      not_relayed: bool,
-    }
-    let body = Zeroizing::new(serde_json::to_vec(&Req { tx: tx_hex })?);
-    let (status, response) =
-      self.http.post("submit_raw_tx", body.to_vec(), true, RESPONSE_LIMIT).await?;
-    let parsed: Option<Resp> = serde_json::from_slice(&response).ok();
-    match status {
-      200 => {
-        let r =
-          parsed.ok_or_else(|| Error::msg("light-wallet server sent an unreadable answer"))?;
-        // monero-lws answers "OK", with `not_relayed` when the node kept the
-        // transaction without relaying it (it may yet reach the network). An
-        // answer with no status says nothing either way, so the outcome is
-        // unknown, not a success.
-        match r.status.as_str() {
-          "OK" | "success" if r.not_relayed => {
-            Err(Error::msg("the node did not relay the transaction"))
-          }
-          "OK" | "success" => Ok(Submitted::Accepted),
-          "" => Err(Error::msg("the light-wallet server's answer had no status")),
-          _ => Ok(Submitted::Rejected(if r.reason.is_empty() { r.status } else { r.reason })),
-        }
-      }
-      // monero-lws answers 422 with the node's reason when the node refused
-      // the transaction, and another 4xx when it refused the request itself.
-      400..=499 => Ok(Submitted::Rejected(
-        parsed
-          .map(|r| if r.reason.is_empty() { r.status } else { r.reason })
-          .filter(|s| !s.is_empty())
-          .unwrap_or_else(|| format!("HTTP {status}")),
-      )),
-      _ => Err(Error::msg(format!("light-wallet server answered HTTP {status}"))),
-    }
-  }
-}
-
-/// What a light-wallet server said to a transaction it was given.
-pub enum Submitted {
-  Accepted,
-  /// Refused, with the reason: it was not relayed.
-  Rejected(String),
 }
 
 /// The mask and commitment of an output the server reports, checked.
@@ -581,7 +187,7 @@ pub async fn sync(cell: &WalletCell, client: &LwsClient) -> Result<()> {
   // The feed only logs in to an account that exists; this creates it, and
   // answers whether the server has approved it.
   if !logged_in {
-    client.login(&address, &view_key, generated_locally, lookahead).await?;
+    client.api.login(&address, &view_key, generated_locally, lookahead).await?;
     cell.with(|w| {
       w.lws_logged_in = true;
       Ok(())
@@ -594,7 +200,7 @@ pub async fn sync(cell: &WalletCell, client: &LwsClient) -> Result<()> {
   if current {
     return Ok(());
   }
-  match feed::start(cell, &client.http, false).await {
+  match feed::start(cell, &client.api, false).await {
     Ok(Opened::Streaming) => Ok(()),
     // A restore from before the account's start on this server needs a
     // rescan request (the history carries the start). A server that
@@ -602,10 +208,10 @@ pub async fn sync(cell: &WalletCell, client: &LwsClient) -> Result<()> {
     // approval", which MoneroWallet matches on.
     Ok(Opened::NeedsRescan) => {
       let restore = cell.with(|w| Ok(w.data.restore_height.unwrap_or(0)))?;
-      if !client.import_from(&address, &view_key, restore, lookahead).await? {
+      if !client.api.import_from(&address, &view_key, restore, lookahead).await? {
         return Err(Error::msg("Import request awaiting approval"));
       }
-      feed::start(cell, &client.http, true).await.map(|_| ())
+      feed::start(cell, &client.api, true).await.map(|_| ())
     }
     // Any answer but the upgrade: an older server (monero-lws's releases up
     // to v1.0.5 have no feed), a disabled one, or a proxy without
@@ -628,19 +234,19 @@ async fn poll(
   lookahead: u32,
 ) -> Result<()> {
   let restore = cell.with(|w| Ok(w.data.restore_height))?;
-  let mut txs = client.address_txs(address, view_key).await?;
+  let mut txs = client.api.address_txs(address, view_key).await?;
   // A restore from before the account's start on this server needs a rescan
   // request (monero-lws's login answer carries no start height, so it is read
   // here), as with the feed.
   if let Some(restore) = restore {
     if restore < txs.start_height {
-      if !client.import_from(address, view_key, restore, lookahead).await? {
+      if !client.api.import_from(address, view_key, restore, lookahead).await? {
         return Err(Error::msg("Import request awaiting approval"));
       }
-      txs = client.address_txs(address, view_key).await?;
+      txs = client.api.address_txs(address, view_key).await?;
     }
   }
-  let outs = client.unspent_outs(address, view_key).await?;
+  let outs = client.api.unspent_outs(address, view_key).await?;
   cell.with(|w| apply(w, txs, outs))
 }
 
@@ -773,7 +379,7 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
       ChainTx {
         hash: tx.hash.clone(),
         height: if tx.mempool { None } else { tx.height },
-        timestamp: tx.timestamp.as_deref().and_then(parse_iso).unwrap_or(0),
+        timestamp: tx.timestamp.as_deref().and_then(unix_time).unwrap_or(0),
         received: got,
         spent,
         fee: tx.fee.unwrap_or(0),
@@ -1085,85 +691,35 @@ mod tests {
     assert!(!w.data.sent[&sent].failed);
   }
 
-  #[test]
-  fn iso_timestamps() {
-    assert_eq!(parse_iso("1970-01-01T00:00:00Z"), Some(0));
-    assert_eq!(parse_iso("2026-11-25T18:00:00Z"), Some(1_795_629_600));
-    assert_eq!(parse_iso("garbage"), None);
-  }
-
-  /// A light-wallet server that answers `login` and `import_wallet_request`
-  /// with `with_lookahead` when the request carries a lookahead and
-  /// `without` otherwise, and counts the requests.
-  async fn server(
-    with_lookahead: u16,
-    without: u16,
-  ) -> (LwsClient, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    use std::sync::{atomic::AtomicUsize, Arc};
-    let requests = Arc::new(AtomicUsize::new(0));
-    let counted = requests.clone();
-    let port = crate::test_support::serve(Arc::new(move |_route, body| {
-      counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-      let has_lookahead = String::from_utf8_lossy(body).contains("lookahead");
-      let status = if has_lookahead { with_lookahead } else { without };
-      let answer = json!({"new_address": false, "request_fulfilled": true});
-      (status, answer.to_string().into_bytes())
-    }))
-    .await;
-    let http = Http::new(&format!("http://127.0.0.1:{port}"), "", None).unwrap();
-    (LwsClient::new(http), requests)
-  }
-
-  fn count(requests: &std::sync::atomic::AtomicUsize) -> usize {
-    requests.load(std::sync::atomic::Ordering::SeqCst)
-  }
-
+  /// The words and kinds `MoneroWallet` and `commit` rely on survive the
+  /// move of the protocol into monero-patina.
   #[tokio::test]
-  async fn a_refused_lookahead_is_dropped_and_the_request_repeated() {
-    // monero-lws answers 409 to a lookahead above its limit.
-    let (client, requests) = server(409, 200).await;
-    assert!(!client.login("addr", "view", false, 250).await.unwrap());
-    assert_eq!(count(&requests), 2);
-    assert!(client.import_from("addr", "view", 1000, 250).await.unwrap());
-    assert_eq!(count(&requests), 4);
-  }
-
-  #[tokio::test]
-  async fn an_unapproved_account_or_a_server_error_is_not_retried() {
-    let (client, requests) = server(403, 200).await;
-    let error = client.login("addr", "view", false, 250).await.unwrap_err();
-    assert_eq!(error.message, "Account needs approval");
-    assert_eq!(count(&requests), 1);
-
-    let (client, requests) = server(500, 200).await;
-    assert!(client.login("addr", "view", false, 250).await.is_err());
-    assert_eq!(count(&requests), 1);
-  }
-
-  #[tokio::test]
-  async fn an_import_already_waiting_for_approval_is_pending() {
-    // monero-lws answers 403 to a second request while one waits.
-    let (client, requests) = server(403, 200).await;
-    assert!(!client.import_from("addr", "view", 1000, 250).await.unwrap());
-    assert_eq!(count(&requests), 1);
-  }
-
-  #[tokio::test]
-  async fn only_an_ok_broadcast_is_accepted() {
-    let submit = |answer: Value| async move {
-      let port = crate::test_support::serve(std::sync::Arc::new(move |_route, _body| {
-        (200, answer.to_string().into_bytes())
-      }))
-      .await;
-      let http = Http::new(&format!("http://127.0.0.1:{port}"), "", None).unwrap();
-      LwsClient::new(http).submit("00").await
+  async fn the_servers_errors_keep_their_words_and_kinds() {
+    use crate::error::ErrorKind;
+    use std::sync::Arc;
+    let client = |status: u16| async move {
+      let port = crate::test_support::serve(Arc::new(move |_, _| (status, b"no".to_vec()))).await;
+      LwsClient::new(Http::new(&format!("http://127.0.0.1:{port}"), "", None).unwrap())
     };
-    assert!(matches!(submit(json!({"status": "OK"})).await, Ok(Submitted::Accepted)));
-    // No status: unknown, so the send is kept and settled later.
-    assert!(submit(json!({})).await.is_err());
-    // Kept by the node but not relayed: unknown too.
-    assert!(submit(json!({"status": "OK", "not_relayed": true})).await.is_err());
-    let refused = submit(json!({"status": "Failed", "reason": "double spend"})).await;
-    assert!(matches!(refused, Ok(Submitted::Rejected(reason)) if reason == "double spend"));
+
+    let error =
+      Error::from(client(403).await.api.login("addr", "view", false, 0).await.unwrap_err());
+    assert_eq!(
+      (error.kind, error.message.as_str()),
+      (ErrorKind::Status(403), "Account needs approval")
+    );
+
+    let error = Error::from(client(500).await.api.address_txs("addr", "view").await.unwrap_err());
+    assert_eq!(error.kind, ErrorKind::Status(500));
+    assert_eq!(error.message, "light-wallet server answered HTTP 500 to get_address_txs: no");
+
+    let error = Error::from(client(200).await.api.address_txs("addr", "view").await.unwrap_err());
+    assert!(error.message.starts_with("schema: "), "{}", error.message);
+
+    // A port nothing listens on: the transport's own kind comes through.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let down = LwsClient::new(Http::new(&format!("http://127.0.0.1:{port}"), "", None).unwrap());
+    let error = Error::from(down.api.submit("00").await.unwrap_err());
+    assert_eq!(error.kind, ErrorKind::NotConnected);
   }
 }

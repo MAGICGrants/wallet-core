@@ -1,39 +1,32 @@
-//! Light-wallet mode's push channel: monero-lws's `/feed` websocket.
+//! Light-wallet mode's push channel, monero-lws's `/feed` websocket, applied
+//! to the wallet. The protocol (messages, login, history) is monero-patina's
+//! (`monero_patina::feed`); this is what the wallet makes of it.
 //!
 //! Instead of asking for the whole history at every refresh
 //! (`get_address_txs` and `get_unspent_outs`), the wallet logs in on a
 //! websocket once. The server answers with the whole history (`tx_sync`),
-//! then pushes what changes: each stretch of blocks it scans for the account
-//! (`blocks`), payments it sees in the pool (`mempool`), and warnings
-//! (`warning`), such as a reorganization. As monero-lws implements it
-//! (`src/rpc/feed*.cpp`, `docs/api/feed.md`; `develop` at bd6256d):
+//! then pushes what changes: blocks it scans for the account, payments it
+//! sees in the pool, and warnings, such as a reorganization.
 //!
-//! - The subprotocol is `lws.feed.v0.json` (`lws.feed.v0.msgpack` is the
-//!   other), and every message is `<type>:<payload>`. The history's type is
-//!   `tx_sync`, as the server sends it and the docs' example shows it (the
-//!   docs' prose says `tx-sync`; both are read).
 //! - The server subscribes to the account's updates before it reads the
 //!   history, so a transaction can arrive twice. Everything is merged by
 //!   transaction hash, and by output index within one.
-//! - An output carries its global index (`id`, absent while in the pool) and
-//!   its commitment mask in the clear, where `get_unspent_outs` sends a
-//!   commitment and an encrypted mask and amount that it derives from that
-//!   same mask. A spend carries the key image and the spent output's index.
+//! - An output carries its commitment mask in the clear, where
+//!   `get_unspent_outs` sends a commitment and an encrypted mask and amount
+//!   that it derives from that same mask.
 //! - `mempool` messages list payments only. A spend still in the pool (a send
 //!   of ours waiting to be mined) is only ever in a `tx_sync`; a send pushed
 //!   as its change alone takes its inputs from the wallet's own record.
-//! - An `error` closes the stream, and the client is to connect again: the
-//!   next refresh does, with a fresh history. At bd6256d every warning came
-//!   as an `error` (code 0) too, a server bug fixed by vtnerd/monero-lws#320
-//!   (`prep_update` returned the warning's parse result on success).
-//! - A reorganization `warning` carries the last block both chains share.
-//!   The server goes on with the new branch's blocks only when the account
-//!   resumes from exactly there (its own continuity check ends the stream
-//!   with an error otherwise), so listings above that block are dropped and
-//!   the stream goes on.
+//! - An `error` closes the stream; the next refresh connects again, with a
+//!   fresh history.
+//! - After a reorganization warning, the server goes on with the new branch's
+//!   blocks only when the account resumes from exactly the last block both
+//!   chains share (its own continuity check ends the stream with an error
+//!   otherwise), so listings above that block are dropped and the stream goes
+//!   on.
 //!
 //! The wallet keeps the server's lists in memory ([`View`]), checks each
-//! output once as it arrives, as `lws.rs` checks `get_unspent_outs`, and
+//! output once as it arrives, as `lws_sync.rs` checks `get_unspent_outs`, and
 //! rebuilds outputs and history from the view after every message. Nothing
 //! here is persisted: a new connection starts from a new `tx_sync`.
 //!
@@ -61,25 +54,30 @@ use std::{
 };
 
 use curve25519_dalek::scalar::Scalar as DScalar;
-use futures_util::{SinkExt as _, StreamExt as _};
-use serde::{Deserialize, Deserializer, Serialize};
-use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
+use monero_patina::{
+  feed::{
+    Blocks, Event, Mempool, Notice, OutputId, Receive as FeedReceive, Stream, Tx as FeedTx, TxSync,
+    REORG,
+  },
+  AddressMeta,
+};
+#[cfg(test)]
+use monero_patina::feed::{parse, PROTOCOL};
 use monero_wallet::{COINBASE_LOCK_WINDOW, DEFAULT_LOCK_WINDOW};
 
 use crate::{
   error::{Error, Result},
-  http::{Http, WebSocket},
+  http::{FeedSocket, Http},
   keys::AccountKeys,
-  lws::{hex32, open_output, AddressMeta, MAX_BLOCK_NUMBER},
+  lws_sync::{hex32, open_output, MAX_BLOCK_NUMBER},
   state::{ChainTx, OwnedOutput, SpentBy, WalletData},
   wallet::{Wallet, WalletCell},
 };
 
-pub const PROTOCOL: &str = "lws.feed.v0.json";
-/// A `tx_sync` is the whole history: as large as `get_address_txs` may be.
-const MESSAGE_LIMIT: usize = 32 * 1024 * 1024;
+type FeedStream = Stream<FeedSocket>;
+
 /// The whole history takes the server a read and the wallet a download.
 const TX_SYNC_TIMEOUT: Duration = Duration::from_secs(180);
 /// A server at the chain tip sends every block (one every two minutes on
@@ -87,233 +85,32 @@ const TX_SYNC_TIMEOUT: Duration = Duration::from_secs(180);
 const SILENCE: Duration = Duration::from_secs(15 * 60);
 /// A pool transaction listed this many blocks is asked about again.
 const STALE_POOL_BLOCKS: u64 = 10;
-/// monero-lws's warning code for a reorganization.
-const REORG: u16 = 4;
 
 /// Each connection's number, so a stream that outlived its connection never
 /// writes into the next one's view.
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
-// ----- Messages -----
-
-/// A count as monero-lws writes it: a JSON number (an int64 timestamp
-/// included). A numeric string is taken too, as in the REST API, and a
-/// negative number is 0.
-fn count<'de, D: Deserializer<'de>>(d: D) -> core::result::Result<u64, D::Error> {
-  #[derive(Deserialize)]
-  #[serde(untagged)]
-  enum Either {
-    U(u64),
-    I(i64),
-    S(String),
-  }
-  match Either::deserialize(d)? {
-    Either::U(n) => Ok(n),
-    Either::I(n) => Ok(u64::try_from(n).unwrap_or(0)),
-    Either::S(s) => s.parse().map_err(serde::de::Error::custom),
-  }
-}
-
-fn count_opt<'de, D: Deserializer<'de>>(d: D) -> core::result::Result<Option<u64>, D::Error> {
-  #[derive(Deserialize)]
-  struct Wrap(#[serde(deserialize_with = "count")] u64);
-  Ok(Option::<Wrap>::deserialize(d)?.map(|Wrap(n)| n))
-}
-
-/// An output's identity on chain. `legacy` is (amount, index among outputs
-/// of that amount): amount 0 for RingCT, whose index is what rings use.
-#[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-enum OutputId {
-  Legacy {
-    #[serde(deserialize_with = "count")]
-    amount: u64,
-    #[serde(deserialize_with = "count")]
-    index: u64,
-  },
-  Unified(#[serde(deserialize_with = "count")] u64),
-}
-
-#[derive(Deserialize)]
-struct FeedReceive {
-  #[serde(deserialize_with = "count")]
-  amount: u64,
-  public_key: String,
-  #[serde(deserialize_with = "count")]
-  index: u64,
-  #[serde(default)]
-  id: Option<OutputId>,
-  tx_pub_key: String,
-  #[serde(default)]
-  rct: Option<String>,
-  #[serde(default)]
-  recipient: Option<AddressMeta>,
-}
-
-#[derive(Deserialize)]
-struct FeedSpend {
-  key_image: String,
-}
-
-#[derive(Deserialize)]
-struct FeedTx {
-  hash: String,
-  #[serde(default, deserialize_with = "count")]
-  timestamp: u64,
-  #[serde(default, deserialize_with = "count")]
-  fee: u64,
-  #[serde(default, deserialize_with = "count")]
-  unlock_time: u64,
-  #[serde(default, deserialize_with = "count_opt")]
-  height: Option<u64>,
-  #[serde(default)]
-  payment_id: Option<String>,
-  #[serde(default)]
-  coinbase: bool,
-  #[serde(default)]
-  mempool: bool,
-  #[serde(default)]
-  spends: Vec<FeedSpend>,
-  #[serde(default)]
-  receives: Vec<FeedReceive>,
-}
-
-#[derive(Deserialize)]
-struct TxSync {
-  #[serde(deserialize_with = "count")]
-  scanned_block_height: u64,
-  /// Sent by monero-lws, though not in its schema.
-  #[serde(default, deserialize_with = "count_opt")]
-  start_height: Option<u64>,
-  #[serde(deserialize_with = "count")]
-  blockchain_height: u64,
-  #[serde(default)]
-  transactions: Vec<FeedTx>,
-}
-
-#[derive(Deserialize)]
-struct Blocks {
-  #[serde(deserialize_with = "count")]
-  scan_end: u64,
-  #[serde(deserialize_with = "count")]
-  blockchain_height: u64,
-  #[serde(default)]
-  transactions: Vec<FeedTx>,
-}
-
-/// One payment in the pool: its transaction's fields and one output's, flat.
-#[derive(Deserialize)]
-struct Mempool {
-  hash: String,
-  #[serde(default, deserialize_with = "count")]
-  fee: u64,
-  #[serde(default, deserialize_with = "count")]
-  unlock_time: u64,
-  #[serde(default)]
-  payment_id: Option<String>,
-  #[serde(flatten)]
-  output: FeedReceive,
-}
-
-/// A `warning` or an `error`.
-#[derive(Deserialize)]
-struct Notice {
-  #[serde(default)]
-  msg: String,
-  #[serde(default)]
-  code: u16,
-  /// A warning's: for a reorganization, the last block both chains share.
-  #[serde(default, deserialize_with = "count_opt")]
-  height: Option<u64>,
-}
-
-enum Event {
-  TxSync(TxSync),
-  Blocks(Blocks),
-  Mempool(Mempool),
-  Warning(Notice),
-  Error(Notice),
-  /// A type this version does not know: skipped.
-  Other,
-}
-
-fn parse(text: &str) -> Result<Event> {
-  let (kind, payload) = text
-    .split_once(':')
-    .ok_or_else(|| Error::msg("light-wallet feed sent a message with no type"))?;
-  let json =
-    |e: serde_json::Error| Error::msg(format!("light-wallet feed sent an unreadable {kind}: {e}"));
-  Ok(match kind {
-    "tx_sync" | "tx-sync" => Event::TxSync(serde_json::from_str(payload).map_err(json)?),
-    "blocks" => Event::Blocks(serde_json::from_str(payload).map_err(json)?),
-    "mempool" => Event::Mempool(serde_json::from_str(payload).map_err(json)?),
-    "warning" => Event::Warning(serde_json::from_str(payload).map_err(json)?),
-    "error" => Event::Error(serde_json::from_str(payload).map_err(json)?),
-    _ => Event::Other,
-  })
-}
-
-fn notice_error(notice: &Notice) -> Error {
-  Error::msg(format!("light-wallet feed closed: {} (code {})", notice.msg, notice.code))
-}
-
-/// The next message, answering pings on the way (tungstenite queues the
-/// pong; the next read or write sends it).
-async fn next_event(ws: &mut WebSocket) -> Result<Event> {
-  loop {
-    let message = ws
-      .next()
-      .await
-      .ok_or_else(|| Error::msg("light-wallet feed closed"))?
-      .map_err(|e| Error::msg(format!("light-wallet feed: {e}")))?;
-    match message {
-      Message::Text(text) => return parse(text.as_str()),
-      Message::Binary(bytes) => {
-        return parse(
-          std::str::from_utf8(&bytes)
-            .map_err(|_| Error::msg("light-wallet feed sent a message that is not text"))?,
-        );
-      }
-      Message::Close(_) => return Err(Error::msg("light-wallet feed closed")),
-      Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
-    }
-  }
-}
+// ----- Opening -----
 
 /// Open the feed and log in; the server's first answer is the whole history.
 ///
 /// `ErrorKind::Status` means the server has no feed (or something between
 /// refused the upgrade).
-async fn open(http: &Http, address: &str, view_key: &str) -> Result<(WebSocket, TxSync)> {
-  #[derive(Serialize)]
-  struct Account<'a> {
-    address: &'a str,
-    view_key: &'a str,
-  }
-  #[derive(Serialize)]
-  struct Login<'a> {
-    account: Account<'a>,
-    tx_sync: bool,
-    receives_only: bool,
-  }
-  let mut ws = http.websocket("feed", PROTOCOL, MESSAGE_LIMIT).await?;
-  let login = Login { account: Account { address, view_key }, tx_sync: true, receives_only: false };
-  let login = Zeroizing::new(format!("login:{}", serde_json::to_string(&login)?));
-  ws.send(Message::text(login.as_str()))
-    .await
-    .map_err(|e| Error::msg(format!("light-wallet feed: {e}")))?;
-  match tokio::time::timeout(TX_SYNC_TIMEOUT, next_event(&mut ws)).await {
+async fn open(
+  api: &monero_patina::Client<Http>,
+  address: &str,
+  view_key: &str,
+) -> Result<(FeedStream, TxSync)> {
+  let mut stream = api.feed(address, view_key).await?;
+  match tokio::time::timeout(TX_SYNC_TIMEOUT, stream.history()).await {
     Err(_) => Err(Error::msg("light-wallet feed sent no history")),
-    Ok(Err(e)) => Err(e),
-    Ok(Ok(Event::TxSync(sync))) => Ok((ws, sync)),
-    Ok(Ok(Event::Error(notice))) => Err(notice_error(&notice)),
-    Ok(Ok(_)) => Err(Error::msg("light-wallet feed answered the login with something else")),
+    Ok(history) => Ok((stream, history?)),
   }
 }
 
-/// Close politely, without waiting long for the server's answer.
-async fn close(mut ws: WebSocket) {
-  let _ = tokio::time::timeout(Duration::from_secs(5), ws.close(None)).await;
+/// An `error` message's notice as the error it ends the stream with.
+fn notice_error(notice: Notice) -> Error {
+  Error::from(notice.into_error::<core::convert::Infallible>())
 }
 
 // ----- The server's lists, checked -----
@@ -508,11 +305,11 @@ pub(crate) fn unlock_height(height: u64, coinbase: bool, unlock_time: u64) -> u6
   height.saturating_add(lock).max(coinbase_unlock)
 }
 
-/// Rebuild outputs and history from the view, with `lws.rs`'s rules for the
+/// Rebuild outputs and history from the view, with `lws_sync.rs`'s rules for the
 /// REST lists. `pool_known`: the view lists the pool in full (right after a
 /// `tx_sync`), so a send it does not list may be given up on.
 fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
-  // As in node mode and `lws.rs`: an additional timelock hides an output,
+  // As in node mode and `lws_sync.rs`: an additional timelock hides an output,
   // except a miner transaction's usual one.
   let timelocked = |tx: &ViewTx| !tx.coinbase && tx.unlock_time != 0;
   let chain_height = view.chain.saturating_add(1);
@@ -701,7 +498,11 @@ pub enum Opened {
 /// (until [`Feed`] is dropped). Any earlier feed is dropped first.
 ///
 /// The view key goes to the server, as it does with every REST request.
-pub async fn start(cell: &WalletCell, http: &Http, rescan_asked: bool) -> Result<Opened> {
+pub async fn start(
+  cell: &WalletCell,
+  api: &monero_patina::Client<Http>,
+  rescan_asked: bool,
+) -> Result<Opened> {
   let (address, view_key, restore) = cell.with(|w| {
     w.lws_feed = None;
     Ok((
@@ -710,13 +511,13 @@ pub async fn start(cell: &WalletCell, http: &Http, rescan_asked: bool) -> Result
       w.data.restore_height,
     ))
   })?;
-  let (ws, sync) = open(http, &address, &view_key).await?;
+  let (stream, sync) = open(api, &address, &view_key).await?;
   let start_height = sync.start_height.unwrap_or(0);
   // A restore from before the account's start on this server needs a rescan
   // request, once per connection: the server may still answer with its old
   // start, and the next refresh asks again.
   if !rescan_asked && restore.is_some_and(|restore| restore < start_height) {
-    close(ws).await;
+    stream.close().await;
     return Ok(Opened::NeedsRescan);
   }
   let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -727,7 +528,7 @@ pub async fn start(cell: &WalletCell, http: &Http, rescan_asked: bool) -> Result
     w.lws_feed = Some(Feed { view, generation, task: None });
     Ok(())
   })?;
-  let task = tokio::spawn(run(cell.weak(), ws, generation));
+  let task = tokio::spawn(run(cell.weak(), stream, generation));
   cell.with(|w| {
     match w.lws_feed.as_mut().filter(|f| f.generation == generation) {
       Some(feed) => feed.task = Some(Task(task)),
@@ -770,7 +571,7 @@ fn ingest(wallet: &mut Wallet, generation: u64, event: Event) -> Result<Flow> {
     // One without a height (none so far): start afresh rather than guess.
     Event::Warning(Notice { code: REORG, height: None, .. }) => Ok(Flow::Stop),
     Event::Warning(_) | Event::Other => Ok(Flow::Continue),
-    Event::Error(notice) => Err(notice_error(&notice)),
+    Event::Error(notice) => Err(notice_error(notice)),
     Event::TxSync(_) => Err(Error::msg("light-wallet feed sent its history twice")),
   };
   wallet.lws_feed = Some(feed);
@@ -778,11 +579,11 @@ fn ingest(wallet: &mut Wallet, generation: u64, event: Event) -> Result<Flow> {
 }
 
 /// Read and apply until the stream ends or is no longer wanted.
-async fn run(cell: Weak<WalletCell>, mut ws: WebSocket, generation: u64) {
+async fn run(cell: Weak<WalletCell>, mut stream: FeedStream, generation: u64) {
   let ended = loop {
-    let event = match tokio::time::timeout(SILENCE, next_event(&mut ws)).await {
+    let event = match tokio::time::timeout(SILENCE, stream.next_event()).await {
       Err(_) => break Ok(()),
-      Ok(Err(e)) => break Err(e),
+      Ok(Err(e)) => break Err(Error::from(e)),
       Ok(Ok(event)) => event,
     };
     // Held only to apply, so that the stream never keeps a closed wallet.
@@ -793,7 +594,7 @@ async fn run(cell: Weak<WalletCell>, mut ws: WebSocket, generation: u64) {
       Err(e) => break Err(e),
     }
   };
-  close(ws).await;
+  stream.close().await;
   // No longer current: the next refresh starts again. Only an error means
   // the server is unreachable or unwilling, and is shown until then.
   if let (Some(this), Err(e)) = (cell.upgrade(), ended) {

@@ -26,7 +26,7 @@
 //! Light-wallet mode cannot use `OutputWithDecoys::new` (there is no
 //! `ProvidesDecoys` for a light-wallet server, and no `WalletOutput` without a
 //! local scan). It builds the same `OutputWithDecoys` through monero-wallet's
-//! public deserializer from values `lws.rs` has already checked, then reads
+//! public deserializer from values `lws_sync.rs` has already checked, then reads
 //! every field back through the public getters to confirm the layout.
 
 use std::collections::BTreeMap;
@@ -36,6 +36,7 @@ use rand_core::{OsRng, RngCore as _};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
+use monero_patina::RandomOutsForAmount;
 use monero_wallet::{
   address::MoneroAddress,
   ed25519::{Commitment, Point, Scalar},
@@ -50,7 +51,7 @@ use monero_wallet::{
 use crate::{
   error::{Error, Result},
   keys::{decompress, dscalar, mpoint, mscalar},
-  lws::{LwsClient, RandomOutsForAmount},
+  lws_sync::LwsClient,
   node::Daemon,
   state::OwnedOutput,
 };
@@ -533,7 +534,7 @@ pub async fn build(
         }
       }
       Source::Lws(client) => {
-        let rings = client.random_outs(chosen.len(), u32::from(RING_LEN)).await?;
+        let rings = client.api.random_outs(chosen.len(), u32::from(RING_LEN)).await?;
         for (output, candidates) in chosen.iter().zip(&rings) {
           owds.push(output_with_decoys(output, &lws_ring(output, candidates)?)?);
         }
@@ -598,7 +599,7 @@ mod tests {
   use monero_wallet::address::Network;
 
   /// An output of `keys` with a random key offset, as a light-wallet server
-  /// would report it after `lws.rs` checked it.
+  /// would report it after `lws_sync.rs` checked it.
   fn owned(keys: &AccountKeys, amount: u64, global_index: u64) -> OwnedOutput {
     let mut wide = [0u8; 64];
     OsRng.fill_bytes(&mut wide);
@@ -663,7 +664,7 @@ mod tests {
     };
     let candidates = RandomOutsForAmount {
       outputs: (0..u64::from(RING_LEN))
-        .map(|i| crate::lws::RandomOut {
+        .map(|i| monero_patina::RandomOut {
           global_index: 3_000_000 + i * 1_000,
           public_key: point(),
           rct: point(),
