@@ -123,3 +123,11 @@ pub fn temp_path(prefix: &str) -> PathBuf {
   OsRng.fill_bytes(&mut name);
   std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(name)))
 }
+
+/// Delete a test wallet's file and the lock file opening or creating it left.
+pub fn remove_wallet(path: &std::path::Path) {
+  let mut lock = path.as_os_str().to_owned();
+  lock.push(".lock");
+  let _ = std::fs::remove_file(path);
+  let _ = std::fs::remove_file(lock);
+}

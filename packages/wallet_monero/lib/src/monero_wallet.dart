@@ -1224,14 +1224,20 @@ class MoneroWallet extends CryptoWallet {
 
   /// Both modes' files: each mode keeps its own under the wallet password, and
   /// a switch back opens the other. Every file the backend may keep for each,
-  /// less the background copy's, which has a password of its own.
+  /// less the background copy's, which has a password of its own, and less a
+  /// lock file (`.lock`): that one is empty, under no password, and while the
+  /// wallet is open Windows lets no one else read it, so copying it for a
+  /// security-key upgrade would fail the upgrade.
   @override
   Future<List<String>> walletPasswordFilePaths() async {
     final paths = await super.walletPasswordFilePaths();
     for (final kind in MoneroManagerKind.values) {
       final path = await walletPathForType(_typeOf(kind));
       final background = _backgroundFilesFor(path).toSet();
-      paths.addAll(_walletFilesFor(path).where((file) => !background.contains(file)));
+      paths.addAll(
+        _walletFilesFor(path)
+            .where((file) => !background.contains(file) && !file.endsWith('.lock')),
+      );
     }
     return paths;
   }
@@ -2690,8 +2696,22 @@ class MoneroWallet extends CryptoWallet {
     final txids = await _txIdsForBackup(pending);
 
     final committed = await _backend.commitPendingTx(pending.handle);
-    final status = await _backend.pendingTxStatus(pending.handle);
-    final error = await _backend.pendingTxErrorString(pending.handle);
+    // From here the transaction may be in the network. A backend that cannot
+    // say how the commit ended (its handle gone with the wallet, say) has
+    // left the outcome unknown, which is what the user must be told: a bare
+    // unknown error, with the send sheet still open, invites paying twice.
+    final int status;
+    final String error;
+    try {
+      status = await _backend.pendingTxStatus(pending.handle);
+      error = await _backend.pendingTxErrorString(pending.handle);
+    } catch (e) {
+      walletLog(LogLevel.error, 'commit outcome unreadable: result=$committed: $e');
+      throw const BroadcastFailure(
+        BroadcastOutcome.unknown,
+        detail: 'the broadcast was not confirmed; the transaction may or may not be in the network',
+      );
+    }
     final cleanError = error == 'Schema expected string' ? '' : error;
 
     // Gated on commit result and status too: a broadcast can fail with an empty

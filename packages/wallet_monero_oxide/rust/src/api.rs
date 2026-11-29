@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 use monero_wallet::address::MoneroAddress;
 
 use crate::{
-  error::{Error, Result},
+  error::{Error, ErrorKind, Result},
   file, http,
   keys::network_from,
   send::BuiltTx,
@@ -51,6 +51,11 @@ struct Pending {
   built: Option<BuiltTx>,
   error: String,
   committed: bool,
+  /// A commit is under way: the transaction may be going out. Closing the
+  /// wallet leaves the handle registered until it ends, so the app can still
+  /// read how it ended (`tx.status`, `tx.error`); the commit drops the
+  /// transaction itself, with its key, once it is over.
+  committing: bool,
 }
 
 #[derive(Default)]
@@ -155,18 +160,73 @@ fn register(result: Result<Wallet>) -> Value {
   json!(id)
 }
 
+/// Open or create the wallet at `path` with `make`, which takes the file's
+/// lock ([`crate::file::Lock`]). Another process holding it is refused. A
+/// wallet this process itself still has open at `path` is closed first, not
+/// saved, and `make` tried once more: on Android the app's isolate can be
+/// destroyed with its wallet open while the process lives on, and what it
+/// left would otherwise keep the app out of its own wallet until the process
+/// ended. `MoneroWallet` closes those it knows of the same way
+/// (`closeOrphanedMoneroWallets`); this covers the ones its list missed.
+fn holding(path: &std::path::Path, make: impl Fn() -> Result<Wallet>) -> Result<Wallet> {
+  match make() {
+    Err(e) if e.kind == ErrorKind::AlreadyOpen && close_open_at(path) => make(),
+    result => result,
+  }
+}
+
+/// Close, without saving, every wallet this process has open at `path`;
+/// whether there was one.
+fn close_open_at(path: &std::path::Path) -> bool {
+  let open: Vec<(u64, Arc<WalletCell>)> =
+    registry().wallets.iter().map(|(id, cell)| (*id, cell.clone())).collect();
+  let mut closed = false;
+  for (id, cell) in open {
+    if cell.with(|w| Ok(w.path == path)).unwrap_or(false) {
+      closed |= close(id, false);
+    }
+  }
+  closed
+}
+
 /// Close a wallet handle: save if asked, drop the transactions built from it
 /// (they hold the cell and their transaction keys), then the wallet itself,
 /// so nothing secret outlives the close. Whether the save succeeded.
+///
+/// A transaction being committed is not waited for: its record was saved
+/// before it went out ([`WalletCell::commit`]). Its handle stays until the
+/// commit ends, so the app learns how it ended rather than "unknown
+/// transaction handle"; the commit then drops what it built.
 fn close(id: u64, store: bool) -> bool {
   let Some(cell) = registry().wallets.remove(&id) else { return false };
   cell.pause_refresh();
   let stored = !store || cell.with(|w| w.store()).is_ok();
-  registry()
-    .pending
-    .retain(|_, p| !Arc::ptr_eq(&p.lock().unwrap_or_else(|p| p.into_inner()).wallet, &cell));
+  registry().pending.retain(|_, p| {
+    let p = p.lock().unwrap_or_else(|p| p.into_inner());
+    p.committing || !Arc::ptr_eq(&p.wallet, &cell)
+  });
   cell.close();
   stored
+}
+
+/// Register what `wallet.create_tx` built from `w` under a new transaction
+/// handle. A wallet closed while it was being built has already dropped its
+/// transactions; this one, signed and holding its key, is not kept either:
+/// the handle says so in its error. Checked under the registry's lock, which
+/// `close` takes to unregister the wallet before it drops them.
+pub(crate) fn file_built(w: Arc<WalletCell>, built: Result<BuiltTx>) -> u64 {
+  let (built, error) = match built {
+    Ok(b) => (Some(b), String::new()),
+    Err(e) => (None, e.message),
+  };
+  let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+  let mut registry = registry();
+  let open = registry.wallets.values().any(|cell| Arc::ptr_eq(cell, &w));
+  let (built, error) =
+    if open { (built, error) } else { (None, "the wallet was closed".to_owned()) };
+  let pending = Pending { wallet: w, built, error, committed: false, committing: false };
+  registry.pending.insert(id, Arc::new(Mutex::new(pending)));
+  id
 }
 
 fn pending(params: &Value) -> Result<Arc<Mutex<Pending>>> {
@@ -220,12 +280,12 @@ fn manager_call(method: &str, params: &Value) -> Result<Value> {
 
 fn wallet_call(method: &str, name: &str, params: &Value) -> Result<Value> {
   match name {
-    "open" => Ok(register(Wallet::open(
-      p_path(params)?,
-      &p_secret(params, "password")?,
-      p_i64(params, "network")?,
-      mode_of(params)?,
-    ))),
+    "open" => {
+      let (path, mode) = (p_path(params)?, mode_of(params)?);
+      Ok(register(holding(&path, || {
+        Wallet::open(path.clone(), &p_secret(params, "password")?, p_i64(params, "network")?, mode)
+      })))
+    }
     "open_lws_view_only" => Ok(register(Wallet::lws_view_only(
       p_str(params, "address")?,
       &p_secret(params, "view_key")?,
@@ -233,9 +293,10 @@ fn wallet_call(method: &str, name: &str, params: &Value) -> Result<Value> {
     ))),
     "restore_legacy" => {
       let mode = mode_of(params)?;
-      Ok(register((|| {
+      let path = p_path(params)?;
+      Ok(register(holding(&path, || {
         Wallet::restore_legacy(
-          p_path(params)?,
+          path.clone(),
           &p_secret(params, "password")?,
           &p_secret(params, "mnemonic")?,
           &p_secret(params, "offset")?,
@@ -243,15 +304,16 @@ fn wallet_call(method: &str, name: &str, params: &Value) -> Result<Value> {
           mode,
           p_u64(params, "restore_height")?,
         )
-      })()))
+      })))
     }
     "restore_polyseed" => {
       let mode = mode_of(params)?;
-      Ok(register((|| {
+      let path = p_path(params)?;
+      Ok(register(holding(&path, || {
         let restore =
           if p_bool(params, "new_wallet")? { None } else { Some(p_u64(params, "restore_height")?) };
         Wallet::restore_polyseed(
-          p_path(params)?,
+          path.clone(),
           &p_secret(params, "password")?,
           &p_secret(params, "mnemonic")?,
           &p_secret(params, "offset")?,
@@ -259,7 +321,7 @@ fn wallet_call(method: &str, name: &str, params: &Value) -> Result<Value> {
           mode,
           restore,
         )
-      })()))
+      })))
     }
     "close" => Ok(json!(close(p_u64(params, "wallet")?, p_bool(params, "store")?))),
     "setup_background_sync"
@@ -272,14 +334,8 @@ fn wallet_call(method: &str, name: &str, params: &Value) -> Result<Value> {
       let dest = destinations(params)?;
       let sweep = p_bool(params, "sweep_all")?;
       let priority = p_u32(params, "priority")?;
-      let (built, error) = match RUNTIME.block_on(w.build(dest, sweep, priority)) {
-        Ok(b) => (Some(b), String::new()),
-        Err(e) => (None, e.message),
-      };
-      let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-      let pending = Pending { wallet: w, built, error, committed: false };
-      registry().pending.insert(id, Arc::new(Mutex::new(pending)));
-      Ok(json!(id))
+      let built = RUNTIME.block_on(w.build(dest, sweep, priority));
+      Ok(json!(file_built(w, built)))
     }
     _ => wallet_method(method, name, params),
   }
@@ -443,7 +499,7 @@ fn tx_call(method: &str, name: &str, params: &Value) -> Result<Value> {
     "ids" => with_pending(params, |p| {
       json!(p.built.as_ref().map(|b| vec![hex::encode(b.hash)]).unwrap_or_default())
     }),
-    "commit" => commit(&*pending(params)?),
+    "commit" => commit(params),
     _ => Err(unknown_method(method)),
   }
 }
@@ -451,18 +507,37 @@ fn tx_call(method: &str, name: &str, params: &Value) -> Result<Value> {
 /// Publish a built transaction once. A second commit after a success is a
 /// no-op; after a failure the transaction stays built, for a retry, and its
 /// error stays until one succeeds.
-fn commit(pending: &Mutex<Pending>) -> Result<Value> {
-  let (cell, built) = {
+///
+/// The handle is marked as committing in the same step that finds it (under
+/// the registry's lock, which `close` holds while it drops transactions), so
+/// a close can never drop it from under a commit.
+fn commit(params: &Value) -> Result<Value> {
+  let id = p_u64(params, "tx")?;
+  let (pending, cell, built) = {
+    let registry = registry();
+    let pending =
+      registry.pending.get(&id).cloned().ok_or_else(|| Error::msg("unknown transaction handle"))?;
     let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
     if guard.committed {
       return Ok(json!(true));
     }
+    if guard.committing {
+      // Already going out from another call; this one sends nothing.
+      return Ok(json!(false));
+    }
     let Some(built) = guard.built.take() else { return Ok(json!(false)) };
-    (guard.wallet.clone(), built)
+    guard.committing = true;
+    let cell = guard.wallet.clone();
+    drop(guard);
+    (pending, cell, built)
   };
   let result = RUNTIME.block_on(cell.commit(&built));
+  // A wallet closed meanwhile: the handle stays, so the app can still read
+  // how this ended, but the transaction, with its key, goes now.
+  let closed = !registry().wallets.values().any(|w| Arc::ptr_eq(w, &cell));
   let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
-  guard.built = Some(built);
+  guard.committing = false;
+  guard.built = if closed { None } else { Some(built) };
   match result {
     Ok(()) => {
       guard.committed = true;
@@ -503,8 +578,13 @@ pub(crate) fn register_built(cell: Arc<WalletCell>, built: BuiltTx) -> (u64, u64
   let tx = NEXT_ID.fetch_add(1, Ordering::Relaxed);
   let mut registry = registry();
   registry.wallets.insert(wallet, cell.clone());
-  let pending =
-    Pending { wallet: cell, built: Some(built), error: String::new(), committed: false };
+  let pending = Pending {
+    wallet: cell,
+    built: Some(built),
+    error: String::new(),
+    committed: false,
+    committing: false,
+  };
   registry.pending.insert(tx, Arc::new(Mutex::new(pending)));
   (wallet, tx)
 }
@@ -580,6 +660,92 @@ mod tests {
     );
     assert!(too_big.contains("invalid parameter index"), "{too_big}");
     assert_eq!(call("wallet.close", json!({"wallet": wallet, "store": false})), json!(true));
-    let _ = std::fs::remove_file(&path);
+    crate::test_support::remove_wallet(&path);
+  }
+
+  /// A transaction whose build ends after its wallet closed is not kept: it
+  /// is signed and holds its key, and the close has already dropped the
+  /// wallet's transactions. It used to be filed anyway and kept until exit.
+  #[test]
+  fn a_transaction_built_after_its_wallet_closed_is_not_kept() {
+    use monero_wallet::transaction::{Timelock, Transaction, TransactionPrefix};
+    let keys = crate::test_support::random_keys(monero_wallet::address::Network::Testnet);
+    let path = crate::test_support::temp_path("oxide-api-test");
+    let w =
+      Wallet::create(path.clone(), "pw", keys, Mode::Node, crate::state::SeedRecord::None, Some(1))
+        .unwrap();
+    let cell = WalletCell::new(Ok(w));
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    registry().wallets.insert(id, cell.clone());
+    let built = || BuiltTx {
+      tx: Transaction::V2 {
+        prefix: TransactionPrefix {
+          additional_timelock: Timelock::None,
+          inputs: vec![],
+          outputs: vec![],
+          extra: vec![],
+        },
+        proofs: None,
+      },
+      hash: [0x5e; 32],
+      amount: 1,
+      fee: 1,
+      change: 0,
+      destinations: vec![],
+      key_images: vec![],
+      tx_key: Zeroizing::new("ab".repeat(32)),
+    };
+    let ids = |tx: u64| dispatch("tx.ids", &json!({"tx": tx})).unwrap();
+
+    // While the wallet is open, kept.
+    let kept = file_built(cell.clone(), Ok(built()));
+    assert_eq!(ids(kept), json!([hex::encode([0x5e; 32])]));
+    assert!(close(id, false));
+    // Built from it, finished after the close: not kept, and said why.
+    let late = file_built(cell, Ok(built()));
+    crate::test_support::remove_wallet(&path);
+    assert_eq!(ids(late), json!([]));
+    assert_eq!(dispatch("tx.error", &json!({"tx": late})).unwrap(), json!("the wallet was closed"));
+    assert!(dispatch("tx.ids", &json!({"tx": kept})).is_err(), "the close dropped the earlier one");
+  }
+
+  /// A wallet this process still has open (an isolate was destroyed without
+  /// closing it) does not keep the app out: opening it again closes the
+  /// earlier handle and takes the file. Only another process is refused.
+  #[test]
+  fn opening_a_wallet_this_process_left_open_takes_it_over() {
+    let path = crate::test_support::temp_path("oxide-api-test");
+    let manager = call("manager.get", json!({"kind": "node"}));
+    let open = || {
+      call(
+        "wallet.open",
+        json!({
+          "manager": manager, "password": "pw", "path": path.to_str().unwrap(), "network": 1,
+        }),
+      )
+    };
+    let keys = crate::test_support::random_keys(monero_wallet::address::Network::Testnet);
+    drop(
+      Wallet::create(path.clone(), "pw", keys, Mode::Node, crate::state::SeedRecord::None, Some(1))
+        .unwrap(),
+    );
+    let left_open = open();
+    assert_eq!(call("wallet.error", json!({"wallet": left_open})), json!(""));
+
+    let again = open();
+    assert_eq!(call("wallet.error", json!({"wallet": again})), json!(""));
+    let stale =
+      handle(&json!({"method": "wallet.height", "params": {"wallet": left_open}}).to_string());
+    assert!(stale.contains("unknown wallet handle"), "{stale}");
+    // Held by a wallet outside this process's handles (as another copy of the
+    // app would hold it): refused, and nothing here is closed for it.
+    assert_eq!(call("wallet.close", json!({"wallet": again, "store": false})), json!(true));
+    let elsewhere = Wallet::open(path.clone(), "pw", 1, Mode::Node).unwrap();
+    let refused = open();
+    let error = call("wallet.error", json!({"wallet": refused}));
+    assert!(error.as_str().is_some_and(|e| e.starts_with(crate::file::ALREADY_OPEN)), "{error}");
+    drop(elsewhere);
+    call("wallet.close", json!({"wallet": refused, "store": false}));
+    crate::test_support::remove_wallet(&path);
   }
 }

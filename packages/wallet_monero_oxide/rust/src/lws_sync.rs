@@ -50,13 +50,16 @@ use crate::{
   http::Http,
   keys::{decompress, dpoint, hash_to_dscalar, mscalar, AccountKeys},
   state::{ChainTx, OwnedOutput, SpentBy},
-  wallet::{Wallet, WalletCell},
+  wallet::{Session, Wallet},
 };
 
-/// Subaddresses the server is asked to scan beyond the highest handed out.
-/// Smaller than node mode's: servers cap it (monero-lws's
-/// `--max-subaddresses`), and refuse a lookahead above the cap.
-const SUBADDRESS_LOOKAHEAD: u32 = 50;
+/// Subaddresses the server is asked to scan beyond the highest handed out:
+/// node mode's lookahead, and the minor lookahead lwsf asked for (wallet2's
+/// 200). lwsf also asked for 50 accounts; this wallet has one, so the request
+/// is for account 0 alone, which a server's cap (monero-lws's
+/// `--max-subaddresses`, on accounts times subaddresses) allows more easily.
+/// A server that refuses it still gets the request again without one.
+const SUBADDRESS_LOOKAHEAD: u32 = crate::node::SUBADDRESS_LOOKAHEAD;
 
 /// Monero's `CRYPTONOTE_MAX_BLOCK_NUMBER`: `unlock_time`s below it are block
 /// heights.
@@ -178,7 +181,7 @@ pub(crate) fn open_output(
 /// With the feed open the server pushes every change as it happens, so a
 /// refresh only checks the stream is still open and current (`feed.rs`), and
 /// otherwise opens it again, which brings the whole history once more.
-pub async fn sync(cell: &WalletCell, client: &LwsClient) -> Result<()> {
+pub async fn sync(cell: &Session<'_>, client: &LwsClient) -> Result<()> {
   let (address, view_key, logged_in, generated_locally, lookahead, current) = cell.with(|w| {
     Ok((
       w.keys.address(0, 0)?.to_string(),
@@ -233,7 +236,7 @@ pub async fn sync(cell: &WalletCell, client: &LwsClient) -> Result<()> {
 /// One refresh without the feed: rebuild outputs and history from the
 /// server's lists.
 async fn poll(
-  cell: &WalletCell,
+  cell: &Session<'_>,
   client: &LwsClient,
   address: &str,
   view_key: &str,
@@ -474,6 +477,9 @@ mod tests {
       conn: None,
       connected: false,
       pool: Default::default(),
+      _lock: crate::file::Lock::none(),
+      network: tokio::sync::watch::Sender::new(0),
+      for_main: Default::default(),
     }
   }
 

@@ -879,11 +879,21 @@ class FakeMoneroBackend extends MoneroBackend {
   @override
   Future<BigInt> pendingTxFee(NativeHandle tx) async => pendingFee;
 
-  @override
-  Future<int> pendingTxStatus(NativeHandle tx) async => pendingStatus;
+  /// When set, what reading a transaction's status or error throws, as a
+  /// handle the backend no longer knows does.
+  Object? pendingReadError;
 
   @override
-  Future<String> pendingTxErrorString(NativeHandle tx) async => pendingError;
+  Future<int> pendingTxStatus(NativeHandle tx) async {
+    if (pendingReadError case final error?) throw error;
+    return pendingStatus;
+  }
+
+  @override
+  Future<String> pendingTxErrorString(NativeHandle tx) async {
+    if (pendingReadError case final error?) throw error;
+    return pendingError;
+  }
 
   /// What `pendingTxIds` answers.
   List<String> pendingIds = const [];

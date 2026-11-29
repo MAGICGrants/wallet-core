@@ -943,7 +943,7 @@ fn apply_pool(wallet: &mut Wallet, listed: &BTreeSet<String>, scans: Vec<PoolSca
 /// Every new transaction is downloaded, in hash order, whatever it holds, so
 /// the requests tell the node nothing about the wallet.
 async fn update_pool(
-  cell: &crate::wallet::WalletCell,
+  cell: &crate::wallet::Session<'_>,
   daemon: &Daemon,
   mut scanner: SubaddressScanner,
   listed: &BTreeSet<String>,
@@ -998,6 +998,33 @@ async fn find_fork(
   Ok(None)
 }
 
+/// Where a new wallet's first sync starts, with the node's newest block at
+/// `tip`: the block mined when the wallet was made (`created_at`, by this
+/// device's clock), not the tip. A wallet whose address was handed out and
+/// paid before the node could first be reached (no connection, Tor still
+/// starting, made offline) would otherwise never see that payment, and a
+/// rescan would go back no further.
+///
+/// wallet2 sets a generated wallet's start when it is made, from the node's
+/// height or, with no node, its clock's estimate less a month. Here no node
+/// is known yet at that moment, so the time is kept and counted back from
+/// the tip at the first sync: the blocks expected since (one every
+/// [`BLOCK_TIME`] seconds), half as many again for blocks that came faster,
+/// and [`NEW_WALLET_MARGIN`]. Only the difference between two readings of the
+/// clock is used, so a clock that is simply wrong does no harm; one set back
+/// in between reads as no time passed. With no time recorded (a file from
+/// before it was), the tip.
+pub(crate) fn new_wallet_start(tip: u64, created_at: Option<u64>, now: u64) -> u64 {
+  let Some(created_at) = created_at else { return tip };
+  let blocks = now.saturating_sub(created_at).div_ceil(BLOCK_TIME);
+  tip.saturating_sub(blocks.saturating_add(blocks / 2).saturating_add(NEW_WALLET_MARGIN))
+}
+
+/// Monero's target block time, in seconds.
+const BLOCK_TIME: u64 = 120;
+/// Blocks a new wallet's first sync goes back beyond its estimate.
+const NEW_WALLET_MARGIN: u64 = 10;
+
 /// One sync pass: resolve a new wallet's start, handle a reorganization, scan
 /// up to the daemon's tip in batches (each applied under the lock), then
 /// settle the wallet's own unmined sends.
@@ -1007,7 +1034,7 @@ async fn find_fork(
 /// nothing to decide yet. The restore height changes only for a wallet that
 /// has scanned nothing. Every network round trip happens before the state it
 /// informs is changed, so a failed or cancelled call leaves it as it was.
-pub async fn sync(cell: &crate::wallet::WalletCell, daemon: &Daemon) -> Result<()> {
+pub async fn sync(cell: &crate::wallet::Session<'_>, daemon: &Daemon) -> Result<()> {
   let tip = daemon.latest_block_number().await? as u64;
   let chain_height = tip.saturating_add(1);
 
@@ -1015,11 +1042,12 @@ pub async fn sync(cell: &crate::wallet::WalletCell, daemon: &Daemon) -> Result<(
     w.daemon_height = chain_height;
     if w.data.node.recent.is_empty() {
       if w.data.restore_height.is_none() {
-        // A new wallet has no history: start at the tip (wallet2 does the
-        // same for a wallet it generated).
-        w.data.restore_height = Some(tip);
-        w.data.node.next_height = Some(tip);
-        w.data.synced_height = tip;
+        // A new wallet has no history before it was made, but this may not
+        // be the moment it was made: start where the chain was then.
+        let start = new_wallet_start(tip, w.data.created_at, crate::state::now());
+        w.data.restore_height = Some(start);
+        w.data.node.next_height = Some(start);
+        w.data.synced_height = start;
       } else if w.data.node.next_height.is_some_and(|n| n > chain_height) {
         // A restore height above the tip (a mainnet date on testnet, say)
         // would scan nothing until the chain caught up; start at the tip.

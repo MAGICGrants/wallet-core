@@ -11,6 +11,12 @@
 //! save. Writes go to a temporary file that is synced and renamed over the
 //! wallet, so a save cut short leaves the previous file intact.
 //!
+//! An open wallet holds a lock on `<file>.lock` ([`Lock`]), as wallet2 locks
+//! its keys file: a second copy of the app is refused the wallet, rather than
+//! each saving over what the other recorded. A background copy has one more
+//! writer, the main wallet beside it, which saves through a temporary file of
+//! its own name ([`write_from_main`]), so no two writers share one.
+//!
 //! The derived key is kept (zeroized on drop) so routine saves do not rerun
 //! Argon2; changing the password draws a new salt.
 
@@ -29,7 +35,7 @@ use rand_core::{OsRng, RngCore as _};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 
 const MAGIC: &[u8; 8] = b"MOXWALLT";
 const VERSION: u8 = 1;
@@ -191,16 +197,27 @@ pub struct FileKeyRecord {
   key: Zeroizing<String>,
 }
 
-fn temp_path(path: &Path) -> PathBuf {
+/// The temporary file a save is written to before it replaces `path`: this
+/// name for the wallet that has `path` open (it holds the file's [`Lock`], so
+/// it is the only one).
+const TEMP: &str = ".oxide-tmp";
+/// And this one for the main wallet's saves of its background copy, which an
+/// unattended run may have open, and be saving, at the same moment. Each
+/// writer renames a whole file into place, so the copy is always one or the
+/// other's, never a mix of both.
+const TEMP_FROM_MAIN: &str = ".oxide-tmp-main";
+const LOCK: &str = ".lock";
+
+fn beside(path: &Path, suffix: &str) -> PathBuf {
   let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-  name.push(".oxide-tmp");
+  name.push(suffix);
   path.with_file_name(name)
 }
 
 /// Delete the wallet file at `path` and any save of it cut short; a file that
 /// is not there is no error.
 pub fn remove(path: &Path) -> Result<()> {
-  for file in [path.to_path_buf(), temp_path(path)] {
+  for file in [path.to_path_buf(), beside(path, TEMP), beside(path, TEMP_FROM_MAIN)] {
     match fs::remove_file(&file) {
       Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
       _ => {}
@@ -209,8 +226,18 @@ pub fn remove(path: &Path) -> Result<()> {
   Ok(())
 }
 
-/// Encrypt `plaintext` under `key` and replace `path` with it atomically.
+/// Encrypt `plaintext` under `key` and replace `path` with it atomically. For
+/// the wallet that has `path` open.
 pub fn write(path: &Path, key: &FileKey, plaintext: &[u8]) -> Result<()> {
+  write_through(path, TEMP, key, plaintext)
+}
+
+/// As [`write`], for the main wallet saving its background copy at `path`.
+pub fn write_from_main(path: &Path, key: &FileKey, plaintext: &[u8]) -> Result<()> {
+  write_through(path, TEMP_FROM_MAIN, key, plaintext)
+}
+
+fn write_through(path: &Path, temp: &str, key: &FileKey, plaintext: &[u8]) -> Result<()> {
   let mut nonce = [0u8; 24];
   OsRng.fill_bytes(&mut nonce);
   let header = key.header(&nonce);
@@ -219,7 +246,7 @@ pub fn write(path: &Path, key: &FileKey, plaintext: &[u8]) -> Result<()> {
     .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: &header })
     .map_err(|_| Error::msg("failed to encrypt wallet file"))?;
 
-  let temp = temp_path(path);
+  let temp = beside(path, temp);
   {
     let mut file = fs::File::create(&temp)?;
     file.write_all(&header)?;
@@ -233,6 +260,61 @@ pub fn write(path: &Path, key: &FileKey, plaintext: &[u8]) -> Result<()> {
     }
   }
   Ok(())
+}
+
+/// What an open is refused with while another holds the wallet's [`Lock`].
+/// Worded so that nothing in `MoneroWallet` reads it as a damaged file (which
+/// it deletes and rebuilds from the seed): none of "decrypt", "schema" or
+/// "unable to open wallet file".
+pub const ALREADY_OPEN: &str = "the wallet is already open in another copy of the app";
+
+/// An open wallet's hold on its file: an exclusive lock on `<file>.lock`,
+/// taken when the wallet is opened or created and released when it is
+/// dropped (or its process ends). Another process asking for it is refused
+/// with [`ALREADY_OPEN`], as wallet2 refuses a keys file "opened by another
+/// wallet program". Without it, two copies of the app each save their whole
+/// state over the other's, and a send one recorded is gone from the file.
+///
+/// The lock is on a file of its own because the wallet file is replaced by
+/// every save (a lock on it would go with the old file), and so that Windows,
+/// where a lock stops other handles reading, never has one on the wallet.
+/// That file is empty and is left in place: deleting a lock file while
+/// someone may be about to lock it lets two hold "the" lock.
+///
+/// Where the file system has no locks at all (some network mounts), the
+/// wallet opens without one, as it always did before there was a lock.
+pub struct Lock {
+  // Held for its lock; never read or written.
+  _file: Option<fs::File>,
+}
+
+impl Lock {
+  pub fn acquire(path: &Path) -> Result<Self> {
+    let name = || path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let file = fs::OpenOptions::new()
+      .create(true)
+      .truncate(false)
+      .write(true)
+      .open(beside(path, LOCK))
+      .map_err(|e| Error::msg(format!("could not lock the wallet {}: {e}", name())))?;
+    match file.try_lock() {
+      Ok(()) => Ok(Self { _file: Some(file) }),
+      Err(fs::TryLockError::WouldBlock) => {
+        Err(Error::new(ErrorKind::AlreadyOpen, format!("{ALREADY_OPEN}: {}", name())))
+      }
+      Err(fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+        Ok(Self::none())
+      }
+      Err(fs::TryLockError::Error(e)) => {
+        Err(Error::msg(format!("could not lock the wallet {}: {e}", name())))
+      }
+    }
+  }
+
+  /// For a wallet with no file (a view-only session held in memory).
+  pub fn none() -> Self {
+    Self { _file: None }
+  }
 }
 
 #[cfg(test)]

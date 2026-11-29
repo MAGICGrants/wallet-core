@@ -220,6 +220,10 @@ struct Chain {
   /// `send_raw_transaction`: `None` loses the reply, `Some(reason)` refuses.
   broadcast_refusal: Option<Option<String>>,
   broadcasts: usize,
+  /// Called once, while the first broadcast is with the node (it has the
+  /// transaction; its answer has not gone back): the app locking or closing
+  /// the wallet meanwhile.
+  on_broadcast: Option<Box<dyn FnOnce() + Send>>,
   /// `get_transaction_pool_hashes`.
   pool: Vec<String>,
   /// `get_transactions`: what it serves for each pool transaction, by hash.
@@ -302,6 +306,9 @@ fn daemon(chain: Arc<Mutex<Chain>>) -> Handler {
       }
       "send_raw_transaction" => {
         c.broadcasts += 1;
+        if let Some(hook) = c.on_broadcast.take() {
+          hook();
+        }
         // monerod's full answer; monero-daemon-rpc reads every field.
         let answer = |status: &str, reason: &str, double_spend: bool| {
           json(serde_json::json!({
@@ -362,6 +369,9 @@ fn wallet(port: u16, restore: Option<u64>) -> Wallet {
     conn: None,
     connected: false,
     pool: Default::default(),
+    _lock: crate::file::Lock::none(),
+    network: tokio::sync::watch::Sender::new(0),
+    for_main: Default::default(),
   }
 }
 
@@ -642,7 +652,7 @@ async fn a_lost_broadcast_reply_is_unknown_and_the_send_is_kept() {
   let cell = WalletCell::new(Ok(w));
 
   let error = cell.commit(&built()).await.unwrap_err().message;
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
 
   assert_eq!(chain.lock().unwrap().broadcasts, 1);
   // MoneroWallet reads "rejected" (and the like) as "nothing moved".
@@ -664,7 +674,7 @@ async fn a_refused_broadcast_is_a_rejection_and_nothing_is_kept() {
   let cell = WalletCell::new(Ok(w));
 
   let error = cell.commit(&built()).await.unwrap_err().message;
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
 
   assert!(error.starts_with("transaction rejected"), "{error}");
   assert_eq!(cell.with(|w| Ok(w.data.sent.len())).unwrap(), 0);
@@ -701,7 +711,7 @@ async fn a_built_transaction_commits_once_and_goes_with_its_wallet() {
   // Closing the wallet drops what was built from it.
   assert_eq!(call("wallet.close").await.unwrap().unwrap(), serde_json::json!(true));
   let gone = call("tx.status").await.unwrap().unwrap_err().message;
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   assert_eq!(gone, "unknown transaction handle");
 }
 
@@ -1440,4 +1450,419 @@ async fn a_pool_payment_the_chain_lists_already_is_listed_once() {
     history.as_array().unwrap().iter().filter(|t| t["hash"] == paid.hash.as_str()).collect();
   assert_eq!(listed.len(), 1);
   assert_eq!(listed[0]["isPending"], false);
+}
+
+/// A new wallet made a while before the node could first be reached starts
+/// from the block mined when it was made, so a payment mined in between is
+/// found. Started from the tip it found, it never was, and a rescan went back
+/// no further.
+#[tokio::test]
+async fn a_new_wallet_finds_a_payment_made_before_its_first_sync() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2100, ..Default::default() }));
+  let port = serve(daemon(chain.clone())).await;
+  let mut w = wallet(port, None);
+  // Made 100 blocks' time ago, and paid 50 blocks ago.
+  w.data.created_at = Some(crate::state::now() - 100 * 120);
+  chain.lock().unwrap().payments = [(2050, payment_to(&w.keys, 0))].into();
+  let cell = WalletCell::new(Ok(w));
+  cell.sync_once().await.unwrap();
+  let (restore, outputs, balance) =
+    cell.with(|w| Ok((w.data.restore_height, w.data.outputs.len(), w.data.balance()))).unwrap();
+  // 100 blocks, half as many again, and the margin of 10.
+  assert_eq!(restore, Some(2100 - 160));
+  assert_eq!(outputs, 1);
+  assert!(balance > 0);
+  // The start is kept: a reorganization deeper than the wallet remembers
+  // scans from it again, and finds the payment again.
+  cell
+    .with(|w| {
+      rollback(w, None);
+      Ok(())
+    })
+    .unwrap();
+  assert_eq!(cell.with(|w| Ok(w.data.outputs.len())).unwrap(), 0);
+  cell.sync_once().await.unwrap();
+  let (restore, outputs) =
+    cell.with(|w| Ok((w.data.restore_height, w.data.outputs.len()))).unwrap();
+  assert_eq!((restore, outputs), (Some(2100 - 160), 1));
+}
+
+#[test]
+fn a_new_wallets_start_is_counted_back_from_the_tip() {
+  let now = 1_800_000_000;
+  // Made this moment: the margin alone.
+  assert_eq!(new_wallet_start(5000, Some(now), now), 4990);
+  // A day ago: 720 blocks, half as many again, and the margin.
+  assert_eq!(new_wallet_start(5000, Some(now - 86_400), now), 5000 - 720 - 360 - 10);
+  // Part of a block's time counts as a whole block.
+  assert_eq!(new_wallet_start(5000, Some(now - 121), now), 5000 - 2 - 1 - 10);
+  // The clock set back since: no time passed, never a start above the tip.
+  assert_eq!(new_wallet_start(5000, Some(now + 3600), now), 4990);
+  // Longer ago than the chain is long: from the first block.
+  assert_eq!(new_wallet_start(100, Some(now - 86_400), now), 0);
+  // No time recorded (a wallet file from before it was): the tip, as before.
+  assert_eq!(new_wallet_start(5000, None, now), 5000);
+}
+
+// ----- A change of server or proxy, and work under way -----
+
+/// The app applies a change of node or proxy (turning Tor on is one) with
+/// `init`, whatever the wallet is doing. A catch-up downloading at that moment
+/// stops there: it was handed the old client when it began, and used to fetch
+/// every batch to the tip with it, over the old route, while the app showed
+/// the new one. The next pass uses the new settings.
+#[tokio::test]
+async fn a_change_of_server_stops_a_catch_up_under_way() {
+  // Ten batches to catch up, on either node.
+  let old = Arc::new(Mutex::new(Chain { tip: 2949, ..Default::default() }));
+  let old_port = serve(daemon(old.clone())).await;
+  let new = Arc::new(Mutex::new(Chain { tip: 2949, ..Default::default() }));
+  let new_port = serve(daemon(new.clone())).await;
+  let mut w = wallet(old_port, Some(1000));
+  synced(&mut w, 1999);
+  let cell = WalletCell::new(Ok(w));
+  {
+    let cell = cell.clone();
+    let new_address = format!("http://127.0.0.1:{new_port}");
+    // While the old node answers the first download.
+    old.lock().unwrap().on_blocks = Some(Box::new(move || {
+      cell.init(&new_address, "", false).unwrap();
+    }));
+  }
+
+  let stopped = cell.sync_once().await.unwrap_err();
+  assert_eq!(stopped.kind, crate::error::ErrorKind::Superseded);
+  assert_eq!(old.lock().unwrap().starts, [2000], "nothing after the change went to the old node");
+  assert!(new.lock().unwrap().starts.is_empty());
+  assert_eq!(cursor(&cell).1, Some(2000), "and nothing of it was applied");
+  // Not the wallet's error: it says nothing about the connection there is now.
+  assert_eq!(cell.error(), "");
+
+  cell.sync_once().await.unwrap();
+  assert_eq!(old.lock().unwrap().starts, [2000]);
+  assert_eq!(new.lock().unwrap().starts.len(), 10);
+  assert_eq!(cursor(&cell).1, Some(2950));
+}
+
+/// A node that asks the app for a change of settings during the handshake of
+/// a new connection: the request given, the wallet's cell (once there is
+/// one), and where to point it.
+fn changing_settings_at_the_handshake(
+  node: Handler,
+  cell: Arc<Mutex<Option<Arc<WalletCell>>>>,
+  new_address: String,
+) -> (Handler, Arc<std::sync::atomic::AtomicUsize>) {
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  let requests = Arc::new(AtomicUsize::new(0));
+  let (count, changed) = (requests.clone(), AtomicBool::new(false));
+  let handler: Handler = Arc::new(move |route, body| {
+    count.fetch_add(1, Ordering::SeqCst);
+    // monero-daemon-rpc's batch probe: the first request of a connection.
+    if route == "json_rpc" && body.first() == Some(&b'[') && !changed.swap(true, Ordering::SeqCst) {
+      let cell = cell.lock().unwrap().clone().unwrap();
+      cell.init(&new_address, "", false).unwrap();
+    }
+    node(route, body)
+  });
+  (handler, requests)
+}
+
+/// The same change arriving while a connection to the old node is being
+/// made. That connection was put back as the wallet's once its handshake
+/// finished, after `init` had cleared it, and every later sync, fee and
+/// decoy request and broadcast reused it until a sync failed.
+#[tokio::test]
+async fn a_connection_being_made_when_the_server_changes_is_not_kept() {
+  use std::sync::atomic::Ordering;
+  let old = Arc::new(Mutex::new(Chain { tip: 2010, ..Default::default() }));
+  let new = Arc::new(Mutex::new(Chain { tip: 2010, ..Default::default() }));
+  let new_port = serve(daemon(new.clone())).await;
+  let slot = Arc::new(Mutex::new(None));
+  let (handler, old_requests) = changing_settings_at_the_handshake(
+    daemon(old.clone()),
+    slot.clone(),
+    format!("http://127.0.0.1:{new_port}"),
+  );
+  let old_port = serve(handler).await;
+  let mut w = wallet(old_port, Some(1000));
+  synced(&mut w, 1999);
+  let cell = WalletCell::new(Ok(w));
+  *slot.lock().unwrap() = Some(cell.clone());
+
+  let stopped = cell.sync_once().await.unwrap_err();
+  assert_eq!(stopped.kind, crate::error::ErrorKind::Superseded);
+  assert!(cell.with(|w| Ok(w.conn.is_none())).unwrap(), "the old node's connection was kept");
+
+  let before = old_requests.load(Ordering::SeqCst);
+  cell.sync_once().await.unwrap();
+  assert_eq!(old_requests.load(Ordering::SeqCst), before, "a later sync went to the old node");
+  assert_eq!(new.lock().unwrap().starts, [2000]);
+  assert_eq!(cursor(&cell).1, Some(2011));
+}
+
+/// A send is published over the settings in force when it goes out. One
+/// whose connection was being made when they changed makes it again, rather
+/// than broadcasting through the node (and the route) the user just left.
+#[tokio::test]
+async fn a_send_is_published_over_the_settings_in_force() {
+  let old = Arc::new(Mutex::new(Chain::default()));
+  let new = Arc::new(Mutex::new(Chain::default()));
+  let new_port = serve(daemon(new.clone())).await;
+  let slot = Arc::new(Mutex::new(None));
+  let (handler, old_requests) = changing_settings_at_the_handshake(
+    daemon(old.clone()),
+    slot.clone(),
+    format!("http://127.0.0.1:{new_port}"),
+  );
+  let old_port = serve(handler).await;
+  let (w, path) = saving_wallet(old_port);
+  let cell = WalletCell::new(Ok(w));
+  *slot.lock().unwrap() = Some(cell.clone());
+
+  let sent = cell.commit(&built()).await;
+  crate::test_support::remove_wallet(&path);
+
+  sent.unwrap();
+  assert_eq!((old.lock().unwrap().broadcasts, new.lock().unwrap().broadcasts), (0, 1));
+  // Nothing more of the handshake went to the old node after the change:
+  // only the request it was answering then.
+  assert_eq!(old_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+  assert_eq!(cell.with(|w| Ok(w.data.sent.len())).unwrap(), 1);
+}
+
+/// What a piece of work may still do to the wallet once the settings it began
+/// under are gone: nothing. It is how an answer that had just arrived when
+/// they changed is kept from recording a connection, a login or a feed.
+#[tokio::test]
+async fn work_begun_before_a_change_of_settings_can_no_longer_touch_the_wallet() {
+  use crate::error::ErrorKind::Superseded;
+  let cell = WalletCell::new(Ok(wallet(1, Some(1000))));
+  let touch = |session: &crate::wallet::Session<'_>| session.with(|_| Ok(())).map_err(|e| e.kind);
+
+  let session = cell.session().unwrap();
+  assert_eq!(touch(&session), Ok(()));
+  // The same settings again (the app reconnecting after a failure) are not
+  // a change: work under way carries on, on the route the user chose.
+  let same_bundle = |cell: &WalletCell| {
+    cell
+      .with(|w| {
+        w.set_ca_bundle(b"same".to_vec());
+        Ok(())
+      })
+      .unwrap()
+  };
+  same_bundle(&cell);
+  let session = cell.session().unwrap();
+  cell.init("http://127.0.0.1:1", "", false).unwrap();
+  same_bundle(&cell);
+  assert_eq!(touch(&session), Ok(()));
+  cell
+    .with(|w| {
+      w.lws_fees = Some((1, 1, vec![1]));
+      Ok(())
+    })
+    .unwrap();
+  cell.init("http://127.0.0.1:2", "", false).unwrap();
+  assert_eq!(touch(&session), Err(Superseded));
+  assert!(cell.with(|w| Ok(w.lws_fees.is_none())).unwrap(), "the old server's fees are dropped");
+  let session = cell.session().unwrap();
+  cell.init("http://127.0.0.1:2", "127.0.0.1:9050", false).unwrap();
+  assert_eq!(touch(&session), Err(Superseded), "a proxy turned on is a change");
+
+  // Another CA bundle, and a pause, likewise; work begun since is unaffected.
+  let session = cell.session().unwrap();
+  cell
+    .with(|w| {
+      w.set_ca_bundle(vec![]);
+      Ok(())
+    })
+    .unwrap();
+  assert_eq!(touch(&session), Err(Superseded));
+  let session = cell.session().unwrap();
+  cell.pause_refresh();
+  assert_eq!(touch(&session), Err(Superseded));
+  let session = cell.session().unwrap();
+  assert_eq!(touch(&session), Ok(()));
+
+  // Work waiting on the network is dropped at once, and by closing the
+  // wallet too.
+  let waiting = session.run(std::future::pending::<Result<()>>());
+  let close = async {
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    cell.close();
+  };
+  let (stopped, ()) = tokio::join!(waiting, close);
+  assert_eq!(stopped.unwrap_err().kind, Superseded);
+}
+
+// ----- A send racing a lock or a close (L-02, L-03) -----
+
+/// A node-mode wallet with a file and a background copy, pointed at `port`.
+fn saving_wallet_with_copy(port: u16) -> (Wallet, PathBuf) {
+  let (mut w, path) = saving_wallet(port);
+  synced(&mut w, 1999);
+  w.store().unwrap();
+  w.setup_background_sync(2, "test password", "cache password").unwrap();
+  (w, path)
+}
+
+/// A transaction paying `RECIPIENT`, with a recognisable key.
+fn built_with_secrets() -> crate::send::BuiltTx {
+  let mut b = built();
+  b.destinations = vec![("RECIPIENT".to_owned(), 1)];
+  b.tx_key = Zeroizing::new("ab".repeat(32));
+  b
+}
+
+/// What a wallet file holds of the send `hash`: its key and destinations.
+fn sent_in_file(
+  path: &std::path::Path,
+  password: &str,
+  hash: &str,
+) -> Option<(String, Vec<(String, u64)>)> {
+  let (plain, _) = crate::file::read(path, password).unwrap();
+  let data: WalletData = serde_json::from_slice(&plain).unwrap();
+  data.sent.get(hash).map(|s| (s.tx_key.to_string(), s.destinations.clone()))
+}
+
+fn remove_with_copy(path: &std::path::Path) {
+  crate::test_support::remove_wallet(path);
+  crate::test_support::remove_wallet(&crate::background::copy_path(path));
+}
+
+/// App Lock locks a node-mode wallet with background sync (background mode)
+/// while a send is with the node. The send stays the main wallet's, with its
+/// key, recipient and inputs, and the background copy never holds the key or
+/// the recipient. It used to be recorded after the broadcast into whatever
+/// the wallet held by then: the view-only copy, whose file then held both,
+/// and which unlocking replaced, so the record was gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_published_while_the_wallet_locks_stays_the_main_wallets() {
+  let chain = Arc::new(Mutex::new(Chain::default()));
+  let port = serve(daemon(chain.clone())).await;
+  let (w, path) = saving_wallet_with_copy(port);
+  let cell = WalletCell::new(Ok(w));
+  let locker = cell.clone();
+  chain.lock().unwrap().on_broadcast = Some(Box::new(move || {
+    locker.with(|w| w.start_background_mode()).unwrap();
+  }));
+  let tx = built_with_secrets();
+  let hash = hex::encode(tx.hash);
+
+  let sent = cell.commit(&tx).await;
+  let copy = crate::background::copy_path(&path);
+  let in_copy = sent_in_file(&copy, "cache password", &hash);
+  let copy_text =
+    String::from_utf8(crate::file::read(&copy, "cache password").unwrap().0.to_vec()).unwrap();
+  let in_main_file = sent_in_file(&path, "test password", &hash);
+  cell.with(|w| w.stop_background_mode("test password")).unwrap();
+  let after_unlock = cell
+    .with(|w| {
+      Ok((
+        w.data.sent.get(&hash).map(|s| (s.tx_key.to_string(), s.destinations.clone())),
+        w.data.pending_key_images().len(),
+      ))
+    })
+    .unwrap();
+  remove_with_copy(&path);
+
+  sent.unwrap();
+  assert_eq!(chain.lock().unwrap().broadcasts, 1);
+  let expected = Some(("ab".repeat(32), vec![("RECIPIENT".to_owned(), 1)]));
+  assert_eq!(in_main_file, expected, "saved in the main file before it went out");
+  // The copy knows of the send (its inputs are spent), as of every send, but
+  // not its key or where it went.
+  assert_eq!(in_copy, Some((String::new(), vec![])));
+  assert!(!copy_text.contains(&"ab".repeat(32)) && !copy_text.contains("RECIPIENT"));
+  assert_eq!(after_unlock, (expected, 1), "kept at unlock, and its input still reserved");
+}
+
+/// The same, with the node refusing the send: it is forgotten, though the
+/// main wallet that recorded it is out of memory until the unlock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_refused_while_the_wallet_locks_is_forgotten_at_unlock() {
+  let chain = Arc::new(Mutex::new(Chain {
+    broadcast_refusal: Some(Some("double spend".to_owned())),
+    ..Default::default()
+  }));
+  let port = serve(daemon(chain.clone())).await;
+  let (w, path) = saving_wallet_with_copy(port);
+  let cell = WalletCell::new(Ok(w));
+  let locker = cell.clone();
+  chain.lock().unwrap().on_broadcast = Some(Box::new(move || {
+    locker.with(|w| w.start_background_mode()).unwrap();
+  }));
+  let tx = built_with_secrets();
+  let hash = hex::encode(tx.hash);
+
+  let error = cell.commit(&tx).await.unwrap_err().message;
+  let in_background = cell.with(|w| Ok(w.data.sent.contains_key(&hash))).unwrap();
+  cell.with(|w| w.stop_background_mode("test password")).unwrap();
+  let after_unlock = cell.with(|w| Ok(w.data.sent.contains_key(&hash))).unwrap();
+  let in_main_file = sent_in_file(&path, "test password", &hash);
+  remove_with_copy(&path);
+
+  assert!(error.starts_with("transaction rejected"), "{error}");
+  assert!(!in_background && !after_unlock);
+  assert_eq!(in_main_file, None, "and saved without it");
+}
+
+/// A wallet already locked sends nothing, and says so in the words for
+/// "nothing was sent".
+#[tokio::test]
+async fn a_send_on_a_locked_wallet_never_goes_out() {
+  let chain = Arc::new(Mutex::new(Chain::default()));
+  let port = serve(daemon(chain.clone())).await;
+  let (w, path) = saving_wallet_with_copy(port);
+  let cell = WalletCell::new(Ok(w));
+  cell.with(|w| w.start_background_mode()).unwrap();
+
+  let error = cell.commit(&built_with_secrets()).await.unwrap_err();
+  let copy = crate::background::copy_path(&path);
+  let copy_text =
+    String::from_utf8(crate::file::read(&copy, "cache password").unwrap().0.to_vec()).unwrap();
+  remove_with_copy(&path);
+
+  assert_eq!(error.kind, crate::error::ErrorKind::NotConnected);
+  assert!(error.message.starts_with(crate::http::NOT_CONNECTED), "{}", error.message);
+  assert_eq!(chain.lock().unwrap().broadcasts, 0);
+  assert!(!copy_text.contains(&"ab".repeat(32)) && !copy_text.contains("RECIPIENT"));
+}
+
+/// The app closes the wallet (App Lock in light-wallet mode or with no
+/// background copy, a full lock, the wallet disposed) while a send is with
+/// the node. The send is in the wallet file, and the app learns that it went
+/// out. It used to be recorded nowhere, and the app's next question about
+/// the transaction was answered "unknown transaction handle", which it
+/// showed as an unknown error with the send sheet still open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_published_while_the_wallet_closes_is_saved_and_reported() {
+  use crate::api::{dispatch, register_built};
+  let chain = Arc::new(Mutex::new(Chain::default()));
+  let port = serve(daemon(chain.clone())).await;
+  let (w, path) = saving_wallet(port);
+  let tx = built_with_secrets();
+  let hash = hex::encode(tx.hash);
+  let (wallet, handle) = register_built(WalletCell::new(Ok(w)), tx);
+  chain.lock().unwrap().on_broadcast = Some(Box::new(move || {
+    let params = serde_json::json!({"wallet": wallet, "store": false});
+    // From another thread, as another isolate's call.
+    std::thread::spawn(move || dispatch("wallet.close", &params)).join().unwrap().unwrap();
+  }));
+
+  let params = serde_json::json!({"tx": handle});
+  let committed =
+    tokio::task::spawn_blocking(move || dispatch("tx.commit", &params)).await.unwrap();
+  let status = dispatch("tx.status", &serde_json::json!({"tx": handle}));
+  let error = dispatch("tx.error", &serde_json::json!({"tx": handle}));
+  let gone = dispatch("wallet.height", &serde_json::json!({"wallet": wallet}));
+  let in_file = sent_in_file(&path, "test password", &hash);
+  crate::test_support::remove_wallet(&path);
+
+  assert_eq!(chain.lock().unwrap().broadcasts, 1);
+  assert!(gone.is_err(), "the wallet did close");
+  assert_eq!(committed.unwrap(), serde_json::json!(true));
+  assert_eq!(status.unwrap(), serde_json::json!(0));
+  assert_eq!(error.unwrap(), serde_json::json!(""));
+  assert_eq!(in_file, Some(("ab".repeat(32), vec![("RECIPIENT".to_owned(), 1)])));
 }

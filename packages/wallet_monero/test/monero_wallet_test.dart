@@ -972,6 +972,21 @@ void main() {
       );
     });
 
+    test('an outcome the backend can no longer read is unknown, not an unknown error', () async {
+      // The wallet closed under the commit and its transaction handle went
+      // with it: the transaction may be out, so it must read as "may or may
+      // not have been sent", never as a generic error that invites a resend.
+      final tx = await pending();
+      backend.commitResult = false;
+      backend.pendingReadError = Exception('unknown transaction handle');
+      await expectLater(
+        wallet.commitTx(tx, '4${'A' * 94}'),
+        throwsA(
+          isA<BroadcastFailure>().having((e) => e.outcome, 'outcome', BroadcastOutcome.unknown),
+        ),
+      );
+    });
+
     test('a non-zero status with no reason is unknown', () async {
       final tx = await pending();
       backend.commitResult = true;

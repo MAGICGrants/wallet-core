@@ -13,6 +13,12 @@ pub enum ErrorKind {
   NotConnected,
   /// The server answered with this HTTP status.
   Status(u16),
+  /// The wallet file is held by another open wallet ([`crate::file::Lock`]).
+  AlreadyOpen,
+  /// The server, proxy or CA bundle changed, or refreshing was paused, while
+  /// this was under way ([`crate::wallet::Session`]): it was dropped, and
+  /// says nothing about the connection there is now.
+  Superseded,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -29,6 +35,10 @@ impl Error {
 
   pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
     Error { kind, message: message.into() }
+  }
+
+  pub fn superseded() -> Self {
+    Error::new(ErrorKind::Superseded, "the connection settings changed meanwhile")
   }
 }
 

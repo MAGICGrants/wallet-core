@@ -157,7 +157,7 @@ fn feed(w: &mut Wallet, history: String, pushed: &[String]) {
 #[test]
 fn the_history_gives_outputs_spends_and_history() {
   let (mut w, path) = wallet();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   let paid = output_to(&w.keys, 5_000_000, 0, Some(40));
   let to_sub = output_to(&w.keys, 70_000, 3, Some(41));
   let mut forged = output_to(&w.keys, 9_000_000, 0, Some(42));
@@ -200,7 +200,7 @@ fn the_history_gives_outputs_spends_and_history() {
 #[test]
 fn a_pool_payment_is_pending_until_a_block_brings_it_once() {
   let (mut w, path) = wallet();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   let hash = "ee".repeat(32);
   let in_pool = output_to(&w.keys, 70_000, 2, None);
   let mut mined_output = in_pool.clone();
@@ -233,7 +233,7 @@ fn a_transaction_sent_twice_counts_once() {
   // The server subscribes before it reads the history, so the first blocks
   // can repeat it.
   let (mut w, path) = wallet();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   let listing =
     tx(&"aa".repeat(32), Some(999), vec![output_to(&w.keys, 1_000, 0, Some(5))], vec![]);
   feed(&mut w, tx_sync(100, 1_000, vec![listing.clone()]), &[blocks(998, 999, vec![listing])]);
@@ -247,7 +247,7 @@ fn a_send_pushed_only_as_its_change_is_still_a_send() {
   // A `mempool` message lists a send of ours by its change output alone: the
   // feed pushes no spends in the pool.
   let (mut w, path) = wallet();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   let input = output_to(&w.keys, 5_000_000, 0, Some(40));
   let sent = "5e".repeat(32);
   w.data.sent.insert(
@@ -281,7 +281,7 @@ fn a_send_pushed_only_as_its_change_is_still_a_send() {
 #[test]
 fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
   let (mut w, path) = wallet();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   let original = output_to(&w.keys, 1_000_000, 0, Some(10));
   let mut repeat = original.clone();
   repeat["id"] = json!({"legacy": {"amount": 0, "index": 20}});
@@ -319,7 +319,7 @@ fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
 #[test]
 fn a_reorganization_drops_what_was_mined_above_its_height_and_streams_on() {
   let (mut w, path) = wallet();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   let kept = output_to(&w.keys, 1_000, 0, Some(1));
   let orphaned = output_to(&w.keys, 2_000, 0, Some(2));
   let pool = output_to(&w.keys, 4_000, 0, None);
@@ -355,7 +355,7 @@ fn a_reorganization_drops_what_was_mined_above_its_height_and_streams_on() {
 #[test]
 fn what_only_a_fresh_history_settles_asks_for_one() {
   let (mut w, path) = wallet();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   let pool = mempool(&"ee".repeat(32), &output_to(&w.keys, 1_000, 0, None));
   feed(&mut w, tx_sync(100, 1_000, vec![]), &[pool]);
   let wants =
@@ -372,7 +372,7 @@ fn what_only_a_fresh_history_settles_asks_for_one() {
 
   // A send nothing lists, due to be given up on.
   let (mut w, path) = wallet();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   feed(&mut w, tx_sync(100, 1_000, vec![]), &[]);
   w.data.sent.insert(
     "5e".repeat(32),
@@ -400,7 +400,7 @@ fn what_only_a_fresh_history_settles_asks_for_one() {
 #[test]
 fn messages_of_another_connection_or_type_are_not_applied() {
   let (mut w, path) = wallet();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
   feed(&mut w, tx_sync(100, 1_000, vec![]), &[]);
   let pushed = blocks(
     1_000,
@@ -682,7 +682,7 @@ async fn the_feed_logs_in_brings_the_history_and_pushes_what_follows() {
   assert_eq!(server.asked("feed"), 2);
   assert_eq!(server.asked("login"), 1, "still logged in");
   cell.close();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
 }
 
 /// How many change messages the recorder holds for wallet `id`.
@@ -732,7 +732,7 @@ async fn a_push_tells_the_app_at_once_and_a_quiet_refresh_does_not() {
   assert_eq!(posted_for(id), 2, "the push is news");
 
   cell.close();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
 }
 
 #[tokio::test]
@@ -845,7 +845,7 @@ async fn a_server_without_the_feed_is_polled() {
   assert_eq!(server.asked("get_address_txs"), 2);
   assert_eq!(cell.with(|w| Ok(w.data.synced_height)).unwrap(), 1_001);
   cell.close();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
 }
 
 #[tokio::test]
@@ -875,7 +875,7 @@ async fn a_reorganization_streams_on_and_an_error_ends_the_stream_until_the_next
   assert!(cell.with(|w| Ok(w.connected)).unwrap());
   assert_eq!(server.asked("feed"), 2);
   cell.close();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
 }
 
 #[tokio::test]
@@ -889,7 +889,7 @@ async fn a_refused_login_fails_the_refresh() {
   assert!(error.message.contains("Account not found"), "{}", error.message);
   assert!(!cell.with(|w| Ok(w.connected)).unwrap());
   cell.close();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
 }
 
 #[tokio::test]
@@ -910,7 +910,55 @@ async fn a_restore_before_the_accounts_start_asks_for_a_rescan_then_reopens() {
   assert_eq!(*server.requests.lock().unwrap(), ["login", "feed", "import_wallet_request", "feed"]);
   assert_eq!(cell.with(|w| Ok(w.data.lws.start_height)).unwrap(), Some(100));
   cell.close();
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
+}
+
+/// The lookahead the server is asked for, at login and with a rescan: account
+/// 0, 200 subaddresses beyond the highest handed out (lwsf's and wallet2's
+/// minor lookahead). A smaller one loses payments to subaddresses an earlier
+/// wallet on the same seed handed out further ahead, and on a rescan
+/// monero-lws shrinks an account's lookahead to a smaller one asked for.
+#[tokio::test]
+async fn login_and_rescan_ask_for_200_subaddresses_beyond_the_highest_handed_out() {
+  let lookaheads = Arc::new(Mutex::new(Vec::new()));
+  let seen = lookaheads.clone();
+  let rest: Rest = Arc::new(move |route, body| {
+    if matches!(route, "login" | "import_wallet_request") {
+      let body: Value = serde_json::from_slice(body).unwrap();
+      seen.lock().unwrap().push((route.to_owned(), body["lookahead"].clone()));
+    }
+    match route {
+      "login" => (200, br#"{"new_address":true}"#.to_vec()),
+      "import_wallet_request" => (200, br#"{"request_fulfilled":true}"#.to_vec()),
+      _ => (404, vec![]),
+    }
+  });
+  let mut server = server(rest, 101).await;
+  let (cell, path) = cell_for(&server);
+  cell
+    .with(|w| {
+      w.data.max_subaddress = 7;
+      Ok(())
+    })
+    .unwrap();
+  let task = tokio::spawn({
+    let cell = cell.clone();
+    async move { cell.sync_once().await }
+  });
+  // The account starts after the wallet's restore height, so a rescan is asked for.
+  let first = server.next_feed().await;
+  first.push(tx_sync(500, 1_000, vec![]));
+  first.wait_closed().await;
+  let second = server.next_feed().await;
+  second.push(tx_sync(100, 1_000, vec![]));
+  task.await.unwrap().unwrap();
+  let asked = json!({"maj_i": 1, "min_i": 207});
+  assert_eq!(
+    *lookaheads.lock().unwrap(),
+    [("login".to_owned(), asked.clone()), ("import_wallet_request".to_owned(), asked)]
+  );
+  cell.close();
+  crate::test_support::remove_wallet(&path);
 }
 
 #[tokio::test]
@@ -921,5 +969,66 @@ async fn closing_the_wallet_closes_the_feed() {
   synced.unwrap();
   cell.close();
   conn.wait_closed().await;
-  let _ = std::fs::remove_file(&path);
+  crate::test_support::remove_wallet(&path);
+}
+
+// ----- A change of server, or a pause, while the feed is opening -----
+
+/// The app applies a change of server or proxy with `init` at any moment. A
+/// feed still opening then (the server has not yet sent the history) is not
+/// kept. It used to be taken on once the history arrived: the old server's
+/// stream, over the old route, stayed the wallet's, and every later refresh
+/// logged in to the new server, found a feed open, and asked it for nothing.
+#[tokio::test]
+async fn a_feed_still_opening_when_the_server_changes_is_not_kept() {
+  let mut old = server(rest_ok(), 101).await;
+  let mut new = server(rest_ok(), 101).await;
+  let (cell, path) = cell_for(&old);
+  let task = tokio::spawn({
+    let cell = cell.clone();
+    async move { cell.sync_once().await }
+  });
+  // The old server takes the upgrade and holds its history back.
+  let opening = old.next_feed().await;
+  cell.init(&format!("http://127.0.0.1:{}", new.port), "", true).unwrap();
+
+  let stopped = task.await.unwrap().unwrap_err();
+  assert_eq!(stopped.kind, crate::error::ErrorKind::Superseded);
+  opening.wait_closed().await;
+  assert!(cell.with(|w| Ok(w.lws_feed.is_none())).unwrap());
+  assert_eq!(cell.error(), "");
+
+  // The next refresh is the new server's: its login, its feed.
+  let (synced, _stream) = refresh(&cell, &mut new, tx_sync(100, 1_000, vec![])).await;
+  synced.unwrap();
+  assert_eq!((new.asked("login"), new.asked("feed")), (1, 1));
+  assert_eq!((old.asked("login"), old.asked("feed")), (1, 1));
+  cell.close();
+  crate::test_support::remove_wallet(&path);
+}
+
+/// `pause_refresh` closes the feed, and one still opening is one of them: it
+/// used to be taken on when its history arrived, and ran on through the pause.
+#[tokio::test]
+async fn a_pause_stops_a_feed_that_is_still_opening() {
+  let mut server = server(rest_ok(), 101).await;
+  let (cell, path) = cell_for(&server);
+  let task = tokio::spawn({
+    let cell = cell.clone();
+    async move { cell.sync_once().await }
+  });
+  let opening = server.next_feed().await;
+  cell.pause_refresh();
+
+  assert_eq!(task.await.unwrap().unwrap_err().kind, crate::error::ErrorKind::Superseded);
+  opening.wait_closed().await;
+  assert!(cell.with(|w| Ok(w.lws_feed.is_none())).unwrap());
+
+  // The connection is kept through a pause: the next refresh opens the feed
+  // again without logging in again.
+  let (synced, _stream) = refresh(&cell, &mut server, tx_sync(100, 1_000, vec![])).await;
+  synced.unwrap();
+  assert_eq!((server.asked("login"), server.asked("feed")), (1, 2));
+  cell.close();
+  crate::test_support::remove_wallet(&path);
 }

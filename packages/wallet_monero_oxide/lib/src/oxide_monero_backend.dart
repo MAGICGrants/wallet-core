@@ -35,8 +35,11 @@ class OxideMoneroBackend extends MoneroBackend {
   Future<bool> walletExists(NativeHandle manager, String path) =>
       _call('manager.wallet_exists', {'path': path});
 
-  /// The wallet file and its background copy, each with the file a save
-  /// writes before renaming it into place (`<file>.oxide-tmp`).
+  /// The wallet file and its background copy, each with the files a save
+  /// writes before renaming one into place (`<file>.oxide-tmp`, and
+  /// `<file>.oxide-tmp-main` for the main wallet's saves of its background
+  /// copy) and the empty file an open wallet holds a lock on (`<file>.lock`),
+  /// so that a second copy of the app is refused the wallet.
   ///
   /// Also the files wallet2 keeps under the same names, for the wallet and for
   /// its background copy: the keys file, the address file and the unfinished
@@ -50,6 +53,8 @@ class OxideMoneroBackend extends MoneroBackend {
       for (final file in [path, background]) ...[
         file,
         '$file.oxide-tmp',
+        '$file.oxide-tmp-main',
+        '$file.lock',
         '$file.keys',
         '$file.address.txt',
         '$file.new',

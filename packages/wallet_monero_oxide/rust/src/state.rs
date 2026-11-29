@@ -199,7 +199,9 @@ pub struct WalletData {
   pub view: Zeroizing<String>,
   pub seed: SeedRecord,
   /// The first block to scan. `None` for a new wallet until the first
-  /// successful sync, which sets it to the chain tip at that moment.
+  /// successful sync, which sets it: in node mode to where the chain was when
+  /// the wallet was made ([`Self::created_at`]), in light-wallet mode to the
+  /// account's start on the server.
   pub restore_height: Option<u64>,
   pub attributes: BTreeMap<String, String>,
   pub outputs: Vec<OwnedOutput>,
@@ -242,6 +244,12 @@ pub struct WalletData {
   /// ring database).
   #[serde(default)]
   pub rings: BTreeMap<String, Vec<u64>>,
+  /// When a new wallet (one created with no restore height) was made, by this
+  /// device's clock. Node mode's first sync starts from the block mined then,
+  /// not from the tip it finds: the address may have been paid before the
+  /// node could first be reached.
+  #[serde(default)]
+  pub created_at: Option<u64>,
 }
 
 impl WalletData {
@@ -275,6 +283,7 @@ impl WalletData {
       background_base: None,
       background_rescanned_from: None,
       rings: BTreeMap::new(),
+      created_at: restore_height.is_none().then(now),
     }
   }
 

@@ -69,6 +69,30 @@ pub struct Wallet {
   pub connected: bool,
   /// Node mode: what the pool holds for this wallet, kept in memory only.
   pub pool: node::PoolView,
+  /// This wallet's hold on its file, so that no other copy of the app opens
+  /// it meanwhile; released when the wallet is dropped.
+  pub _lock: file::Lock,
+  /// Counts the times what was being asked of the network stopped being
+  /// wanted: the server, proxy or CA bundle changed, or refreshing was paused.
+  /// Work begun under an earlier count is dropped and leaves nothing behind
+  /// ([`Session`]). A channel, so that work waiting on the network hears of it
+  /// at once; closing the wallet closes it, which stops that work too.
+  pub network: tokio::sync::watch::Sender<u64>,
+  /// What a send or a build still under way when background mode began has
+  /// to do to the main wallet, which is not in memory again until background
+  /// mode ends ([`Self::stop_background_mode`]). Memory only: never written to
+  /// the background copy.
+  pub for_main: ForMain,
+}
+
+/// See [`Wallet::for_main`].
+#[derive(Default)]
+pub struct ForMain {
+  /// Rings a build asked the node for (they name the real input, so the
+  /// background copy holds none).
+  rings: Vec<(String, Vec<u64>)>,
+  /// Sends recorded before they were published, then refused or never sent.
+  unsent: Vec<String>,
 }
 
 impl Wallet {
@@ -93,8 +117,8 @@ impl Wallet {
   }
 
   /// Restore from (or, with `restore_height` `None`, create from) a Polyseed.
-  /// A new wallet has no history: its start is the chain tip at the first
-  /// sync.
+  /// A new wallet has no history before it was made: node mode's first sync
+  /// starts where the chain was then ([`node::new_wallet_start`]).
   pub fn restore_polyseed(
     path: PathBuf,
     password: &str,
@@ -156,18 +180,51 @@ impl Wallet {
     self.store()
   }
 
-  /// Trust only `pem`'s certificates from the next connection on.
+  /// Trust only `pem`'s certificates from the next connection on. The same
+  /// bundle again (the app sets it before every connect) only forgets the
+  /// connection, as `init` with the same settings does.
   pub fn set_ca_bundle(&mut self, pem: Vec<u8>) {
+    if self.ca_pem.as_deref() == Some(pem.as_slice()) {
+      self.drop_connection();
+      return;
+    }
     self.ca_pem = Some(pem);
-    self.drop_connection();
+    self.supersede();
   }
 
   /// Forget the connection: the next sync makes a new one (and logs in to a
-  /// light-wallet server again). Closes the light-wallet feed.
+  /// light-wallet server again). Closes the light-wallet feed. For a
+  /// connection that failed; one whose settings changed is [`Self::supersede`]d.
   pub fn drop_connection(&mut self) {
     self.conn = None;
     self.lws_logged_in = false;
     self.lws_feed = None;
+  }
+
+  /// The settings a connection is made from changed (another server, a proxy
+  /// such as Tor's turned on or off, another CA bundle): forget the
+  /// connection, and stop everything begun under the old settings. A sync
+  /// under way, a connection or a feed still being opened, a fee or decoy
+  /// request: each holds its own copy of the old client, so dropping the
+  /// wallet's is not enough. Without this they carried on over the old route,
+  /// and one that finished later put the old connection or feed back.
+  pub fn supersede(&mut self) {
+    self.drop_connection();
+    // The old server's fees, cached until its next block, are not the new
+    // one's: a send asks the server it goes to.
+    self.lws_fees = None;
+    self.stop_network_work();
+  }
+
+  /// Stop everything under way on the network and close the feed, keeping
+  /// the connection for the next sync: a pause.
+  pub fn stop_network_work(&mut self) {
+    self.lws_feed = None;
+    self.network.send_modify(|count| *count += 1);
+  }
+
+  fn network_count(&self) -> u64 {
+    *self.network.borrow()
   }
 
   /// Save. The main wallet also refreshes its background copy, as every
@@ -181,7 +238,7 @@ impl Wallet {
     if self.background_mode {
       let key = self.background_key.as_ref().ok_or_else(|| Error::msg("no background copy"))?;
       let plaintext = Zeroizing::new(serde_json::to_vec(&self.data)?);
-      return file::write(&background::copy_path(&self.path), key, &plaintext);
+      return file::write_from_main(&background::copy_path(&self.path), key, &plaintext);
     }
     let key = self.file_key.as_ref().ok_or_else(|| Error::msg("wallet key is not in memory"))?;
     let plaintext = Zeroizing::new(serde_json::to_vec(&self.data)?);
@@ -189,7 +246,7 @@ impl Wallet {
     if let Some(background_key) = &self.background_key {
       let copy = self.data.background_projection(&self.keys.public_spend_hex());
       let plaintext = Zeroizing::new(serde_json::to_vec(&copy)?);
-      file::write(&background::copy_path(&self.path), background_key, &plaintext)?;
+      file::write_from_main(&background::copy_path(&self.path), background_key, &plaintext)?;
     }
     Ok(())
   }
@@ -280,6 +337,11 @@ impl Wallet {
     let mut main: WalletData = serde_json::from_slice(&plaintext)?;
     let keys = Self::keys_of(&main)?;
     let _ = background::merge(&mut main, &self.data, &keys);
+    let held = core::mem::take(&mut self.for_main);
+    main.rings.extend(held.rings);
+    for hash in &held.unsent {
+      main.sent.remove(hash);
+    }
     let background_key = main.background.as_ref().map(FileKey::from_record).transpose()?;
     self.data = main;
     self.keys = keys;
@@ -333,7 +395,12 @@ impl Wallet {
     }
   }
 
-  fn from_data(path: PathBuf, data: WalletData, file_key: FileKey) -> Result<Self> {
+  fn from_data(
+    path: PathBuf,
+    data: WalletData,
+    file_key: FileKey,
+    lock: file::Lock,
+  ) -> Result<Self> {
     let keys = Self::keys_of(&data)?;
     let background_key = data.background.as_ref().map(FileKey::from_record).transpose()?;
     Ok(Self {
@@ -352,6 +419,9 @@ impl Wallet {
       conn: None,
       connected: false,
       pool: node::PoolView::default(),
+      _lock: lock,
+      network: tokio::sync::watch::Sender::new(0),
+      for_main: ForMain::default(),
     })
   }
 
@@ -408,6 +478,9 @@ impl Wallet {
       conn: None,
       connected: false,
       pool: node::PoolView::default(),
+      _lock: file::Lock::none(),
+      network: tokio::sync::watch::Sender::new(0),
+      for_main: ForMain::default(),
     })
   }
 
@@ -429,15 +502,28 @@ impl Wallet {
     if path.exists() {
       return Err(Error::msg(format!("file already exists: {}", path.display())));
     }
+    let lock = file::Lock::acquire(&path)?;
+    // Again under the lock: another copy of the app may have made the file
+    // and closed it between the check above and the lock, and this one would
+    // otherwise save over it. (The check above stays first, so that a path
+    // this process has open is refused as existing, not taken over.)
+    if path.exists() {
+      return Err(Error::msg(format!("file already exists: {}", path.display())));
+    }
     let spend = keys.secret_spend_bytes().map(|s| Zeroizing::new(hex::encode(*s)));
     let view = Zeroizing::new(hex::encode(*keys.secret_view_bytes()));
     let data = WalletData::new(network_to(keys.network()), mode, spend, view, seed, restore_height);
-    let wallet = Self::from_data(path, data, FileKey::new(password)?)?;
+    let wallet = Self::from_data(path, data, FileKey::new(password)?, lock)?;
     wallet.store()?;
     Ok(wallet)
   }
 
+  /// Open the wallet file at `path` (the main wallet's, or its background
+  /// copy's for an unattended run), and hold it ([`file::Lock`]) until the
+  /// wallet is dropped. The lock comes first: a file another copy of the app
+  /// has open is refused as that, whatever the password.
   pub fn open(path: PathBuf, password: &str, network: i64, mode: Mode) -> Result<Self> {
+    let lock = file::Lock::acquire(&path)?;
     let (plaintext, file_key) = file::read(&path, password)?;
     let mut data: WalletData = serde_json::from_slice(&plaintext)?;
     if i64::from(data.network) != network {
@@ -448,7 +534,7 @@ impl Wallet {
       data.mode = mode;
       data.reset_scan();
     }
-    let mut wallet = Self::from_data(path, data, file_key)?;
+    let mut wallet = Self::from_data(path, data, file_key, lock)?;
     wallet.merge_background_copy();
     Ok(wallet)
   }
@@ -606,6 +692,67 @@ impl Wallet {
   }
 }
 
+/// One piece of work on the network (a sync, a connection being made, a
+/// transaction being built), begun under the wallet's settings as they were
+/// at that moment.
+///
+/// When the server, the proxy (Tor turned on or off) or the CA bundle
+/// changes, or refreshing is paused, that work must stop and must leave
+/// nothing behind. Two things see to it, and both are needed:
+///
+/// - [`Self::run`] drops the work the moment the change is made, at whatever
+///   request it is waiting on: nothing more goes out over the old route.
+/// - [`Self::with`], through which the work reads and changes the wallet,
+///   refuses once the change is made. Work that was not waiting on anything
+///   at that instant (an answer had just arrived) cannot then record a
+///   connection, a login or a feed for settings that are gone, nor apply the
+///   old server's answer.
+///
+/// Closing the wallet stops the work in the same way.
+pub struct Session<'a> {
+  cell: &'a WalletCell,
+  count: u64,
+  changes: tokio::sync::watch::Receiver<u64>,
+}
+
+impl Session<'_> {
+  /// Run `f` on the wallet under its lock, as [`WalletCell::with`], unless
+  /// the settings changed since the session began.
+  pub fn with<R>(&self, f: impl FnOnce(&mut Wallet) -> Result<R>) -> Result<R> {
+    self.cell.with(|w| {
+      if w.network_count() != self.count {
+        return Err(Error::superseded());
+      }
+      f(w)
+    })
+  }
+
+  /// Run `work` to its end, or drop it as soon as the settings change.
+  pub async fn run<T>(&self, work: impl core::future::Future<Output = Result<T>>) -> Result<T> {
+    let mut changes = self.changes.clone();
+    tokio::select! {
+      biased;
+      // Also when the wallet is closed, which closes the channel.
+      _ = changes.wait_for(|count| *count != self.count) => Err(Error::superseded()),
+      result = work => result,
+    }
+  }
+
+  /// The wallet itself, for what must happen whether or not the settings
+  /// changed (undoing something the session began).
+  pub fn cell(&self) -> &WalletCell {
+    self.cell
+  }
+
+  pub fn weak(&self) -> Weak<WalletCell> {
+    self.cell.weak()
+  }
+
+  pub fn notify_if_changed(&self) {
+    self.cell.notify_if_changed();
+  }
+}
+
 #[derive(Default)]
 struct RefreshCtl {
   running: bool,
@@ -722,6 +869,9 @@ impl WalletCell {
   pub fn track<T>(&self, result: Result<T>) -> Result<T> {
     match &result {
       Ok(_) => self.clear_error(),
+      // Dropped because the settings changed under it: no word on the wallet
+      // as it is now, so the error shown stays as it was.
+      Err(e) if e.kind == ErrorKind::Superseded => {}
       Err(e) => self.set_error(e.message.clone()),
     }
     result
@@ -733,18 +883,37 @@ impl WalletCell {
       if w.mode() != expected {
         return Err(Error::msg("wallet was opened for the other connection mode"));
       }
-      w.endpoint = Some((address.to_owned(), proxy.to_owned(), light));
-      w.drop_connection();
+      let endpoint = Some((address.to_owned(), proxy.to_owned(), light));
+      if w.endpoint == endpoint {
+        // The same settings again: the app reconnects this way after a
+        // failure, every few seconds while a node is unreachable. Only the
+        // connection is made again; work under way is on the route the user
+        // chose and carries on. Stopping it each time could keep a long
+        // catch-up from ever finishing.
+        w.drop_connection();
+      } else {
+        w.endpoint = endpoint;
+        w.supersede();
+      }
       w.connected = false;
       Ok(())
     })
   }
 
+  /// Begin something that uses the network, under the settings as they are
+  /// now.
+  pub fn session(&self) -> Result<Session<'_>> {
+    self.with(|w| {
+      Ok(Session { cell: self, count: w.network_count(), changes: w.network.subscribe() })
+    })
+  }
+
   /// Build the client for the endpoint `init` set; for node mode this is
-  /// monero-daemon-rpc's handshake.
-  async fn connection(&self) -> Result<Connection> {
+  /// monero-daemon-rpc's handshake. Kept for the next call only if the
+  /// settings are still those it was built from.
+  async fn connection(&self, session: &Session<'_>) -> Result<Connection> {
     let (existing, endpoint, ca) =
-      self.with(|w| Ok((w.conn.clone(), w.endpoint.clone(), w.ca_pem.clone())))?;
+      session.with(|w| Ok((w.conn.clone(), w.endpoint.clone(), w.ca_pem.clone())))?;
     if let Some(conn) = existing {
       return Ok(conn);
     }
@@ -755,11 +924,11 @@ impl WalletCell {
     } else {
       let daemon = Daemon::new(http).await?;
       // A node on another network would look like a deep reorganization.
-      let network = self.with(|w| Ok(w.keys.network()))?;
+      let network = session.with(|w| Ok(w.keys.network()))?;
       node::check_network(&daemon, network).await?;
       Connection::Node(daemon)
     };
-    self.with(|w| {
+    session.with(|w| {
       w.conn = Some(conn.clone());
       Ok(())
     })?;
@@ -767,32 +936,48 @@ impl WalletCell {
   }
 
   pub async fn connect(&self) -> Result<()> {
-    let conn = self.connection().await?;
-    match &conn {
-      Connection::Node(daemon) => {
-        let tip = daemon.latest_block_number().await?;
-        self.with(|w| {
-          w.daemon_height = (tip as u64).saturating_add(1);
-          w.connected = true;
-          Ok(())
-        })
-      }
-      Connection::Lws(_) => self.sync_once().await,
+    let session = self.session()?;
+    let light = session
+      .run(async {
+        match self.connection(&session).await? {
+          Connection::Node(daemon) => {
+            let tip = daemon.latest_block_number().await?;
+            session.with(|w| {
+              w.daemon_height = (tip as u64).saturating_add(1);
+              w.connected = true;
+              Ok(false)
+            })
+          }
+          Connection::Lws(_) => Ok(true),
+        }
+      })
+      .await?;
+    if light {
+      self.sync_once().await
+    } else {
+      Ok(())
     }
   }
 
   pub async fn sync_once(&self) -> Result<()> {
     let _one = self.sync_lock.lock().await;
-    let result = async {
-      let conn = self.connection().await?;
-      match &conn {
-        Connection::Node(daemon) => node::sync(self, daemon).await,
-        Connection::Lws(client) => lws_sync::sync(self, client).await,
-      }
+    let session = self.session()?;
+    let result = session
+      .run(async {
+        match self.connection(&session).await? {
+          Connection::Node(daemon) => node::sync(&session, &daemon).await,
+          Connection::Lws(client) => lws_sync::sync(&session, &client).await,
+        }
+      })
+      .await;
+    // A pass the settings changed under (or a pause stopped) says nothing of
+    // the connection there is now: the state and the error shown are left to
+    // the pass that follows.
+    if result.as_ref().is_err_and(|e| e.kind == ErrorKind::Superseded) {
+      return result;
     }
-    .await;
     let ok = result.is_ok();
-    let _ = self.with(|w| {
+    let _ = session.with(|w| {
       w.connected = ok;
       if !ok {
         // A dropped connection is rebuilt (and re-logged-in) next time.
@@ -829,9 +1014,10 @@ impl WalletCell {
     }));
   }
 
-  /// Stop refreshing: the refresh loop, and the light-wallet feed (which the
-  /// next sync opens again). MoneroWallet pauses before it checkpoints, and
-  /// light-wallet mode refreshes with one-shot syncs, not the loop.
+  /// Stop refreshing: the refresh loop, any sync under way, and the
+  /// light-wallet feed, open or still opening (the next sync opens it again).
+  /// MoneroWallet pauses before it checkpoints, and light-wallet mode
+  /// refreshes with one-shot syncs, not the loop.
   pub fn pause_refresh(&self) {
     let mut ctl = self.refresh.lock().unwrap_or_else(|p| p.into_inner());
     ctl.running = false;
@@ -839,8 +1025,10 @@ impl WalletCell {
       task.abort();
     }
     drop(ctl);
+    // The loop is one of the things that sync; a one-shot sync, or a feed it
+    // is still opening, stops here too.
     let _ = self.with(|w| {
-      w.lws_feed = None;
+      w.stop_network_work();
       Ok(())
     });
   }
@@ -850,20 +1038,25 @@ impl WalletCell {
   }
 
   pub async fn fee_rate(&self, priority: u32) -> Result<FeeRate> {
-    match self.connection().await? {
+    let session = self.session()?;
+    session.run(self.fee_rate_in(&session, priority)).await
+  }
+
+  async fn fee_rate_in(&self, session: &Session<'_>, priority: u32) -> Result<FeeRate> {
+    match self.connection(session).await? {
       Connection::Node(daemon) => send::node_fee_rate(&daemon, priority).await,
       Connection::Lws(client) => {
-        let cached = self.with(|w| Ok(w.lws_fees.clone()))?;
+        let cached = session.with(|w| Ok(w.lws_fees.clone()))?;
         let (per_byte, mask, fees) = match cached {
           Some(f) => f,
           None => {
-            let (address, view) = self.with(|w| {
+            let (address, view) = session.with(|w| {
               Ok((w.keys.address(0, 0)?.to_string(), Zeroizing::new(w.keys.secret_view_hex())))
             })?;
             let outs = client.api.unspent_outs(&address, &view).await?;
             let fees = (outs.per_byte_fee, outs.fee_mask, outs.fees);
             // Kept until the next block, which clears it.
-            self.with(|w| {
+            session.with(|w| {
               w.lws_fees = Some(fees.clone());
               Ok(())
             })?;
@@ -887,21 +1080,36 @@ impl WalletCell {
     sweep: bool,
     priority: u32,
   ) -> Result<BuiltTx> {
-    let rate = self.fee_rate(priority).await?;
-    let input = self.with(|w| w.build_input(&destinations, sweep, rate))?;
+    // One session for the whole build: a change of server or proxy partway
+    // stops it, rather than leaving the rest of its requests on the old route.
+    let session = self.session()?;
     let mut new_rings = Vec::new();
-    let built = match self.connection().await? {
-      Connection::Node(daemon) => {
-        let tip = daemon.latest_block_number().await?;
-        send::build(input, Source::Node(&daemon), tip, &mut new_rings).await
-      }
-      Connection::Lws(client) => send::build(input, Source::Lws(&client), 0, &mut new_rings).await,
-    };
+    let built = session
+      .run(async {
+        let rate = self.fee_rate_in(&session, priority).await?;
+        let input = session.with(|w| w.build_input(&destinations, sweep, rate))?;
+        match self.connection(&session).await? {
+          Connection::Node(daemon) => {
+            let tip = daemon.latest_block_number().await?;
+            send::build(input, Source::Node(&daemon), tip, &mut new_rings).await
+          }
+          Connection::Lws(client) => {
+            send::build(input, Source::Lws(&client), 0, &mut new_rings).await
+          }
+        }
+      })
+      .await;
     // Rings the node has seen are kept at once, whether or not the build
     // succeeded, so the next build of the same outputs asks for them again
-    // rather than for new ones.
+    // rather than for new ones. If background mode began meanwhile, they wait
+    // in memory for the main wallet: a ring names the real input, and the
+    // background copy holds none.
     if !new_rings.is_empty() {
       self.with(|w| {
+        if w.background_mode {
+          w.for_main.rings.extend(new_rings);
+          return Ok(());
+        }
         w.data.rings.extend(new_rings);
         // The rings are kept in memory either way; the next save writes them.
         let _ = w.store();
@@ -911,56 +1119,130 @@ impl WalletCell {
     built
   }
 
-  /// Publish, then remember it: its key, its destinations, and the outputs it
-  /// spends (not spendable or counted again while it is pending). Saved at
-  /// once, so a crash cannot lose the transaction key.
+  /// Remember a send, then publish it: its key, its destinations, and the
+  /// outputs it spends (not spendable or counted again while it is pending).
   ///
-  /// Three outcomes, which `MoneroWallet` tells apart by their words: refused
-  /// ("transaction rejected: …"; nothing recorded, nothing sent), never sent
-  /// (the connection could not be made, [`ErrorKind::NotConnected`]: "could
-  /// not connect …"; nothing recorded), and unknown (the request went out but
-  /// no answer came back).
-  /// An unknown one is recorded like a sent one, so its key survives and its
-  /// inputs are not spent twice; if it never shows up, `settle_sent` gives up
-  /// on it and frees them.
+  /// The record is saved in the main wallet file *before* the transaction
+  /// goes out. The broadcast can take as long as the network does, and the
+  /// app may lock the wallet (background mode, which takes the main wallet
+  /// out of memory) or close it meanwhile; neither waits for the send. A
+  /// record kept only for after the broadcast was then written into the
+  /// background copy, transaction key and recipient included, and lost from
+  /// the wallet at unlock, or, with the wallet closed, written nowhere at all.
+  /// Saved first, it is in the main file whatever happens next, and the copy
+  /// gets only what it gets of every send (no key, no recipient).
+  ///
+  /// Four outcomes, which `MoneroWallet` tells apart by their words:
+  /// - sent;
+  /// - refused ("transaction rejected: …"; nothing moved);
+  /// - never sent ([`ErrorKind::NotConnected`], "could not connect …"): no
+  ///   connection could be made, or the wallet was locked or closed, or could
+  ///   not be saved, before anything went out;
+  /// - unknown: the request went out but no answer came back.
+  ///
+  /// A refused or never-sent one is forgotten again. If the wallet is locked
+  /// by then, it is forgotten at unlock; if it is closed, the main file keeps
+  /// it as unknown, and `settle_sent` gives it up and frees its inputs, as it
+  /// does for any send the chain never shows. An unknown one stays recorded,
+  /// so its key survives and its inputs are not spent twice.
+  ///
+  /// Published over the settings as they are when it goes out: a connection
+  /// that a change of server or proxy overtook while it was being made is
+  /// made again. The request itself, once sent, is left to finish.
   pub async fn commit(&self, built: &BuiltTx) -> Result<()> {
-    let unknown = match self.connection().await? {
-      Connection::Node(daemon) => match daemon.publish_transaction(&built.tx).await {
-        Ok(()) => None,
-        Err(PublishTransactionError::TransactionRejected(reason)) => {
-          return Err(Error::msg(format!("transaction rejected: {reason}")));
+    let mut attempts = 0;
+    let conn = loop {
+      let session = self.session().map_err(|e| not_sent(&e.message))?;
+      // Dropped at once if the settings change, so no more of a handshake
+      // goes over the route the user just left.
+      match session.run(self.connection(&session)).await {
+        Err(e) if e.kind == ErrorKind::Superseded && attempts < 3 => attempts += 1,
+        // Still changing: nothing was sent, and it is said in the words for
+        // that ("could not connect"), so it is not read as an unknown outcome.
+        Err(e) if e.kind == ErrorKind::Superseded => return Err(not_sent(&e.message)),
+        conn => break conn?,
+      }
+    };
+    let hash = hex::encode(built.hash);
+    self
+      .with(|w| {
+        if w.background_mode || !w.keys.has_spend() {
+          return Err(Error::msg("the wallet is locked"));
         }
-        Err(PublishTransactionError::InterfaceError(e)) => Some(Error::from(e)),
+        w.record_sent(built);
+        if let Err(e) = w.store() {
+          w.data.sent.remove(&hash);
+          return Err(Error::msg(format!("the send could not be saved first: {}", e.message)));
+        }
+        Ok(())
+      })
+      .map_err(|e| not_sent(&e.message))?;
+
+    let outcome = match conn {
+      Connection::Node(daemon) => match daemon.publish_transaction(&built.tx).await {
+        Ok(()) => Ok(()),
+        Err(PublishTransactionError::TransactionRejected(reason)) => {
+          Err(Error::msg(format!("transaction rejected: {reason}")))
+        }
+        Err(PublishTransactionError::InterfaceError(e)) => Err(unknown(Error::from(e))),
       },
       Connection::Lws(client) => {
         match client.api.submit(&hex::encode(built.tx.serialize())).await {
-          Ok(Submitted::Accepted) => None,
+          Ok(Submitted::Accepted) => Ok(()),
           Ok(Submitted::Rejected(reason)) => {
-            return Err(Error::msg(format!("transaction rejected: {reason}")));
+            Err(Error::msg(format!("transaction rejected: {reason}")))
           }
-          Ok(Submitted::Unknown(reason)) => Some(Error::msg(reason)),
-          Err(e) => Some(Error::from(e)),
+          Ok(Submitted::Unknown(reason)) => Err(unknown(Error::msg(reason))),
+          Err(e) => Err(unknown(Error::from(e))),
         }
       }
     };
-    if let Some(error) = &unknown {
-      if error.kind == ErrorKind::NotConnected {
-        return Err(error.clone());
-      }
+    if outcome.as_ref().is_err_and(|e| !is_unknown(e)) {
+      self.forget_unsent(&hash);
     }
-    self.with(|w| {
-      w.record_sent(built);
-      w.store()
-    })?;
-    match unknown {
-      None => Ok(()),
-      Some(error) => Err(Error::msg(format!(
-        "the broadcast was not confirmed, so the transaction may or may not be in the network: \
-         {}",
-        unconfirmed_detail(&error.message)
-      ))),
-    }
+    outcome
   }
+
+  /// Forget the record of a send that was refused or never went out
+  /// ([`Self::commit`]).
+  fn forget_unsent(&self, hash: &str) {
+    let _ = self.with(|w| {
+      w.data.sent.remove(hash);
+      if w.background_mode {
+        // The main wallet's own record goes when it is back in memory.
+        w.for_main.unsent.push(hash.to_owned());
+      } else {
+        let _ = w.store();
+      }
+      Ok(())
+    });
+  }
+}
+
+/// A send that never went out ([`WalletCell::commit`]), in the words
+/// `MoneroWallet` reads as that ("could not connect"), so that it is neither
+/// taken for a refusal nor for an unknown outcome.
+fn not_sent(reason: &str) -> Error {
+  if reason.starts_with(crate::http::NOT_CONNECTED) {
+    return Error::new(ErrorKind::NotConnected, reason);
+  }
+  Error::new(ErrorKind::NotConnected, format!("{}: {reason}", crate::http::NOT_CONNECTED))
+}
+
+const UNCONFIRMED: &str =
+  "the broadcast was not confirmed, so the transaction may or may not be in the network";
+
+/// The outcome of a broadcast that went out with no answer, or `error`
+/// itself if the request never went out (no connection).
+fn unknown(error: Error) -> Error {
+  if error.kind == ErrorKind::NotConnected {
+    return error;
+  }
+  Error::msg(format!("{UNCONFIRMED}: {}", unconfirmed_detail(&error.message)))
+}
+
+fn is_unknown(error: &Error) -> bool {
+  error.message.starts_with(UNCONFIRMED)
 }
 
 /// The transport's words, without any that `MoneroWallet` reads as a refusal

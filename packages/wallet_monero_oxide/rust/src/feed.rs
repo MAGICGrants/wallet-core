@@ -73,7 +73,7 @@ use crate::{
   keys::AccountKeys,
   lws_sync::{hex32, open_output, MAX_BLOCK_NUMBER},
   state::{ChainTx, OwnedOutput, SpentBy, WalletData},
-  wallet::{Wallet, WalletCell},
+  wallet::{Session, Wallet, WalletCell},
 };
 
 type FeedStream = Stream<FeedSocket>;
@@ -504,8 +504,13 @@ pub enum Opened {
 /// (until [`Feed`] is dropped). Any earlier feed is dropped first.
 ///
 /// The view key goes to the server, as it does with every REST request.
+///
+/// Opening takes as long as the server takes to send the history. A feed
+/// whose opening a pause or a change of server or proxy overtook is not kept
+/// (`cell` refuses it): it would be the old server's, over the old route, and
+/// every later refresh would find it open and ask the new server for nothing.
 pub async fn start(
-  cell: &WalletCell,
+  cell: &Session<'_>,
   api: &monero_patina::Client<Http>,
   rescan_asked: bool,
 ) -> Result<Opened> {
@@ -534,16 +539,24 @@ pub async fn start(
     w.lws_feed = Some(Feed { view, generation, task: None });
     Ok(())
   })?;
-  let task = tokio::spawn(run(cell.weak(), stream, generation));
-  cell.with(|w| {
-    match w.lws_feed.as_mut().filter(|f| f.generation == generation) {
-      Some(feed) => feed.task = Some(Task(task)),
-      // Dropped meanwhile (a pause): so is the stream.
-      None => task.abort(),
+  let mut task = Some(tokio::spawn(run(cell.weak(), stream, generation)));
+  // On the wallet itself, not through the session: whatever happened since,
+  // the reader must end up either with its feed or stopped.
+  let _ = cell.cell().with(|w| {
+    if let Some(feed) = w.lws_feed.as_mut().filter(|f| f.generation == generation) {
+      feed.task = task.take().map(Task);
     }
     Ok(())
-  })?;
-  Ok(Opened::Streaming)
+  });
+  match task {
+    None => Ok(Opened::Streaming),
+    // Dropped meanwhile (a pause, another server, the wallet closed): so is
+    // the stream.
+    Some(task) => {
+      task.abort();
+      Err(Error::superseded())
+    }
+  }
 }
 
 enum Flow {

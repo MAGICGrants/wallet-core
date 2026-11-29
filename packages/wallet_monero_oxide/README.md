@@ -23,7 +23,7 @@ MoneroWallet(backend: const OxideMoneroBackend());
 | `rust/monero-patina/` | monero-patina, a crate of its own: the light-wallet server client (monero-lws), over REST and the `/feed` websocket. Protocol only: no keys, no monero-oxide, and the transport (`Http`, with its websocket) is the caller's. |
 | `rust/src/send.rs` | Coin selection and `SignableTransaction` for both modes. |
 | `rust/src/state.rs` | What a wallet persists; balances. |
-| `rust/src/file.rs` | The encrypted wallet file (Argon2id + XChaCha20-Poly1305). |
+| `rust/src/file.rs` | The encrypted wallet file (Argon2id + XChaCha20-Poly1305), and the lock an open wallet holds on it. |
 | `rust/src/background.rs` | Background sync: the view-only copy, and merging it back. |
 | `rust/src/notify.rs` | Change notices to the app: a wallet whose visible state changed posts its handle to a Dart `ReceivePort` (`moxw_set_notify_port`). |
 | `rust/src/http.rs` | One HTTP client (Tor SOCKS, the app's CA bundle, response caps) for daemon and server, and the feed's websocket upgrade. |
@@ -71,6 +71,29 @@ to keep monero-oxide's own rules wherever they apply:
   counts them against its own. A node behind the wallet, or none yet, would
   otherwise show every output as locked. Building a send still uses the
   node's height, since a node cannot take a spend of outputs above its tip.
+- **A new wallet's start.** A new wallet has no restore height until its
+  first sync. That sync starts where the chain was when the wallet was made,
+  not at the tip it finds: the time is kept in the wallet file, and the start
+  is counted back from the tip (one block per two minutes since, half as many
+  again, and ten). An address handed out and paid before the node could first
+  be reached (no connection, Tor still starting, a wallet made offline) is
+  then found. wallet2 fixes a generated wallet's start when it is made; no
+  node is known yet at that moment here, so the clock stands in. Only the
+  difference between two readings of it is used.
+- **A change of server or proxy stops what is under way.** `init` (another
+  node or light-wallet server, a proxy such as Tor's turned on or off),
+  another CA bundle, and `pauseRefresh` each end every piece of network work
+  begun before them: a catch-up downloading, a connection or a feed still
+  being opened, a fee or decoy request. Each holds its own copy of the old
+  client, so forgetting the wallet's is not enough. The work is dropped at
+  the request it is waiting on, and anything that slips past that can no
+  longer change the wallet (`Session` in `rust/src/wallet.rs`), so no
+  connection, login or feed for the old settings is put back afterwards. A
+  send is published over the settings in force when it goes out. Closing the
+  wallet stops the same work. A cached light-wallet fee is the old server's
+  and is dropped too. `init` with the settings unchanged (the app reconnecting
+  after a failure) and the same CA bundle again only remake the connection, as
+  before, and leave work under way running.
 - **Burning bug.** Every output key is checked against those already seen
   (the `Scanner` documentation's MUST); a repeat is kept as burnt and never
   counted or spent. A burnt repeat shares the key image of the output it
@@ -104,11 +127,34 @@ to keep monero-oxide's own rules wherever they apply:
   counted, and the history marks it failed. It is pending again if it
   reappears. Node mode asks for the pool's transaction hashes (all of them)
   while a send is unmined, and at every sync at the tip (pool payments,
-  below); a light-wallet server lists pool transactions itself. A broadcast whose answer was lost is recorded as sent, so its key
-  survives and its inputs are not spent twice; one refused, or never sent
-  because the connection could not be made, is not.
+  below); a light-wallet server lists pool transactions itself.
+- **A send is saved before it goes out.** Its record (transaction key,
+  destinations, the inputs it spends) is written to the main wallet file
+  before the transaction is broadcast, so a lock (background mode) or a close
+  that arrives while the broadcast is in flight neither loses it nor waits for
+  it. A broadcast whose answer was lost stays recorded as sent, so its key
+  survives and its inputs are not spent twice. One refused, or never sent
+  (no connection, or the wallet already locked or closed, or not saveable),
+  is forgotten again: at once, at unlock if the wallet locked meanwhile, or,
+  if it closed meanwhile, by the rule above, which gives it up as failed. A
+  close during a broadcast leaves the transaction's handle in place until the
+  broadcast ends, so the app still learns how it ended; the transaction and
+  its key are dropped then. A transaction whose build ends after its wallet
+  closed is not kept.
 - **Bounded responses.** The transport enforces monero-daemon-rpc's response
   size limits (and its own for the light-wallet server) before buffering.
+- **One holder per wallet file.** An open wallet holds a lock on
+  `<file>.lock`, as wallet2 locks its keys file, and a second copy of the app
+  is refused the wallet ("already open in another copy of the app") instead
+  of each saving its whole state over the other's. The lock is on a file of
+  its own because every save replaces the wallet file. Inside one process a
+  second open takes the wallet over, closing the earlier handle unsaved:
+  Android can destroy the app's isolate with its wallet open while the
+  process lives on. The background copy has its own lock, for the unattended
+  run that opens it, and the main wallet beside it saves the copy through a
+  temporary file of its own name (`.oxide-tmp-main`), so the copy's two
+  writers never share one. Where a file system has no locks, the wallet opens
+  without one.
 - **Downloads side by side (node mode).** Released monerod (up to v0.18.5.4)
   sends no prunable hashes in pruned `get_blocks.bin` answers, so
   monero-interface cannot check those transactions. It fetches each block again
@@ -202,7 +248,9 @@ the transport (Tor, the CA bundle, size caps, timeouts) in `rust/src/http.rs`.
 - The server cannot compute key images, so it reports every possible spend. A
   spend is counted only when the key image we compute matches.
 - Login and rescan requests carry a subaddress lookahead (account 0, the
-  highest subaddress handed out plus 50), as lwsf's do: monero-lws scans a
+  highest subaddress handed out plus 200, node mode's and wallet2's). lwsf's
+  carried 200 subaddresses too, for 50 accounts; this wallet has one account,
+  so it asks for one. monero-lws scans a
   subaddress registered later only from then on, so one already in use must be
   covered when the account is created or rescanned. A server that refuses the
   lookahead (monero-lws answers 409 when it is above its subaddress limit)
@@ -271,7 +319,8 @@ connection lasts.
   an `error`, as below.
 - **Errors end the stream, and the client connects again**, as the protocol
   asks: the next refresh opens a new stream with a fresh history. So do 15
-  minutes without a message. `pauseRefresh` and closing the wallet close it.
+  minutes without a message. `pauseRefresh` and closing the wallet close it,
+  and a change of server or proxy does; one still opening is stopped too.
   monero-lws `develop` up to `bd6256d` sent every warning as
   `error: expect<T> was given an error value of zero` (code 0); fixed by
   [vtnerd/monero-lws#320](https://github.com/vtnerd/monero-lws/pull/320).
@@ -322,7 +371,11 @@ see *Light-wallet unattended runs* below):
   with the cache password, scans with the view key, and saves it.
 - App Lock's in-process background mode (`startBackgroundSync`) saves the
   wallet, then turns it into that copy in memory: spend key, seed and the main
-  file's key are dropped, and scanning carries on into the copy.
+  file's key are dropped, and scanning carries on into the copy. It does not
+  wait for a send in flight (whose record is already in the main file), and
+  what a send or a build in flight still has to change in the main wallet
+  (rings it asked for, a refused send to forget) is held in memory, never in
+  the copy, until `stopBackgroundSync`.
   `stopBackgroundSync` checks the password against the main file, reloads it
   and merges.
 - **Merging, without a rescan.** The copy keeps the key images of outputs the
