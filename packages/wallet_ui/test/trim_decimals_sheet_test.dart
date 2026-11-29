@@ -78,15 +78,34 @@ void main() {
     });
   });
 
-  testWidgets('tapping a level applies and saves it at once', (tester) async {
+  testWidgets('a tapped level applies only once saved', (tester) async {
     final fiatRate = await open(tester);
     expect(fiatRate.trimDecimals, TrimDecimals.belowOne);
 
     await tester.tap(find.text(r'Below $0.10'));
     await tester.pumpAndSettle();
+    expect(fiatRate.trimDecimals, TrimDecimals.belowOne);
+    expect(await SharedPreferencesService.get<String>(SettingsKeys.trimDecimals), isNull);
 
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Trim Decimals'), findsNothing);
     expect(fiatRate.trimDecimals, TrimDecimals.belowTen);
     expect(await SharedPreferencesService.get<String>(SettingsKeys.trimDecimals), '10');
+  });
+
+  testWidgets('Cancel leaves the level as it was', (tester) async {
+    final fiatRate = await open(tester);
+
+    await tester.tap(find.text('Off'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Trim Decimals'), findsNothing);
+    expect(fiatRate.trimDecimals, TrimDecimals.belowOne);
+    expect(await SharedPreferencesService.get<String>(SettingsKeys.trimDecimals), isNull);
   });
 
   test('the row value names the level in the display currency', () {

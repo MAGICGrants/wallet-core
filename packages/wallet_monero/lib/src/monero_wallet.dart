@@ -2727,10 +2727,11 @@ class MoneroWallet extends CryptoWallet {
 
   /// The address index [getReceiveAddress] should hand out, or null.
   ///
-  /// When the server could not provision the next index, fall back one; that is
-  /// the highest index it *did* accept, so it is the newest address the server
-  /// will actually scan. Handing out an unprovisioned subaddress means the
-  /// payment arrives and the light-wallet server never reports it.
+  /// When the server could not provision the next index, fall back one:
+  /// normally the highest index known to have received, which the server
+  /// already scans, and which the receive screen then says is a used address. Handing out an
+  /// unprovisioned subaddress means the payment arrives and the light-wallet
+  /// server never reports it.
   int? get _effectiveSubaddressIndex {
     final index = _unusedSubaddressIndex;
     if (index == null) return null;
@@ -2772,28 +2773,33 @@ class MoneroWallet extends CryptoWallet {
     }
   }
 
-  /// Finds the lowest subaddress index nothing has been received on, and asks
-  /// the server to provision it.
+  /// Picks the subaddress the receive screen shows, and asks the server to
+  /// provision it: the one after the highest index of account 0 known to have
+  /// received, or 1 when none has (index 0 is the primary address).
   ///
-  /// "Used" means it appears in the transaction history. Handing out a fresh
-  /// index per payment is the whole point of subaddresses; reusing one links the
-  /// two payments to each other for the sender.
+  /// Handing out a fresh index per payment is the whole point of subaddresses;
+  /// reusing one links the two payments to each other for the sender. So the
+  /// index goes one past the highest used, never back into a gap below it: a
+  /// gap is not known to be unused, only not yet paid (it may have been handed
+  /// out, by this copy of the wallet or another), and stopping in one let a
+  /// wallet whose index pointed past its gaps keep showing an address after it
+  /// was paid. "Known to have received" is the transaction history; a spend
+  /// from a subaddress names its index too, and it received first.
   Future<void> loadUnusedSubaddressIndex() async {
-    final usedIndexes = <int>{};
+    var highestUsed = 0;
     for (final tx in readTxHistory()) {
-      if (tx.accountIndex == 0) usedIndexes.addAll(tx.subaddrIndexList);
+      if (tx.accountIndex != 0) continue;
+      for (final index in tx.subaddrIndexList) {
+        if (index > highestUsed) highestUsed = index;
+      }
     }
+    var nextSubaddrIndex = highestUsed + 1;
 
-    var nextSubaddrIndex = 1;
-    while (usedIndexes.contains(nextSubaddrIndex)) {
-      nextSubaddrIndex++;
-    }
-
-    // The lowest-unused index only ever moves forward: a subaddress that has
-    // received a payment stays used. Never regress it. The index pref is shared
-    // across LWS and node, so right after an LWS→node switch the node's
-    // not-yet-synced (empty) history would otherwise reset it to 1 and hand out
-    // an already-used address until the next restart.
+    // The index only ever moves forward: the history can be incomplete, and a
+    // subaddress already shown may have been handed out. Never regress it. The
+    // index pref is shared across LWS and node, so right after an LWS→node
+    // switch the node's not-yet-synced (empty) history would otherwise reset
+    // it to 1 and hand out an already-used address until the next restart.
     final current = _unusedSubaddressIndex;
     if (current != null && current > nextSubaddrIndex) {
       nextSubaddrIndex = current;
