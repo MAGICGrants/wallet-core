@@ -371,7 +371,6 @@
   "trimDecimalsEveryDigit": "Todos os dígitos",
   "trimDecimalsWaiting": "Começa quando os preços carregarem",
   "trimDecimalsPreviewSection": "Nesta Configuração",
-  "trimDecimalsRateNote": "Com 1 {coin} ≈ {price}. Os dígitos acompanham o preço.",
   "trimDecimalsEachCoinNote": "Cada moeda é reduzida conforme seu próprio preço.",
   "trimDecimalsLoadingNote": "Os preços ainda estão carregando. Até lá, os valores usam os dígitos salvos do último preço, ou mostram todos os dígitos."
 }

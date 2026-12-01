@@ -12,6 +12,7 @@ import 'package:wallet_infra/wallet_infra.dart'
 import 'package:wallet_ui/wallet_ui.dart';
 
 import '../l10n/fhse_localizations.dart';
+import 'lock_time_sheet.dart';
 import 'security_key_flow.dart' show securityKeyErrorMessage;
 import 'security_keys_app.dart';
 
@@ -253,70 +254,13 @@ class _AppLockTileState extends State<AppLockTile> {
     final i18n = FhseLocalizations.of(context);
     final current = _minutes ?? await AppLockPreferences.minutes();
     if (!mounted) return;
-    final picked = await showBrandSheet<int>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(22, 10, 22, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const SheetHandle(),
-              Row(
-                children: [
-                  SheetIcon(
-                    icon: Icons.lock_clock_outlined,
-                    bg: BrandColors.surfaceAccent,
-                    color: BrandColors.primaryDeep,
-                  ),
-                  const SizedBox(width: 11),
-                  Expanded(child: _sheetTitle(i18n.appLockLabel)),
-                ],
-              ),
-              const SizedBox(height: 7),
-              // Its own node, so the sheet's heading stays the title alone.
-              Semantics(
-                container: true,
-                child: Text(
-                  _description(i18n),
-                  style: BrandText.bodyMuted.copyWith(fontSize: 13, height: 1.5),
-                ),
-              ),
-              const SizedBox(height: BrandSpacing.lg),
-              SettingsGroup(
-                tiles: [
-                  for (final minutes in AppLockPreferences.minuteOptions)
-                    // One radio button per time, the current one checked.
-                    Semantics(
-                      container: true,
-                      checked: minutes == current,
-                      inMutuallyExclusiveGroup: true,
-                      child: InkWell(
-                        onTap: () => Navigator.pop(sheetContext, minutes),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 14),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  appLockLabel(i18n, minutes),
-                                  style: BrandText.listTitle,
-                                ),
-                              ),
-                              RadioDot(selected: minutes == current),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
+    final picked = await showLockTimeSheet(
+      context,
+      title: i18n.appLockLabel,
+      description: _description(i18n),
+      options: AppLockPreferences.minuteOptions,
+      current: current,
+      label: (minutes) => appLockLabel(i18n, minutes),
     );
     if (picked == null || picked == current || !mounted) return;
     if (picked > current) {

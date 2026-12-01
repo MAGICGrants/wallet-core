@@ -1892,7 +1892,7 @@ abstract class WalletUiLocalizations {
   /// No description provided for @verifySeedSubtitle.
   ///
   /// In en, this message translates to:
-  /// **'Input words {first}, {second} and {third} of your recovery phrase below.'**
+  /// **'Input words {first}, {second}, and {third} of your recovery phrase below.'**
   String verifySeedSubtitle(int first, int second, int third);
 
   /// No description provided for @verifySeedButton.
@@ -2288,7 +2288,7 @@ abstract class WalletUiLocalizations {
   /// Intro under the Trim Decimals sheet title. Sentence case.
   ///
   /// In en, this message translates to:
-  /// **'Hide the last digits of coin amounts when they are worth less than this. Send, confirm and transaction details always show every digit.'**
+  /// **'Hide the last digits of coin amounts when they are worth less than this. Send, confirm, and transaction details always show every digit.'**
   String get trimDecimalsSheetSubtitle;
 
   /// Trim Decimals choice that hides nothing, and the row's value when chosen. Title Case.
@@ -2320,12 +2320,6 @@ abstract class WalletUiLocalizations {
   /// In en, this message translates to:
   /// **'At This Setting'**
   String get trimDecimalsPreviewSection;
-
-  /// Note under the Trim Decimals choices in a one-coin app. Sentence case.
-  ///
-  /// In en, this message translates to:
-  /// **'At 1 {coin} ≈ {price}. Digits follow the price.'**
-  String trimDecimalsRateNote(String coin, String price);
 
   /// Note under the Trim Decimals choices when several coins are priced. Sentence case.
   ///

@@ -189,7 +189,7 @@ void main() {
       expect(wallet.unusedSubaddressIndex, 1);
     });
 
-    test('skips indices the history has already received on', () async {
+    test('goes one past the highest index received on, never into a gap', () async {
       backend.transactions = [
         _received(hash: 'a', index: 1),
         _received(hash: 'b', index: 2),
@@ -199,8 +199,104 @@ void main() {
       await wallet.refreshTxHistory();
       await wallet.loadUnusedSubaddressIndex();
 
-      // 1 and 2 are used, so the first gap is 3; reusing one would link the two
-      // payments to each other for whoever sent them.
+      // 3 was never paid, but that does not make it unused: it may have been
+      // handed out. Only the index after the highest used is known to be new.
+      expect(wallet.unusedSubaddressIndex, 5);
+    });
+
+    test('a restored wallet with gaps starts after the highest used, not at 1', () async {
+      // Nothing saved yet, as on a fresh restore: the history alone decides.
+      backend.transactions = [_received(hash: 'a', index: 3)];
+      await openWallet(type: 'node');
+      await wallet.refreshTxHistory();
+      await wallet.loadUnusedSubaddressIndex();
+
+      expect(wallet.unusedSubaddressIndex, 4);
+    });
+
+    for (final type in ['node', 'lws']) {
+      test('a payment on the index shown moves it on, with unused ones below ($type)', () async {
+        // A wallet left on index 3 with 1 and 2 never used: the state a wallet
+        // created after deleting another was left in, before the deleted
+        // wallet's history stopped carrying over. 3 is then paid.
+        await openWallet(type: type);
+        await wallet.setServerSupportsSubaddresses(true);
+        await wallet.setUnusedSubaddressIndex(3, isSupported: true);
+        expect(wallet.unusedSubaddress?.index, 3);
+
+        backend.transactions = [_received(hash: 'paid-3', index: 3)];
+        await wallet.refreshTxHistory();
+        await wallet.loadUnusedSubaddressIndex();
+
+        expect(wallet.unusedSubaddressIndex, 4);
+        expect(wallet.unusedSubaddress?.index, 4);
+      });
+    }
+
+    test('a history read that did not grow still moves a stale index on', () async {
+      // An upgraded wallet: the history saved last run already lists two
+      // payments on 3, and the saved index is still 3. Reading the same two
+      // again is no growth, but the index must still move past them.
+      await openWallet();
+      await wallet.setServerSupportsSubaddresses(true);
+      backend.transactions = [
+        _received(hash: 'paid-3a', index: 3),
+        _received(hash: 'paid-3b', index: 3, timestamp: 1700000100),
+      ];
+      await wallet.loadTxHistory();
+      await wallet.setUnusedSubaddressIndex(3, isSupported: true);
+      expect(wallet.txHistory, hasLength(2));
+
+      await wallet.loadTxHistory();
+
+      expect(wallet.unusedSubaddressIndex, 4);
+      expect(wallet.unusedSubaddress?.index, 4);
+    });
+
+    test('the saved history counts while the server has not answered', () async {
+      // At startup the light-wallet server may not have answered yet, so the
+      // wallet's own read is empty; the history saved last run still says 3
+      // was paid.
+      await openWallet();
+      await wallet.setServerSupportsSubaddresses(true);
+      backend.transactions = [_received(hash: 'paid-3', index: 3)];
+      await wallet.loadTxHistory();
+      await wallet.setUnusedSubaddressIndex(3, isSupported: true);
+
+      backend.transactions = [];
+      await wallet.load();
+
+      expect(wallet.txHistory, hasLength(1), reason: 'an empty read keeps the saved list');
+      expect(wallet.unusedSubaddressIndex, 4);
+    });
+
+    test('a failed probe is tried again on the next history read', () async {
+      await openWallet();
+      await wallet.setServerSupportsSubaddresses(true);
+      await wallet.setUnusedSubaddressIndex(3, isSupported: true);
+      backend.transactions = [_received(hash: 'paid-3', index: 3)];
+
+      // Tor not up yet, say: the probe for 4 cannot be sent.
+      wallet.postJson = (url, body) async => throw const SocketException('not yet');
+      await wallet.loadTxHistory();
+      expect(wallet.unusedSubaddressIndex, 3);
+
+      wallet.postJson = (url, body) async {
+        posts.add((url: url, body: body));
+        return 200;
+      };
+      await wallet.loadTxHistory();
+
+      expect(wallet.unusedSubaddressIndex, 4);
+      expect(posts, hasLength(1));
+    });
+
+    test('an outgoing spend from a subaddress counts it as used', () async {
+      backend.transactions = [_received(hash: 'spend', index: 2, direction: txDirectionOutgoing)];
+      await openWallet(type: 'node');
+      await wallet.refreshTxHistory();
+      await wallet.loadUnusedSubaddressIndex();
+
       expect(wallet.unusedSubaddressIndex, 3);
     });
 
@@ -278,8 +374,7 @@ void main() {
 
       // Someone pays into index 1; the wallet must stop handing it out.
       backend.transactions = [_received(hash: 'a', index: 1)];
-      await wallet.refreshTxHistory();
-      await wallet.onTxHistoryGrew();
+      await wallet.loadTxHistory();
 
       expect(wallet.unusedSubaddressIndex, 2);
     });

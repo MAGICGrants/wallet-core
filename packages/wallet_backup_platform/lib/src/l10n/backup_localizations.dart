@@ -109,7 +109,7 @@ abstract class BackupLocalizations {
   /// No description provided for @backupSeedWarning.
   ///
   /// In en, this message translates to:
-  /// **'This backs up additional data not stored on the blockchain, like certain transaction data, your address book and your address labels.'**
+  /// **'This backs up additional data not stored on the blockchain, like certain transaction data, your address book, and your address labels.'**
   String get backupSeedWarning;
 
   /// No description provided for @backupSecurityNote.
@@ -193,7 +193,7 @@ abstract class BackupLocalizations {
   /// No description provided for @backupSummary.
   ///
   /// In en, this message translates to:
-  /// **'{payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}} and {labels, plural, =1{1 address label} other{{labels} address labels}} backed up'**
+  /// **'{payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}}, and {labels, plural, =1{1 address label} other{{labels} address labels}} backed up'**
   String backupSummary(int payments, int contacts, int labels);
 
   /// No description provided for @backupLastChecked.
@@ -451,7 +451,7 @@ abstract class BackupLocalizations {
   /// No description provided for @backupRestoreFound.
   ///
   /// In en, this message translates to:
-  /// **'Restored {payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}} and {labels, plural, =1{1 address label} other{{labels} address labels}} from your backup'**
+  /// **'Restored {payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}}, and {labels, plural, =1{1 address label} other{{labels} address labels}} from your backup'**
   String backupRestoreFound(int payments, int contacts, int labels);
 
   /// No description provided for @backupEnable.

@@ -18,7 +18,7 @@ class BackupLocalizationsEn extends BackupLocalizations {
 
   @override
   String get backupSeedWarning =>
-      'This backs up additional data not stored on the blockchain, like certain transaction data, your address book and your address labels.';
+      'This backs up additional data not stored on the blockchain, like certain transaction data, your address book, and your address labels.';
 
   @override
   String get backupSecurityNote =>
@@ -85,7 +85,7 @@ class BackupLocalizationsEn extends BackupLocalizations {
       other: '$labels address labels',
       one: '1 address label',
     );
-    return '$_temp0, $_temp1 and $_temp2 backed up';
+    return '$_temp0, $_temp1, and $_temp2 backed up';
   }
 
   @override
@@ -307,7 +307,7 @@ class BackupLocalizationsEn extends BackupLocalizations {
       other: '$labels address labels',
       one: '1 address label',
     );
-    return 'Restored $_temp0, $_temp1 and $_temp2 from your backup';
+    return 'Restored $_temp0, $_temp1, and $_temp2 from your backup';
   }
 
   @override

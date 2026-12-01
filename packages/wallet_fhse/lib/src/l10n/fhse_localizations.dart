@@ -990,7 +990,7 @@ abstract class FhseLocalizations {
   /// No description provided for @appLockDescriptionPhone.
   ///
   /// In en, this message translates to:
-  /// **'How long {appName} can be in the background before it asks for your face, fingerprint or passcode again.'**
+  /// **'How long {appName} can be in the background before it asks for your face, fingerprint, or passcode again.'**
   String appLockDescriptionPhone(String appName);
 
   /// No description provided for @appLockDescriptionMac.
