@@ -2175,6 +2175,7 @@ class MoneroWallet extends CryptoWallet {
     await refreshTxHistory();
     await _loadKeptPayments();
     await super.loadTxHistory(persistCount: persistCount);
+    if (_wallet != null && _viewOnlyLws == null) await loadUnusedSubaddressIndex();
   }
 
   // ----- Payment details kept from an imported backup file -----
@@ -2785,9 +2786,13 @@ class MoneroWallet extends CryptoWallet {
   /// wallet whose index pointed past its gaps keep showing an address after it
   /// was paid. "Known to have received" is the transaction history; a spend
   /// from a subaddress names its index too, and it received first.
+  ///
+  /// Both histories count: the one last read from the wallet, and [txHistory],
+  /// the one shown. At startup the second is the list saved last run, and the
+  /// first is empty until a light-wallet server answers.
   Future<void> loadUnusedSubaddressIndex() async {
     var highestUsed = 0;
-    for (final tx in readTxHistory()) {
+    for (final tx in [...txHistory, ...readTxHistory()]) {
       if (tx.accountIndex != 0) continue;
       for (final index in tx.subaddrIndexList) {
         if (index > highestUsed) highestUsed = index;
@@ -2979,11 +2984,5 @@ class MoneroWallet extends CryptoWallet {
     // a subaddress rather than leaving getUnusedSubaddress null.
     await _refreshSubaddressCache();
     notifyListeners();
-  }
-
-  /// A new transaction may have consumed the index we were handing out.
-  @override
-  Future<void> onTxHistoryGrew() async {
-    await loadUnusedSubaddressIndex();
   }
 }

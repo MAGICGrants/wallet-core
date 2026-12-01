@@ -233,6 +233,64 @@ void main() {
       });
     }
 
+    test('a history read that did not grow still moves a stale index on', () async {
+      // An upgraded wallet: the history saved last run already lists two
+      // payments on 3, and the saved index is still 3. Reading the same two
+      // again is no growth, but the index must still move past them.
+      await openWallet();
+      await wallet.setServerSupportsSubaddresses(true);
+      backend.transactions = [
+        _received(hash: 'paid-3a', index: 3),
+        _received(hash: 'paid-3b', index: 3, timestamp: 1700000100),
+      ];
+      await wallet.loadTxHistory();
+      await wallet.setUnusedSubaddressIndex(3, isSupported: true);
+      expect(wallet.txHistory, hasLength(2));
+
+      await wallet.loadTxHistory();
+
+      expect(wallet.unusedSubaddressIndex, 4);
+      expect(wallet.unusedSubaddress?.index, 4);
+    });
+
+    test('the saved history counts while the server has not answered', () async {
+      // At startup the light-wallet server may not have answered yet, so the
+      // wallet's own read is empty; the history saved last run still says 3
+      // was paid.
+      await openWallet();
+      await wallet.setServerSupportsSubaddresses(true);
+      backend.transactions = [_received(hash: 'paid-3', index: 3)];
+      await wallet.loadTxHistory();
+      await wallet.setUnusedSubaddressIndex(3, isSupported: true);
+
+      backend.transactions = [];
+      await wallet.load();
+
+      expect(wallet.txHistory, hasLength(1), reason: 'an empty read keeps the saved list');
+      expect(wallet.unusedSubaddressIndex, 4);
+    });
+
+    test('a failed probe is tried again on the next history read', () async {
+      await openWallet();
+      await wallet.setServerSupportsSubaddresses(true);
+      await wallet.setUnusedSubaddressIndex(3, isSupported: true);
+      backend.transactions = [_received(hash: 'paid-3', index: 3)];
+
+      // Tor not up yet, say: the probe for 4 cannot be sent.
+      wallet.postJson = (url, body) async => throw const SocketException('not yet');
+      await wallet.loadTxHistory();
+      expect(wallet.unusedSubaddressIndex, 3);
+
+      wallet.postJson = (url, body) async {
+        posts.add((url: url, body: body));
+        return 200;
+      };
+      await wallet.loadTxHistory();
+
+      expect(wallet.unusedSubaddressIndex, 4);
+      expect(posts, hasLength(1));
+    });
+
     test('an outgoing spend from a subaddress counts it as used', () async {
       backend.transactions = [_received(hash: 'spend', index: 2, direction: txDirectionOutgoing)];
       await openWallet(type: 'node');
@@ -316,8 +374,7 @@ void main() {
 
       // Someone pays into index 1; the wallet must stop handing it out.
       backend.transactions = [_received(hash: 'a', index: 1)];
-      await wallet.refreshTxHistory();
-      await wallet.onTxHistoryGrew();
+      await wallet.loadTxHistory();
 
       expect(wallet.unusedSubaddressIndex, 2);
     });
