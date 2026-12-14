@@ -1,6 +1,6 @@
 # Strings
 
-The rules for user-facing text in Skylight, Spice and the wallet-core screens they share. The same
+The rules for user-facing text in Skylight, Spice, and the wallet-core screens they share. The same
 rules are in each app's design system (the Voice section).
 
 ## Where a string lives
@@ -20,20 +20,20 @@ What the text does decides its case, whichever app or package it is in.
 
 **Title Case**, for text that names something:
 
-- screen, sheet, dialog and step titles, questions included ("Use Only One Key?")
+- screen, sheet, dialog, and step titles, questions included ("Use Only One Key?")
 - row titles in settings and lists, action rows included ("Remove a Key", "Turn Off Security Keys")
-- buttons, links and tooltips ("Add a Security Key", "Copy Address", "Set Up")
-- choice titles, tabs, segmented options and filter options ("Built-in Tor", "Primary Address",
+- buttons, links, and tooltips ("Add a Security Key", "Copy Address", "Set Up")
+- choice titles, tabs, segmented options, and filter options ("Built-in Tor", "Primary Address",
   "Any Address")
 - field labels and section labels ("Wallet Password", "Security and Privacy"; section labels show
   upper-cased)
 
 **Sentence case**, for text that says something:
 
-- descriptions, subtitles and intro paragraphs
+- descriptions, subtitles, and intro paragraphs
 - choice descriptions and row subtitles ("Bundled with Spice Wallet · recommended")
 - empty states ("No contacts yet"), status lines ("Connection works", "Checking PIN…"), toasts,
-  errors and warnings
+  errors, and warnings
 - input hints, checkbox labels, and the reason the system unlock prompt gives
 
 **Title Case style.** Capitalize every word except *a, an, the, and, but, or, nor* and prepositions
@@ -42,10 +42,18 @@ or last or belongs to a phrasal verb ("Set Up", "Turn On", "Back Up"). Each part
 follows the same rule ("Clearnet-Only", "Built-in"). Names keep their own casing everywhere: Tor,
 OpenAlias, InviZible, iCloud, BIP39, PIN.
 
-**Punctuation.** Titles, labels and buttons take no final period; questions keep their "?". A
+**Punctuation.** Titles, labels, and buttons take no final period; questions keep their "?". A
 fragment, such as a choice description or a row subtitle, takes no period; full sentences do.
 
-**Portuguese** follows the same kinds. Its Title Case keeps articles, prepositions and conjunctions
+**Lists.** In English, a list of three or more takes a comma before its last "and" or "or" (the
+serial, or Oxford, comma): "your face, fingerprint, or passcode", "Send, confirm, and transaction
+details". wallet_ui's `serial_comma_test.dart` checks every English ARB file in wallet-core, and
+each app's `test/strings_test.dart` checks its own; both use `arbSerialCommaMisses` from
+`package:wallet_ui/testing.dart`. A comma that starts a clause can look like a list to the check
+("on this PC, restart the PC and try again"); the test allows it by its exact words. Portuguese
+puts no comma before *e* or *ou*.
+
+**Portuguese** follows the same kinds. Its Title Case keeps articles, prepositions, and conjunctions
 lowercase wherever they fall (*a, o, um, de, da, do, em, na, no, para, por, com, e, ou*), and
 capitalizes possessives: "Restaurar Carteira Existente", "Escanear a Partir de", "Proteja Sua
 Carteira".

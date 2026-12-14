@@ -8,6 +8,7 @@ import '../wallet_key_tree.dart';
 import '../l10n/fhse_localizations.dart';
 import 'app_lock.dart' show confirmOwnerToLockLater;
 import 'hmac_parity_screen.dart';
+import 'lock_time_sheet.dart';
 import 'platform_copy.dart';
 import 'security_key_flow.dart';
 import 'security_key_setup_screen.dart';
@@ -30,9 +31,10 @@ String fullLockLabel(FhseLocalizations i18n, int minutes) =>
         );
 }
 
-/// Shows the [SecurityKeysPreferences.fullLockMinuteOptions], saves the one
-/// picked and returns it; null when dismissed. A longer time is saved only
-/// once [confirmLater], when given, passes ([confirmOwnerToLockLater]).
+/// Asks for one of the [SecurityKeysPreferences.fullLockMinuteOptions]
+/// ([showLockTimeSheet]), stores the time saved there and returns it; null when
+/// cancelled or left as it was. A longer time is stored only once
+/// [confirmLater], when given, passes ([confirmOwnerToLockLater]).
 Future<int?> pickFullLockMinutes(
   BuildContext context, {
   required String title,
@@ -42,75 +44,15 @@ Future<int?> pickFullLockMinutes(
   final current = await SecurityKeysPreferences.fullLockMinutes();
   if (!context.mounted) return null;
   final i18n = FhseLocalizations.of(context);
-  final picked = await showBrandSheet<int>(
-    context: context,
-    builder: (sheetContext) => SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(22, 10, 22, 16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const SheetHandle(),
-            Row(
-              children: [
-                SheetIcon(
-                  icon: Icons.lock_clock_outlined,
-                  bg: BrandColors.surfaceAccent,
-                  color: BrandColors.primaryDeep,
-                ),
-                const SizedBox(width: 11),
-                Expanded(
-                  child: Semantics(
-                    header: true,
-                    namesRoute: true,
-                    child: Text(title, style: BrandText.sheetTitle),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 7),
-            // Its own node, so the sheet's heading stays the title alone.
-            Semantics(
-              container: true,
-              child: Text(
-                description,
-                style: BrandText.bodyMuted.copyWith(fontSize: 13, height: 1.5),
-              ),
-            ),
-            const SizedBox(height: BrandSpacing.lg),
-            SettingsGroup(
-              tiles: [
-                for (final minutes in SecurityKeysPreferences.fullLockMinuteOptions)
-                  // One radio button per time, the current one checked.
-                  Semantics(
-                    container: true,
-                    checked: minutes == current,
-                    inMutuallyExclusiveGroup: true,
-                    child: InkWell(
-                      onTap: () => Navigator.pop(sheetContext, minutes),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 14),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(fullLockLabel(i18n, minutes), style: BrandText.listTitle),
-                            ),
-                            RadioDot(selected: minutes == current),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    ),
+  final picked = await showLockTimeSheet(
+    context,
+    title: title,
+    description: description,
+    options: SecurityKeysPreferences.fullLockMinuteOptions,
+    current: current,
+    label: (minutes) => fullLockLabel(i18n, minutes),
   );
-  if (picked == null) return null;
+  if (picked == null || picked == current) return null;
   if (picked > current && confirmLater != null) {
     if (!context.mounted || !await confirmLater(context)) return null;
   }

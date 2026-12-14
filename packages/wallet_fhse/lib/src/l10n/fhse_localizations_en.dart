@@ -559,7 +559,7 @@ class FhseLocalizationsEn extends FhseLocalizations {
 
   @override
   String appLockDescriptionPhone(String appName) {
-    return 'How long $appName can be in the background before it asks for your face, fingerprint or passcode again.';
+    return 'How long $appName can be in the background before it asks for your face, fingerprint, or passcode again.';
   }
 
   @override
