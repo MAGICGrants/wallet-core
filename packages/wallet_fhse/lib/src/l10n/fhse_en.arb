@@ -295,7 +295,7 @@
   "advancedSecurityContinue": "Continue",
   "appLockLabel": "Lock App After",
   "appLockImmediately": "Immediately",
-  "appLockDescriptionPhone": "How long {appName} can be in the background before it asks for your face, fingerprint or passcode again.",
+  "appLockDescriptionPhone": "How long {appName} can be in the background before it asks for your face, fingerprint, or passcode again.",
   "@appLockDescriptionPhone": {
     "placeholders": {
       "appName": {

@@ -165,7 +165,7 @@ class WindowsWebAuthnBackend implements SecurityKeyBackend {
       nteNotSupported || hrNotSupported => fail(
         SecurityKeyFailure.unsupported,
         'Windows or the key cannot meet the request ($described): the key may lack '
-        'hmac-secret, credProtect or user verification. $rpHint',
+        'hmac-secret, credProtect, or user verification. $rpHint',
       ),
       nteInvalidParameter || eInvalidArg => fail(
         SecurityKeyFailure.unsupported,

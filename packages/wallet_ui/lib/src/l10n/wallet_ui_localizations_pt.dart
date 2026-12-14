@@ -1303,11 +1303,6 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get trimDecimalsPreviewSection => 'Nesta Configuração';
 
   @override
-  String trimDecimalsRateNote(String coin, String price) {
-    return 'Com 1 $coin ≈ $price. Os dígitos acompanham o preço.';
-  }
-
-  @override
   String get trimDecimalsEachCoinNote => 'Cada moeda é reduzida conforme seu próprio preço.';
 
   @override

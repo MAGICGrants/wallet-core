@@ -11,24 +11,21 @@ import 'radio_dot.dart';
 import 'section_header.dart';
 import 'sheet.dart';
 
-/// Chrome strings for the theme/language picker sheets, injected so the views
-/// stay localization-agnostic (each app passes its own generated l10n).
+/// Chrome strings for the theme and language picker sheets: the title, the
+/// intro under it, and the Save and Cancel buttons.
 class SettingsPickerLabels {
   final String title;
   final String subtitle;
-  final String done;
+  final String save;
+  final String cancel;
 
-  const SettingsPickerLabels({required this.title, required this.subtitle, required this.done});
+  const SettingsPickerLabels({
+    required this.title,
+    required this.subtitle,
+    required this.save,
+    required this.cancel,
+  });
 }
-
-/// Builds a sheet's chrome strings from the sheet's own [BuildContext].
-///
-/// A builder, not a value: the language picker changes the app's locale while
-/// it is still on screen, and strings snapshotted before `show` would leave the
-/// sheet stranded in the language the user just switched away from. Resolving
-/// them against the sheet's context registers the dependency on `Localizations`
-/// that makes the sheet follow the change.
-typedef SettingsPickerLabelsBuilder = SettingsPickerLabels Function(BuildContext context);
 
 /// Colours for a theme option's 38×38 preview tile. Per-app, since each app's
 /// light/dark grounds differ (and a swatch must show its own theme regardless of
@@ -72,8 +69,8 @@ class LanguagePickerOption {
 }
 
 /// Theme picker sheet — Light / Dark / System as [ModeSelectCard]s with a mini
-/// preview swatch. Applies immediately via [onSelect]; the check follows the tap
-/// locally so the sheet needn't watch the app's theme model. Done just closes.
+/// preview swatch. A tap moves the check; Save applies the checked theme
+/// through [onSelect] once the sheet has closed, and Cancel leaves it as it was.
 Future<void> showThemePickerSheet(
   BuildContext context, {
   required SettingsPickerLabels labels,
@@ -82,48 +79,48 @@ Future<void> showThemePickerSheet(
   required ValueChanged<String> onSelect,
   Color? iconBg,
   Color? iconColor,
-}) {
-  return showBrandSheet<void>(
+}) async {
+  final picked = await showBrandSheet<String>(
     context: context,
     isScrollControlled: true,
     builder: (_) => _ThemePickerSheet(
       labels: labels,
       options: options,
       selected: selected,
-      onSelect: onSelect,
       iconBg: iconBg,
       iconColor: iconColor,
     ),
   );
+  if (picked != null && picked != selected) onSelect(picked);
 }
 
 /// Language picker sheet — the supported locales as native + English name rows
-/// with a [RadioDot]. Applies immediately via [onSelect]. Done just closes.
+/// with a [RadioDot]. A tap moves the check; Save applies the checked language
+/// through [onSelect] once the sheet has closed, and Cancel leaves it as it was.
 ///
-/// [labels] is rebuilt against the sheet's context so the sheet re-renders in
-/// the language the user just picked; the option names are deliberately not
-/// localized (each locale is listed in its own language, plus English).
+/// The option names are deliberately not localized: each locale is listed in
+/// its own language, plus English.
 Future<void> showLanguagePickerSheet(
   BuildContext context, {
-  required SettingsPickerLabelsBuilder labels,
+  required SettingsPickerLabels labels,
   required List<LanguagePickerOption> options,
   required String selected,
   required ValueChanged<String> onSelect,
   Color? iconBg,
   Color? iconColor,
-}) {
-  return showBrandSheet<void>(
+}) async {
+  final picked = await showBrandSheet<String>(
     context: context,
     isScrollControlled: true,
     builder: (_) => _LanguagePickerSheet(
       labels: labels,
       options: options,
       selected: selected,
-      onSelect: onSelect,
       iconBg: iconBg,
       iconColor: iconColor,
     ),
   );
+  if (picked != null && picked != selected) onSelect(picked);
 }
 
 /// A coin the Trim Decimals sheet previews.
@@ -140,8 +137,9 @@ String trimDecimalsValue(
 
 /// Trim Decimals picker: Off and the three levels as [ModeSelectCard]s, each
 /// showing a sample amount of the first of [coins] at that level. With several
-/// coins, a preview lists each at the chosen level. Applies at once through
-/// [FiatRateModel.setTrimDecimals]; Done just closes.
+/// coins, a preview lists each at the checked level. A tap moves the check;
+/// Save applies it through [FiatRateModel.setTrimDecimals], and Cancel leaves
+/// the level as it was.
 ///
 /// [coins] are the priced coins the wallet holds. Only offered while fiat is
 /// on: the setting needs a price.
@@ -152,8 +150,8 @@ Future<void> showTrimDecimalsSheet(
   required List<TrimPreviewCoin> coins,
   Color? iconBg,
   Color? iconColor,
-}) {
-  return showBrandSheet<void>(
+}) async {
+  final picked = await showBrandSheet<TrimDecimals>(
     context: context,
     isScrollControlled: true,
     builder: (_) => _TrimDecimalsSheet(
@@ -164,6 +162,9 @@ Future<void> showTrimDecimalsSheet(
       iconColor: iconColor,
     ),
   );
+  if (picked != null && picked != fiatRate.trimDecimals) {
+    await fiatRate.setTrimDecimals(picked);
+  }
 }
 
 class _TrimDecimalsSheet extends StatefulWidget {
@@ -191,10 +192,12 @@ class _TrimDecimalsSheetState extends State<_TrimDecimalsSheet> {
   static final _sample = BigInt.parse('1234567891234567891234');
   static const _sampleDecimals = 21;
 
+  late TrimDecimals _selected = widget.fiatRate.trimDecimals;
+
   @override
   void initState() {
     super.initState();
-    // Follows prices arriving while the sheet is open, and the level itself.
+    // Follows prices arriving while the sheet is open.
     widget.fiatRate.addListener(_changed);
   }
 
@@ -232,29 +235,27 @@ class _TrimDecimalsSheetState extends State<_TrimDecimalsSheet> {
   String? _note() {
     final s = widget.strings;
     if (widget.coins.isEmpty) return null;
-    final quotes = [for (final c in widget.coins) widget.fiatRate.quoteFor(c.coinSymbol)];
-    if (quotes.any((q) => q == null)) return s.trimDecimalsLoadingNote;
-    if (widget.coins.length > 1) return s.trimDecimalsEachCoinNote;
-    final quote = quotes.single!;
-    return s.trimDecimalsRateNote(
-      widget.coins.single.coinSymbol,
-      formatFiat(quote.rate, quote.currency),
-    );
+    if (widget.coins.any((c) => widget.fiatRate.quoteFor(c.coinSymbol) == null)) {
+      return s.trimDecimalsLoadingNote;
+    }
+    return widget.coins.length > 1 ? s.trimDecimalsEachCoinNote : null;
   }
 
   @override
   Widget build(BuildContext context) {
     final s = widget.strings;
     final fiatRate = widget.fiatRate;
-    final selected = fiatRate.trimDecimals;
+    final selected = _selected;
     final note = _note();
     return _PickerSheet(
       icon: Icons.tune_rounded,
       labels: SettingsPickerLabels(
         title: s.trimDecimalsLabel,
         subtitle: s.trimDecimalsSheetSubtitle,
-        done: s.done,
+        save: s.save,
+        cancel: s.cancel,
       ),
+      onSave: () => Navigator.of(context).pop(selected),
       iconBg: widget.iconBg,
       iconColor: widget.iconColor,
       children: [
@@ -263,7 +264,7 @@ class _TrimDecimalsSheetState extends State<_TrimDecimalsSheet> {
             title: trimDecimalsValue(s, level, fiatRate.fiatCurrency),
             description: _description(level),
             selected: selected == level,
-            onTap: () => fiatRate.setTrimDecimals(level),
+            onTap: () => setState(() => _selected = level),
           ),
           const SizedBox(height: 10),
         ],
@@ -289,7 +290,6 @@ class _ThemePickerSheet extends StatefulWidget {
   final SettingsPickerLabels labels;
   final List<ThemePickerOption> options;
   final String selected;
-  final ValueChanged<String> onSelect;
   final Color? iconBg;
   final Color? iconColor;
 
@@ -297,7 +297,6 @@ class _ThemePickerSheet extends StatefulWidget {
     required this.labels,
     required this.options,
     required this.selected,
-    required this.onSelect,
     this.iconBg,
     this.iconColor,
   });
@@ -314,6 +313,7 @@ class _ThemePickerSheetState extends State<_ThemePickerSheet> {
     return _PickerSheet(
       icon: Icons.wb_sunny_outlined,
       labels: widget.labels,
+      onSave: () => Navigator.of(context).pop(_selected),
       iconBg: widget.iconBg,
       iconColor: widget.iconColor,
       children: [
@@ -323,10 +323,7 @@ class _ThemePickerSheetState extends State<_ThemePickerSheet> {
             description: option.description,
             selected: _selected == option.value,
             leading: _ThemeSwatch(spec: option.swatch),
-            onTap: () {
-              widget.onSelect(option.value);
-              setState(() => _selected = option.value);
-            },
+            onTap: () => setState(() => _selected = option.value),
           ),
           const SizedBox(height: 10),
         ],
@@ -378,10 +375,9 @@ class _ThemeSwatch extends StatelessWidget {
 }
 
 class _LanguagePickerSheet extends StatefulWidget {
-  final SettingsPickerLabelsBuilder labels;
+  final SettingsPickerLabels labels;
   final List<LanguagePickerOption> options;
   final String selected;
-  final ValueChanged<String> onSelect;
   final Color? iconBg;
   final Color? iconColor;
 
@@ -389,7 +385,6 @@ class _LanguagePickerSheet extends StatefulWidget {
     required this.labels,
     required this.options,
     required this.selected,
-    required this.onSelect,
     this.iconBg,
     this.iconColor,
   });
@@ -405,9 +400,8 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
   Widget build(BuildContext context) {
     return _PickerSheet(
       icon: Icons.language,
-      // Resolved here, in the sheet's own build, so switching the locale
-      // rebuilds this sheet's title, subtitle and Done button with it.
-      labels: widget.labels(context),
+      labels: widget.labels,
+      onSave: () => Navigator.of(context).pop(_selected),
       iconBg: widget.iconBg,
       iconColor: widget.iconColor,
       children: [
@@ -416,10 +410,7 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
             native: option.native,
             english: option.english,
             selected: _selected == option.code,
-            onTap: () {
-              widget.onSelect(option.code);
-              setState(() => _selected = option.code);
-            },
+            onTap: () => setState(() => _selected = option.code),
           ),
       ],
     );
@@ -481,11 +472,14 @@ class _LanguageRow extends StatelessWidget {
   }
 }
 
-/// Shared chrome for the theme/language sheets: handle, icon tile + title +
-/// subtitle, a scrollable body, and a Done button.
+/// Shared chrome for the theme, language and Trim Decimals sheets: handle,
+/// icon tile + title + subtitle, a scrollable body, and Save and Cancel, like
+/// every other settings sheet. [onSave] closes the sheet with the choice;
+/// Cancel closes it with nothing.
 class _PickerSheet extends StatelessWidget {
   final IconData icon;
   final SettingsPickerLabels labels;
+  final VoidCallback onSave;
   final List<Widget> children;
   final Color? iconBg;
   final Color? iconColor;
@@ -493,6 +487,7 @@ class _PickerSheet extends StatelessWidget {
   const _PickerSheet({
     required this.icon,
     required this.labels,
+    required this.onSave,
     required this.children,
     this.iconBg,
     this.iconColor,
@@ -554,9 +549,13 @@ class _PickerSheet extends StatelessWidget {
               ),
               Padding(
                 padding: EdgeInsets.fromLTRB(hpad, 18, hpad, 8),
-                child: BrandButton(
-                  label: labels.done,
-                  onPressed: () => Navigator.of(context).pop(),
+                child: SheetActions(
+                  primary: BrandButton(label: labels.save, onPressed: onSave),
+                  secondary: BrandButton.ghost(
+                    label: labels.cancel,
+                    color: BrandColors.inkMuted,
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
                 ),
               ),
             ],

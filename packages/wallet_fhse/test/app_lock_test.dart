@@ -353,6 +353,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text(option).last);
       await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
     }
 
     testWidgets('shows 10 minutes by default; a shorter time needs nothing', (tester) async {
@@ -363,6 +365,23 @@ void main() {
       expect(asked, isEmpty);
       expect(await AppLockPreferences.minutes(), 0);
       expect(find.text('Immediately'), findsOneWidget);
+    });
+
+    testWidgets('a tap only moves the check; Cancel keeps the time', (tester) async {
+      final asked = await openTile(tester);
+      await tester.tap(find.text('Lock App After'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Immediately'));
+      await tester.pumpAndSettle();
+      expect(find.text('Save'), findsOneWidget, reason: 'the sheet stays open');
+      expect(await AppLockPreferences.minutes(), 10);
+
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('Save'), findsNothing);
+      expect(asked, isEmpty);
+      expect(await AppLockPreferences.minutes(), 10);
+      expect(find.text('10 minutes'), findsOneWidget);
     });
 
     testWidgets('a longer time asks the owner first', (tester) async {

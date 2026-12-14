@@ -995,7 +995,7 @@ class WalletUiLocalizationsEn extends WalletUiLocalizations {
 
   @override
   String verifySeedSubtitle(int first, int second, int third) {
-    return 'Input words $first, $second and $third of your recovery phrase below.';
+    return 'Input words $first, $second, and $third of your recovery phrase below.';
   }
 
   @override
@@ -1279,7 +1279,7 @@ class WalletUiLocalizationsEn extends WalletUiLocalizations {
 
   @override
   String get trimDecimalsSheetSubtitle =>
-      'Hide the last digits of coin amounts when they are worth less than this. Send, confirm and transaction details always show every digit.';
+      'Hide the last digits of coin amounts when they are worth less than this. Send, confirm, and transaction details always show every digit.';
 
   @override
   String get trimDecimalsOff => 'Off';
@@ -1297,11 +1297,6 @@ class WalletUiLocalizationsEn extends WalletUiLocalizations {
 
   @override
   String get trimDecimalsPreviewSection => 'At This Setting';
-
-  @override
-  String trimDecimalsRateNote(String coin, String price) {
-    return 'At 1 $coin ≈ $price. Digits follow the price.';
-  }
 
   @override
   String get trimDecimalsEachCoinNote => 'Each coin trims at its own price.';
