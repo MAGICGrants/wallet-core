@@ -20,6 +20,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use monero_daemon_rpc::HttpTransport;
+use monero_patina::feed::Frame;
 use monero_wallet::interface::InterfaceError;
 use reqwest::header;
 use tokio_tungstenite::{
@@ -61,13 +62,19 @@ impl Http {
     })
   }
 
-  /// Open a websocket at `route`, asking for `protocol`
-  /// (`Sec-WebSocket-Protocol`), with messages of at most `limit` bytes.
+  /// Open a websocket at `route`, offering `protocols`
+  /// (`Sec-WebSocket-Protocol`, in order of preference), with messages of at
+  /// most `limit` bytes; with it, the index of the protocol the server named.
   ///
   /// A server that answers anything but the upgrade (an older server without
   /// the route, or a proxy that passes no websockets) gives
   /// [`ErrorKind::Status`] with its status.
-  pub async fn websocket(&self, route: &str, protocol: &str, limit: usize) -> Result<FeedSocket> {
+  pub async fn websocket(
+    &self,
+    route: &str,
+    protocols: &[&str],
+    limit: usize,
+  ) -> Result<(FeedSocket, usize)> {
     // HTTP/1.1 only: an upgrade cannot be made over HTTP/2, which ALPN might
     // otherwise pick behind a proxy.
     let client = client(&self.proxy, self.ca_pem.as_deref().map(Vec::as_slice), true)?;
@@ -78,7 +85,7 @@ impl Http {
       .header(header::UPGRADE, "websocket")
       .header(header::SEC_WEBSOCKET_VERSION, "13")
       .header(header::SEC_WEBSOCKET_KEY, &key)
-      .header(header::SEC_WEBSOCKET_PROTOCOL, protocol)
+      .header(header::SEC_WEBSOCKET_PROTOCOL, protocols.join(", "))
       .send()
       .await
       .map_err(describe)?;
@@ -93,13 +100,16 @@ impl Http {
     if header(header::SEC_WEBSOCKET_ACCEPT) != Some(derive_accept_key(key.as_bytes()).as_str()) {
       return Err(Error::msg(format!("server's websocket handshake for /{route} is invalid")));
     }
-    if header(header::SEC_WEBSOCKET_PROTOCOL) != Some(protocol) {
-      return Err(Error::msg(format!("server did not agree to {protocol} on /{route}")));
-    }
+    let named = header(header::SEC_WEBSOCKET_PROTOCOL);
+    let Some(agreed) = protocols.iter().position(|p| Some(*p) == named) else {
+      let offered = protocols.join(", ");
+      return Err(Error::msg(format!("server agreed to none of {offered} on /{route}")));
+    };
     let upgraded = response.upgrade().await.map_err(describe)?;
     let config =
       WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit));
-    Ok(FeedSocket(WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await))
+    let socket = WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await;
+    Ok((FeedSocket(socket), agreed))
   }
 }
 
@@ -110,14 +120,17 @@ fn feed_error(e: tokio_tungstenite::tungstenite::Error) -> Error {
 impl monero_patina::feed::Socket for FeedSocket {
   type Error = Error;
 
-  fn send(&mut self, text: &str) -> impl Send + Future<Output = Result<()>> {
-    let message = Message::text(text);
+  fn send(&mut self, frame: Frame<'_>) -> impl Send + Future<Output = Result<()>> {
+    let message = match frame {
+      Frame::Text(text) => Message::text(text),
+      Frame::Binary(bytes) => Message::binary(bytes.to_vec()),
+    };
     async move { self.0.send(message).await.map_err(feed_error) }
   }
 
   /// Answers pings on the way (tungstenite queues the pong; the next read or
   /// write sends it).
-  fn next(&mut self) -> impl Send + Future<Output = Option<Result<String>>> {
+  fn next(&mut self) -> impl Send + Future<Output = Option<Result<Vec<u8>>>> {
     async move {
       loop {
         let message = match self.0.next().await? {
@@ -125,13 +138,7 @@ impl monero_patina::feed::Socket for FeedSocket {
           Err(e) => return Some(Err(feed_error(e))),
         };
         match message {
-          Message::Text(text) => return Some(Ok(text.as_str().to_owned())),
-          Message::Binary(bytes) => {
-            return Some(
-              String::from_utf8(bytes.to_vec())
-                .map_err(|_| Error::msg("light-wallet feed sent a message that is not text")),
-            );
-          }
+          Message::Text(_) | Message::Binary(_) => return Some(Ok(message.into_data().into())),
           Message::Close(_) => return None,
           Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
@@ -153,10 +160,10 @@ impl monero_patina::feed::FeedTransport for Http {
   fn websocket(
     &self,
     route: &str,
-    protocol: &str,
+    protocols: &[&str],
     limit: usize,
-  ) -> impl Send + Future<Output = Result<FeedSocket>> {
-    Http::websocket(self, route, protocol, limit)
+  ) -> impl Send + Future<Output = Result<(FeedSocket, usize)>> {
+    Http::websocket(self, route, protocols, limit)
   }
 }
 

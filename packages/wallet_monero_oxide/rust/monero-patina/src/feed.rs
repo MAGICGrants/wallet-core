@@ -8,10 +8,18 @@
 //! monero-lws implements it (`src/rpc/feed*.cpp`, `docs/api/feed.md`;
 //! `develop` at bd6256d):
 //!
-//! - The subprotocol is [`PROTOCOL`] (`lws.feed.v0.msgpack` is the other),
-//!   and every message is `<type>:<payload>`. The history's type is
-//!   `tx_sync`, as the server sends it and the docs' example shows it (the
-//!   docs' prose says `tx-sync`; both are read).
+//! - The client offers both subprotocols, msgpack first ([`PROTOCOLS`]); the
+//!   server takes the first it supports, names it in its answer, and writes
+//!   every message in that [`Format`], as the client writes its login. An
+//!   answer that names neither is refused.
+//! - msgpack messages are binary, with keys and hashes as bytes where JSON
+//!   has hex. They are read by hand (`feed/msgpack.rs`) into the same types,
+//!   the bytes as hex, and only as monero-lws writes them: what the JSON
+//!   reading lets pass (a count as a string, a negative count, a key of any
+//!   length) is refused.
+//! - Every message is `<type>:<payload>`. The history's type is `tx_sync`,
+//!   as the server sends it and the docs' example shows it (the docs' prose
+//!   says `tx-sync`; both are read).
 //! - An output carries its global index (`id`, absent while in the pool) and
 //!   its commitment mask in the clear. A spend carries the key image.
 //! - `mempool` messages list payments only, one output each.
@@ -27,30 +35,60 @@
 
 use core::future::Future;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{AddressMeta, Client, Error, Transport};
 
-/// The subprotocol asked for (`Sec-WebSocket-Protocol`).
-pub const PROTOCOL: &str = "lws.feed.v0.json";
+mod msgpack;
+
+/// What a feed's messages are written in: the subprotocol agreed on says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+  /// `lws.feed.v0.msgpack`, which monero-lws recommends: binary messages.
+  Msgpack,
+  /// `lws.feed.v0.json`: text messages.
+  Json,
+}
+
+impl Format {
+  /// The subprotocol's name.
+  pub const fn protocol(self) -> &'static str {
+    match self {
+      Format::Msgpack => "lws.feed.v0.msgpack",
+      Format::Json => "lws.feed.v0.json",
+    }
+  }
+}
+
+/// The formats offered, in order of preference.
+const FORMATS: [Format; 2] = [Format::Msgpack, Format::Json];
+/// Their subprotocols, as offered (`Sec-WebSocket-Protocol`).
+pub const PROTOCOLS: [&str; 2] = [FORMATS[0].protocol(), FORMATS[1].protocol()];
 /// The largest message a socket should take. A `tx_sync` is the whole
 /// history: as large as `get_address_txs` may be.
 pub const MESSAGE_LIMIT: usize = 32 * 1024 * 1024;
 /// monero-lws's warning code for a reorganization.
 pub const REORG: u16 = 4;
 
+/// A message to send: text for JSON, binary for msgpack.
+#[derive(Clone, Copy, Debug)]
+pub enum Frame<'a> {
+  Text(&'a str),
+  Binary(&'a [u8]),
+}
+
 /// One open websocket.
 pub trait Socket: Send {
   type Error;
 
-  /// Send a text message.
-  fn send(&mut self, text: &str) -> impl Send + Future<Output = Result<(), Self::Error>>;
+  /// Send a message.
+  fn send(&mut self, frame: Frame<'_>) -> impl Send + Future<Output = Result<(), Self::Error>>;
 
-  /// The next text message (a binary one as its text), or `None` once the
+  /// The next message, text or binary, as its bytes, or `None` once the
   /// stream is closed. Pings, pongs and other control frames are the
   /// socket's own business.
-  fn next(&mut self) -> impl Send + Future<Output = Option<Result<String, Self::Error>>>;
+  fn next(&mut self) -> impl Send + Future<Output = Option<Result<Vec<u8>, Self::Error>>>;
 
   /// Close the stream.
   fn close(self) -> impl Send + Future<Output = ()>;
@@ -60,16 +98,18 @@ pub trait Socket: Send {
 pub trait FeedTransport: Transport {
   type Socket: Socket<Error = Self::Error>;
 
-  /// Open a websocket at `route`, asking for `protocol`, with messages of at
-  /// most `limit` bytes. A server without the feed (or a proxy that passes no
-  /// websockets) answers something other than the upgrade; telling that
-  /// apart is the transport's to do, in its error.
+  /// Open a websocket at `route`, offering `protocols` in order of
+  /// preference, with messages of at most `limit` bytes, and return it with
+  /// the index of the protocol the server agreed to. An upgrade that names
+  /// none of them is an error. A server without the feed (or a proxy that
+  /// passes no websockets) answers something other than the upgrade; telling
+  /// that apart is the transport's to do, in its error.
   fn websocket(
     &self,
     route: &str,
-    protocol: &str,
+    protocols: &[&str],
     limit: usize,
-  ) -> impl Send + Future<Output = Result<Self::Socket, Self::Error>>;
+  ) -> impl Send + Future<Output = Result<(Self::Socket, usize), Self::Error>>;
 }
 
 /// A count as monero-lws writes it: a JSON number (an int64 timestamp
@@ -229,21 +269,33 @@ pub enum Event {
   Other,
 }
 
-/// Read one `<type>:<payload>` message.
-pub fn parse(text: &str) -> Result<Event, Error> {
-  let (kind, payload) = text
-    .split_once(':')
+/// Read one `<type>:<payload>` message, its payload in `format`.
+pub fn parse(format: Format, message: &[u8]) -> Result<Event, Error> {
+  let colon = message
+    .iter()
+    .position(|&b| b == b':')
     .ok_or_else(|| Error::Feed("light-wallet feed sent a message with no type".to_owned()))?;
-  fn read<'a, T: Deserialize<'a>>(kind: &str, payload: &'a str) -> Result<T, Error> {
-    serde_json::from_str(payload)
-      .map_err(|e| Error::Feed(format!("light-wallet feed sent an unreadable {kind}: {e}")))
+  let (kind, payload) = (&message[..colon], &message[colon + 1..]);
+  fn read<T: DeserializeOwned + msgpack::Payload>(
+    format: Format,
+    kind: &[u8],
+    payload: &[u8],
+  ) -> Result<T, Error> {
+    let read = match format {
+      Format::Json => serde_json::from_slice(payload).map_err(|e| e.to_string()),
+      Format::Msgpack => msgpack::payload(payload),
+    };
+    read.map_err(|e| {
+      let kind = String::from_utf8_lossy(kind);
+      Error::Feed(format!("light-wallet feed sent an unreadable {kind}: {e}"))
+    })
   }
   Ok(match kind {
-    "tx_sync" | "tx-sync" => Event::TxSync(read(kind, payload)?),
-    "blocks" => Event::Blocks(read(kind, payload)?),
-    "mempool" => Event::Mempool(read(kind, payload)?),
-    "warning" => Event::Warning(read(kind, payload)?),
-    "error" => Event::Error(read(kind, payload)?),
+    b"tx_sync" | b"tx-sync" => Event::TxSync(read(format, kind, payload)?),
+    b"blocks" => Event::Blocks(read(format, kind, payload)?),
+    b"mempool" => Event::Mempool(read(format, kind, payload)?),
+    b"warning" => Event::Warning(read(format, kind, payload)?),
+    b"error" => Event::Error(read(format, kind, payload)?),
     _ => Event::Other,
   })
 }
@@ -251,6 +303,7 @@ pub fn parse(text: &str) -> Result<Event, Error> {
 /// An open, logged-in feed.
 pub struct Stream<S> {
   socket: S,
+  format: Format,
 }
 
 impl<S: Socket> Stream<S> {
@@ -259,7 +312,7 @@ impl<S: Socket> Stream<S> {
     match self.socket.next().await {
       None => Err(Error::Feed("light-wallet feed closed".to_owned())),
       Some(Err(e)) => Err(Error::Transport(e)),
-      Some(Ok(text)) => parse(&text).map_err(Error::widen),
+      Some(Ok(message)) => parse(self.format, &message).map_err(Error::widen),
     }
   }
 
@@ -281,7 +334,8 @@ impl<S: Socket> Stream<S> {
 
 impl<T: FeedTransport> Client<T> {
   /// Open the feed and log in; read the history next ([`Stream::history`]).
-  /// The view key goes to the server, as with every REST request.
+  /// The view key goes to the server, as with every REST request: in msgpack
+  /// as its 32 bytes, so it must be 64 hex digits.
   pub async fn feed(
     &self,
     address: &str,
@@ -298,16 +352,34 @@ impl<T: FeedTransport> Client<T> {
       tx_sync: bool,
       receives_only: bool,
     }
-    let mut socket = self
+    let (mut socket, agreed) = self
       .transport()
-      .websocket("feed", PROTOCOL, MESSAGE_LIMIT)
+      .websocket("feed", &PROTOCOLS, MESSAGE_LIMIT)
       .await
       .map_err(Error::Transport)?;
-    let login =
-      Login { account: Account { address, view_key }, tx_sync: true, receives_only: false };
-    let login = Zeroizing::new(format!("login:{}", serde_json::to_string(&login)?));
-    socket.send(login.as_str()).await.map_err(Error::Transport)?;
-    Ok(Stream { socket })
+    let Some(&format) = FORMATS.get(agreed) else {
+      socket.close().await;
+      return Err(Error::Feed("light-wallet feed agreed to a protocol never offered".to_owned()));
+    };
+    let sent = match format {
+      Format::Json => {
+        let login =
+          Login { account: Account { address, view_key }, tx_sync: true, receives_only: false };
+        let login = Zeroizing::new(format!("login:{}", serde_json::to_string(&login)?));
+        socket.send(Frame::Text(&login)).await
+      }
+      Format::Msgpack => {
+        let Some(login) = msgpack::login(address, view_key) else {
+          socket.close().await;
+          return Err(Error::Invalid(
+            "the feed's login needs a view key of 64 hex digits and an address of 255 bytes at most",
+          ));
+        };
+        socket.send(Frame::Binary(&login)).await
+      }
+    };
+    sent.map_err(Error::Transport)?;
+    Ok(Stream { socket, format })
   }
 }
 
@@ -319,19 +391,24 @@ mod tests {
     sync::{Arc, Mutex},
   };
 
-  /// A socket that hands out `incoming` and records what is sent.
+  /// A socket that hands out `incoming` and records what is sent (binary
+  /// messages as hex).
   struct Mock {
-    incoming: VecDeque<Result<String, &'static str>>,
+    incoming: VecDeque<Result<Vec<u8>, &'static str>>,
     sent: Arc<Mutex<Vec<String>>>,
   }
 
   impl Socket for Mock {
     type Error = &'static str;
-    fn send(&mut self, text: &str) -> impl Send + Future<Output = Result<(), Self::Error>> {
-      self.sent.lock().unwrap().push(text.to_owned());
+    fn send(&mut self, frame: Frame<'_>) -> impl Send + Future<Output = Result<(), Self::Error>> {
+      let sent = match frame {
+        Frame::Text(text) => text.to_owned(),
+        Frame::Binary(bytes) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+      };
+      self.sent.lock().unwrap().push(sent);
       async { Ok(()) }
     }
-    fn next(&mut self) -> impl Send + Future<Output = Option<Result<String, Self::Error>>> {
+    fn next(&mut self) -> impl Send + Future<Output = Option<Result<Vec<u8>, Self::Error>>> {
       let next = self.incoming.pop_front();
       async move { next }
     }
@@ -342,7 +419,9 @@ mod tests {
 
   #[derive(Clone)]
   struct Server {
-    incoming: Vec<Result<String, &'static str>>,
+    /// Which of the protocols offered it agrees to.
+    agrees: usize,
+    incoming: Vec<Result<Vec<u8>, &'static str>>,
     sent: Arc<Mutex<Vec<String>>>,
     routes: Arc<Mutex<Vec<(String, String)>>>,
   }
@@ -364,22 +443,29 @@ mod tests {
     fn websocket(
       &self,
       route: &str,
-      protocol: &str,
+      protocols: &[&str],
       _: usize,
-    ) -> impl Send + Future<Output = Result<Mock, Self::Error>> {
-      self.routes.lock().unwrap().push((route.to_owned(), protocol.to_owned()));
+    ) -> impl Send + Future<Output = Result<(Mock, usize), Self::Error>> {
+      self.routes.lock().unwrap().push((route.to_owned(), protocols.join(", ")));
       let socket =
         Mock { incoming: self.incoming.clone().into_iter().collect(), sent: self.sent.clone() };
-      async { Ok(socket) }
+      let agrees = self.agrees;
+      async move { Ok((socket, agrees)) }
     }
   }
 
+  /// A server that speaks JSON only, and sends `incoming`.
   fn server(incoming: &[&str]) -> Server {
     Server {
-      incoming: incoming.iter().map(|m| Ok((*m).to_owned())).collect(),
+      agrees: 1,
+      incoming: incoming.iter().map(|m| Ok(m.as_bytes().to_vec())).collect(),
       sent: Arc::default(),
       routes: Arc::default(),
     }
+  }
+
+  fn json(message: &str) -> Result<Event, Error> {
+    parse(Format::Json, message.as_bytes())
   }
 
   const HISTORY: &str = r#"tx_sync:{"scanned_block_height": 1000, "start_height": 100,
@@ -392,7 +478,8 @@ mod tests {
     let server = server(&[HISTORY, r#"blocks:{"scan_end": 1001, "blockchain_height": 1002}"#]);
     let client = Client::new(server.clone());
     let mut stream = client.feed("addr", "view").await.unwrap();
-    assert_eq!(*server.routes.lock().unwrap(), [("feed".to_owned(), PROTOCOL.to_owned())]);
+    let offered = "lws.feed.v0.msgpack, lws.feed.v0.json";
+    assert_eq!(*server.routes.lock().unwrap(), [("feed".to_owned(), offered.to_owned())]);
     let login = server.sent.lock().unwrap()[0].clone();
     let body: serde_json::Value =
       serde_json::from_str(login.strip_prefix("login:").unwrap()).unwrap();
@@ -427,22 +514,56 @@ mod tests {
     assert!(matches!(stream.history().await, Err(Error::Transport("reset"))));
   }
 
+  #[tokio::test]
+  async fn a_server_speaking_msgpack_gets_the_login_and_sends_the_history_in_it() {
+    // `tx_sync:{"scanned_block_height": 1000, "blockchain_height": 1001}`, and an
+    // error: `{"msg": "gone", "code": 8}`.
+    let history =
+      b"tx_sync:\x82\xb4scanned_block_height\xcd\x03\xe8\xb1blockchain_height\xcd\x03\xe9";
+    let error = b"error:\x82\xa3msg\xa4gone\xa4code\x08";
+    let mut server = server(&[]);
+    server.agrees = 0;
+    server.incoming = vec![Ok(history.to_vec()), Ok(error.to_vec())];
+    let mut stream = Client::new(server.clone()).feed("addr", &"0f".repeat(32)).await.unwrap();
+    let login = server.sent.lock().unwrap()[0].clone();
+    let account = "83a76163636f756e7482a761646472657373a461646472a8766965775f6b6579c420";
+    assert!(
+      login.starts_with(&format!("{}{account}{}", "6c6f67696e3a", "0f".repeat(32))),
+      "{login}"
+    );
+    let history = stream.history().await.unwrap();
+    assert_eq!((history.scanned_block_height, history.blockchain_height), (1000, 1001));
+    let error = stream.history().await.unwrap_err();
+    assert_eq!(error.to_string(), "light-wallet feed closed: gone (code 8)");
+
+    // A view key that cannot be sent as its bytes is refused before the login.
+    server.sent.lock().unwrap().clear();
+    let refused = Client::new(server.clone()).feed("addr", "view").await;
+    assert!(matches!(refused, Err(Error::Invalid(_))));
+    assert!(server.sent.lock().unwrap().is_empty());
+    // As is an agreement to a protocol never offered.
+    server.agrees = 2;
+    let refused = Client::new(server.clone()).feed("addr", "view").await;
+    assert!(matches!(refused, Err(Error::Feed(_))));
+  }
+
   #[test]
   fn messages_are_read_by_their_type() {
     assert!(matches!(
-      parse("tx-sync:{\"scanned_block_height\":1,\"blockchain_height\":1}"),
+      json("tx-sync:{\"scanned_block_height\":1,\"blockchain_height\":1}"),
       Ok(Event::TxSync(_))
     ));
-    assert!(matches!(parse("newthing:{}"), Ok(Event::Other)));
-    assert!(matches!(parse("no type"), Err(Error::Feed(_))));
-    assert!(matches!(parse("blocks:{"), Err(Error::Feed(_))));
-    let Ok(Event::Warning(reorg)) = parse(r#"warning:{"msg": "", "code": 4, "height": 950}"#)
-    else {
+    assert!(matches!(json("newthing:{}"), Ok(Event::Other)));
+    assert!(matches!(json("no type"), Err(Error::Feed(_))));
+    assert!(matches!(json("blocks:{"), Err(Error::Feed(_))));
+    assert!(matches!(parse(Format::Msgpack, b"newthing:\xc1"), Ok(Event::Other)));
+    assert!(matches!(parse(Format::Msgpack, b"blocks:\x80"), Err(Error::Feed(_))));
+    let Ok(Event::Warning(reorg)) = json(r#"warning:{"msg": "", "code": 4, "height": 950}"#) else {
       panic!("not a warning");
     };
     assert_eq!((reorg.code, reorg.height), (REORG, Some(950)));
     let Ok(Event::Mempool(payment)) =
-      parse(r#"mempool:{"hash":"bb","amount":"70000","public_key":"","index":1,"tx_pub_key":""}"#)
+      json(r#"mempool:{"hash":"bb","amount":"70000","public_key":"","index":1,"tx_pub_key":""}"#)
     else {
       panic!("not a pool payment");
     };

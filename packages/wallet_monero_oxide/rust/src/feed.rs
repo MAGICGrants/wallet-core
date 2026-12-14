@@ -63,8 +63,6 @@ use monero_patina::{
   },
   AddressMeta,
 };
-#[cfg(test)]
-use monero_patina::feed::{parse, PROTOCOL};
 use monero_wallet::{COINBASE_LOCK_WINDOW, DEFAULT_LOCK_WINDOW};
 
 use crate::{

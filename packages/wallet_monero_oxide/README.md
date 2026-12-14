@@ -279,7 +279,23 @@ with anything but `101` (a release up to v1.0.5, `--feed-timeout 0`, or a
 proxy without websockets) is polled over REST as before, for as long as that
 connection lasts.
 
-- **Open once, then pushed.** The first sync logs in (`lws.feed.v0.json`), and
+- **msgpack, or JSON.** The upgrade offers `lws.feed.v0.msgpack` first and
+  `lws.feed.v0.json` second; monero-lws takes the first it supports and names
+  it in its answer, and every message after, the login included, is in that
+  one. msgpack is what monero-lws recommends: binary messages, smaller, with
+  keys and hashes as bytes instead of hex. An answer that names neither is an
+  error (the server has a feed this wallet cannot read), not a reason to poll.
+- **msgpack read by hand, strictly.** monero-patina reads it without a
+  library (`rust/monero-patina/src/feed/msgpack.rs`, after monero-oxide's epee
+  reader), into the same types as JSON, so the wallet never sees which was
+  used. It takes only what monero-lws writes: integers in any width but never
+  negative, keys and hashes of exactly 32 bytes (payment IDs 8 or 32), no
+  `nil`, floats or `ext` where a field is expected, no repeated fields,
+  nothing after the message. Every declared length is checked against the
+  bytes left before anything is allocated for it, an array at the fewest
+  bytes its items can take (as lwsf does), and nesting stops at 100 levels,
+  in skipped fields too. Unknown fields are skipped, as in JSON.
+- **Open once, then pushed.** The first sync logs in, and
   the server answers with the whole history (`tx_sync`): every transaction,
   each output with its global index and mask, each possible spend with its key
   image. It then pushes each stretch of blocks it scans for the account
@@ -331,12 +347,23 @@ connection lasts.
   as everything else (Tor SOCKS, the app's CA bundle, no redirects), with
   messages capped at 32 MiB like REST answers.
 
-Tested against monero-lws `develop` and monerod on regtest: history, pushed
-blocks and pool payments, sends and their confirmation, a stream left idle
-past the server's 4-minute timeout (it answers the server's pings), the REST
-fallback (`--feed-timeout 0`), which reached the same balances and history,
-and reorganizations: at `bd6256d` (an error, then a fresh history) and with
-#320 applied (the warning, a paying block rolled back, the stream kept).
+Tested against monero-lws `develop` and monerod on regtest, over JSON:
+history, pushed blocks and pool payments, sends and their confirmation, a
+stream left idle past the server's 4-minute timeout (it answers the server's
+pings), the REST fallback (`--feed-timeout 0`), which reached the same
+balances and history, and reorganizations: at `bd6256d` (an error, then a
+fresh history) and with #320 applied (the warning, a paying block rolled back,
+the stream kept). msgpack is tested against shared vectors (each message's
+msgpack and JSON must read the same, the widest encodings included), every
+feed test run in both formats against a local server that converts its
+messages as lwsf's tests do, and malformed and mutated messages. It was also
+run against monero-lws `develop` (`faef6bb`) and monerod on regtest, which
+chose msgpack when offered both: the login and history, pushed blocks, a pool
+payment and its confirmation, a one-block reorganization (the warning at the
+right height, the stream kept), and a history that matched the REST API's.
+After a ten-block reorganization the server warned at height 0, then ended
+the stream (code 8), over JSON too: the wallet showed nothing until its next
+refresh brought the history back.
 
 ### Departures
 
@@ -432,7 +459,5 @@ password syncs the real wallet.
   several transactions; here they are refused with "too many inputs", and so
   is sending everything from a wallet with more than 60 unlocked outputs.
 - **Daemon digest authentication**, multiple accounts, view-only wallets.
-- **The feed's msgpack subprotocol** (`lws.feed.v0.msgpack`, which monero-lws
-  recommends as smaller and faster): JSON only.
 - The JSON request carries passwords and seeds as Dart strings, which Dart
   cannot wipe (as with monero_c before).

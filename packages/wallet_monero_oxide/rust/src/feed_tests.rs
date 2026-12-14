@@ -1,8 +1,15 @@
 //! The feed: what its messages make of the wallet, and the protocol against a
-//! local server that answers as monero-lws does (`<type>:<json>` messages on
-//! the `lws.feed.v0.json` subprotocol, REST on the same port).
+//! local server that answers as monero-lws does (`<type>:<payload>` messages
+//! on the subprotocol it picks, REST on the same port).
+//!
+//! Every test runs twice (`in_both_formats!`, at the end): with msgpack, which
+//! the server speaks as monero-lws does and the client asks for first, and
+//! with JSON, which a server speaking only that leaves the client to fall back
+//! to. Messages are written as JSON throughout; in msgpack they are converted
+//! as lwsf's tests convert their fixtures.
 
 use std::{
+  cell::Cell,
   path::PathBuf,
   sync::{Arc, Mutex},
   time::Duration,
@@ -25,6 +32,7 @@ use tokio_tungstenite::{
   },
 };
 
+use monero_patina::feed::{Format, PROTOCOLS};
 use monero_wallet::address::Network;
 
 use super::*;
@@ -32,6 +40,24 @@ use crate::{
   state::{Mode, SeedRecord, SentTx},
   test_support::{random_keys, random_scalar, temp_path},
 };
+
+#[path = "../monero-patina/tests/support/msgpack.rs"]
+mod msgpack_json;
+
+thread_local! {
+  /// The format this test reads its messages in, and its server speaks.
+  static FORMAT: Cell<Format> = const { Cell::new(Format::Msgpack) };
+}
+
+/// A message written as JSON, read in this test's format.
+fn parse(message: &str) -> std::result::Result<Event, monero_patina::Error> {
+  let format = FORMAT.get();
+  let message = match format {
+    Format::Msgpack => msgpack_json::message(message),
+    Format::Json => message.as_bytes().to_vec(),
+  };
+  monero_patina::feed::parse(format, &message)
+}
 
 // ----- Test data -----
 
@@ -154,7 +180,6 @@ fn feed(w: &mut Wallet, history: String, pushed: &[String]) {
 
 // ----- What the messages make of the wallet -----
 
-#[test]
 fn the_history_gives_outputs_spends_and_history() {
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
@@ -197,7 +222,6 @@ fn the_history_gives_outputs_spends_and_history() {
   assert_eq!(w.data.lws.start_height, Some(100));
 }
 
-#[test]
 fn a_pool_payment_is_pending_until_a_block_brings_it_once() {
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
@@ -228,7 +252,6 @@ fn a_pool_payment_is_pending_until_a_block_brings_it_once() {
   assert_eq!(w.data.synced_height, 1_002);
 }
 
-#[test]
 fn a_transaction_sent_twice_counts_once() {
   // The server subscribes before it reads the history, so the first blocks
   // can repeat it.
@@ -242,7 +265,6 @@ fn a_transaction_sent_twice_counts_once() {
   assert_eq!(w.data.synced_height, 1_001, "a repeat never moves the scan back");
 }
 
-#[test]
 fn a_send_pushed_only_as_its_change_is_still_a_send() {
   // A `mempool` message lists a send of ours by its change output alone: the
   // feed pushes no spends in the pool.
@@ -278,7 +300,6 @@ fn a_send_pushed_only_as_its_change_is_still_a_send() {
   assert_eq!(entry["isPending"], json!(true));
 }
 
-#[test]
 fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
@@ -316,7 +337,6 @@ fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
   assert_eq!(*miner_output.mask, hex::encode(DScalar::ONE.to_bytes()));
 }
 
-#[test]
 fn a_reorganization_drops_what_was_mined_above_its_height_and_streams_on() {
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
@@ -352,7 +372,6 @@ fn a_reorganization_drops_what_was_mined_above_its_height_and_streams_on() {
   assert_eq!((output.height, output.global_index), (Some(992), 3));
 }
 
-#[test]
 fn what_only_a_fresh_history_settles_asks_for_one() {
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
@@ -397,7 +416,6 @@ fn what_only_a_fresh_history_settles_asks_for_one() {
   assert!(wants(&w), "a restore before the account's start");
 }
 
-#[test]
 fn messages_of_another_connection_or_type_are_not_applied() {
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
@@ -472,8 +490,19 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// A server answering REST with `rest`, and `/feed` with the upgrade (or, with
-/// `feed_status` not 101, that status).
+/// `feed_status` not 101, that status), in this test's format: msgpack and
+/// JSON, as monero-lws, or JSON only.
 async fn server(rest: Rest, feed_status: u16) -> Server {
+  const JSON_ONLY: &[&str] = &[Format::Json.protocol()];
+  let speaks = match FORMAT.get() {
+    Format::Msgpack => &PROTOCOLS[..],
+    Format::Json => JSON_ONLY,
+  };
+  server_speaking(rest, feed_status, speaks).await
+}
+
+/// As [`server`], speaking the subprotocols `speaks`.
+async fn server_speaking(rest: Rest, feed_status: u16, speaks: &'static [&'static str]) -> Server {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let port = listener.local_addr().unwrap().port();
   let (feeds_tx, feeds) = mpsc::unbounded_channel();
@@ -494,7 +523,7 @@ async fn server(rest: Rest, feed_status: u16) -> Server {
         };
         if head[..n].starts_with(b"GET /feed ") {
           log.lock().unwrap().push("feed".to_owned());
-          feed_connection(sock, feed_status, feeds_tx).await;
+          feed_connection(sock, feed_status, speaks, feeds_tx).await;
         } else {
           rest_connection(sock, rest, log).await;
         }
@@ -504,7 +533,12 @@ async fn server(rest: Rest, feed_status: u16) -> Server {
   Server { port, feeds, requests }
 }
 
-async fn feed_connection(mut sock: TcpStream, status: u16, feeds: mpsc::UnboundedSender<Conn>) {
+async fn feed_connection(
+  mut sock: TcpStream,
+  status: u16,
+  speaks: &'static [&'static str],
+  feeds: mpsc::UnboundedSender<Conn>,
+) {
   if status != 101 {
     let mut buf = [0u8; 4096];
     let _ = sock.read(&mut buf).await;
@@ -512,17 +546,31 @@ async fn feed_connection(mut sock: TcpStream, status: u16, feeds: mpsc::Unbounde
       sock.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n").as_bytes()).await;
     return;
   }
-  // As monero-lws's handshake: the subprotocol it picked, echoed.
+  // As monero-lws's handshake: the first subprotocol the client offers that
+  // the server speaks, echoed (a server speaking none names its own).
+  let mut msgpack = false;
   #[allow(clippy::result_large_err)] // tungstenite's callback type
   let callback = |request: &Request, mut response: Response| {
     let offered = request.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok());
-    assert_eq!(offered, Some(PROTOCOL));
-    response.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static(PROTOCOL));
+    assert_eq!(offered, Some("lws.feed.v0.msgpack, lws.feed.v0.json"));
+    let mut offered = offered.unwrap_or_default().split(',').map(str::trim);
+    let picked = offered.find_map(|o| speaks.iter().find(|s| **s == o)).unwrap_or(&speaks[0]);
+    msgpack = *picked == Format::Msgpack.protocol();
+    response.headers_mut().insert("Sec-WebSocket-Protocol", HeaderValue::from_static(picked));
     Ok(response)
   };
   let Ok(mut ws) = accept_hdr_async(sock, callback).await else { return };
+  // The login in the format agreed on; msgpack's read back as JSON.
   let login = match ws.next().await {
-    Some(Ok(Message::Text(text))) => text.to_string(),
+    Some(Ok(Message::Text(text))) => {
+      assert!(!msgpack, "a JSON login on msgpack");
+      text.to_string()
+    }
+    Some(Ok(Message::Binary(bytes))) => {
+      assert!(msgpack, "a binary login on JSON");
+      let login = bytes.strip_prefix(b"login:").expect("a login");
+      format!("login:{}", msgpack_json::to_json(login))
+    }
     _ => return,
   };
   let (send, mut outgoing) = mpsc::unbounded_channel::<String>();
@@ -533,7 +581,13 @@ async fn feed_connection(mut sock: TcpStream, status: u16, feeds: mpsc::Unbounde
   loop {
     tokio::select! {
       message = outgoing.recv() => match message {
-        Some(text) => if ws.send(Message::text(text)).await.is_err() { break },
+        Some(text) => {
+          let message =
+            if msgpack { Message::binary(msgpack_json::message(&text)) } else { Message::text(text) };
+          if ws.send(message).await.is_err() {
+            break;
+          }
+        }
         None => break,
       },
       incoming = ws.next() => match incoming {
@@ -629,7 +683,6 @@ async fn refresh(
   (task.await.unwrap(), conn)
 }
 
-#[tokio::test]
 async fn the_feed_logs_in_brings_the_history_and_pushes_what_follows() {
   let mut server = server(rest_ok(), 101).await;
   let (cell, path) = cell_for(&server);
@@ -685,19 +738,27 @@ async fn the_feed_logs_in_brings_the_history_and_pushes_what_follows() {
   crate::test_support::remove_wallet(&path);
 }
 
+/// Wallet handle `n`, which no other test uses: another in the other format,
+/// whose run of the same test may be under way.
+fn handle(n: u64) -> u64 {
+  match FORMAT.get() {
+    Format::Msgpack => n,
+    Format::Json => n + 10_000,
+  }
+}
+
 /// How many change messages the recorder holds for wallet `id`.
 fn posted_for(id: u64) -> usize {
   let id = id as i64;
   crate::notify::tests::POSTED.lock().unwrap().iter().filter(|(_, w)| *w == id).count()
 }
 
-#[tokio::test]
 async fn a_push_tells_the_app_at_once_and_a_quiet_refresh_does_not() {
   crate::notify::tests::record_into_posted();
   let mut server = server(rest_ok(), 101).await;
   let (cell, path) = cell_for(&server);
   // A handle no other test uses; messages go to the shared recorder.
-  let id = 900_001;
+  let id = handle(900_001);
   cell.set_id(id);
   let keys = cell
     .with(|w| {
@@ -735,7 +796,6 @@ async fn a_push_tells_the_app_at_once_and_a_quiet_refresh_does_not() {
   crate::test_support::remove_wallet(&path);
 }
 
-#[tokio::test]
 async fn a_view_only_session_follows_the_feed_from_the_address_and_view_key() {
   crate::notify::tests::record_into_posted();
   let mut server = server(rest_ok(), 101).await;
@@ -744,7 +804,7 @@ async fn a_view_only_session_follows_the_feed_from_the_address_and_view_key() {
   let address = keys.address(0, 0).unwrap().to_string();
 
   let cell = WalletCell::new(Wallet::lws_view_only(&address, &keys.secret_view_hex(), 0));
-  let id = 900_002;
+  let id = handle(900_002);
   cell.set_id(id);
   assert!(cell.with(|w| Ok(!w.keys.has_spend() && w.is_memory_only())).unwrap());
   cell.init(&format!("http://127.0.0.1:{}", server.port), "", true).unwrap();
@@ -809,7 +869,6 @@ async fn a_view_only_session_follows_the_feed_from_the_address_and_view_key() {
   cell.close();
 }
 
-#[test]
 fn a_view_only_session_needs_the_primary_address_of_its_view_key() {
   let keys = random_keys(Network::Mainnet);
   let other = random_keys(Network::Mainnet);
@@ -821,7 +880,6 @@ fn a_view_only_session_needs_the_primary_address_of_its_view_key() {
   assert!(Wallet::lws_view_only(&primary, &keys.secret_view_hex(), 0).is_ok());
 }
 
-#[tokio::test]
 async fn a_server_without_the_feed_is_polled() {
   let rest: Rest = Arc::new(|route, _| {
     match route {
@@ -848,7 +906,6 @@ async fn a_server_without_the_feed_is_polled() {
   crate::test_support::remove_wallet(&path);
 }
 
-#[tokio::test]
 async fn a_reorganization_streams_on_and_an_error_ends_the_stream_until_the_next_refresh() {
   let mut server = server(rest_ok(), 101).await;
   let (cell, path) = cell_for(&server);
@@ -878,7 +935,6 @@ async fn a_reorganization_streams_on_and_an_error_ends_the_stream_until_the_next
   crate::test_support::remove_wallet(&path);
 }
 
-#[tokio::test]
 async fn a_refused_login_fails_the_refresh() {
   let mut server = server(rest_ok(), 101).await;
   let (cell, path) = cell_for(&server);
@@ -892,7 +948,6 @@ async fn a_refused_login_fails_the_refresh() {
   crate::test_support::remove_wallet(&path);
 }
 
-#[tokio::test]
 async fn a_restore_before_the_accounts_start_asks_for_a_rescan_then_reopens() {
   let mut server = server(rest_ok(), 101).await;
   let (cell, path) = cell_for(&server);
@@ -918,7 +973,6 @@ async fn a_restore_before_the_accounts_start_asks_for_a_rescan_then_reopens() {
 /// minor lookahead). A smaller one loses payments to subaddresses an earlier
 /// wallet on the same seed handed out further ahead, and on a rescan
 /// monero-lws shrinks an account's lookahead to a smaller one asked for.
-#[tokio::test]
 async fn login_and_rescan_ask_for_200_subaddresses_beyond_the_highest_handed_out() {
   let lookaheads = Arc::new(Mutex::new(Vec::new()));
   let seen = lookaheads.clone();
@@ -961,7 +1015,6 @@ async fn login_and_rescan_ask_for_200_subaddresses_beyond_the_highest_handed_out
   crate::test_support::remove_wallet(&path);
 }
 
-#[tokio::test]
 async fn closing_the_wallet_closes_the_feed() {
   let mut server = server(rest_ok(), 101).await;
   let (cell, path) = cell_for(&server);
@@ -979,7 +1032,6 @@ async fn closing_the_wallet_closes_the_feed() {
 /// kept. It used to be taken on once the history arrived: the old server's
 /// stream, over the old route, stayed the wallet's, and every later refresh
 /// logged in to the new server, found a feed open, and asked it for nothing.
-#[tokio::test]
 async fn a_feed_still_opening_when_the_server_changes_is_not_kept() {
   let mut old = server(rest_ok(), 101).await;
   let mut new = server(rest_ok(), 101).await;
@@ -1009,7 +1061,6 @@ async fn a_feed_still_opening_when_the_server_changes_is_not_kept() {
 
 /// `pause_refresh` closes the feed, and one still opening is one of them: it
 /// used to be taken on when its history arrived, and ran on through the pause.
-#[tokio::test]
 async fn a_pause_stops_a_feed_that_is_still_opening() {
   let mut server = server(rest_ok(), 101).await;
   let (cell, path) = cell_for(&server);
@@ -1032,3 +1083,77 @@ async fn a_pause_stops_a_feed_that_is_still_opening() {
   cell.close();
   crate::test_support::remove_wallet(&path);
 }
+
+/// A server whose upgrade names neither subprotocol has a feed this client
+/// cannot read: the refresh fails, and the server is not polled instead.
+#[tokio::test]
+async fn an_upgrade_naming_neither_subprotocol_is_refused() {
+  let server = server_speaking(rest_ok(), 101, &["lws.feed.v1.cbor"]).await;
+  let (cell, path) = cell_for(&server);
+  let error = cell.sync_once().await.unwrap_err();
+  assert!(error.message.contains("agreed to none of"), "{}", error.message);
+  assert_eq!((server.asked("feed"), server.asked("get_address_txs")), (1, 0));
+  cell.close();
+  crate::test_support::remove_wallet(&path);
+}
+
+// ----- Every test in both formats -----
+
+/// The tests in `$tests` and `$async_tests`, in module `$module`, in `$format`.
+macro_rules! tests_in {
+  ($module:ident, $format:expr, [$($test:ident),* $(,)?], [$($async_test:ident),* $(,)?]) => {
+    mod $module {
+      use super::{Format, FORMAT};
+      $(
+        #[test]
+        fn $test() {
+          FORMAT.set($format);
+          super::$test()
+        }
+      )*
+      $(
+        #[tokio::test]
+        async fn $async_test() {
+          FORMAT.set($format);
+          super::$async_test().await
+        }
+      )*
+    }
+  };
+}
+
+/// Each test, against a server speaking msgpack as monero-lws does (the
+/// client's first choice), and one speaking JSON only (the client falls back).
+macro_rules! in_both_formats {
+  ($tests:tt, $async_tests:tt) => {
+    tests_in!(msgpack, Format::Msgpack, $tests, $async_tests);
+    tests_in!(json, Format::Json, $tests, $async_tests);
+  };
+}
+
+in_both_formats!(
+  [
+    the_history_gives_outputs_spends_and_history,
+    a_pool_payment_is_pending_until_a_block_brings_it_once,
+    a_transaction_sent_twice_counts_once,
+    a_send_pushed_only_as_its_change_is_still_a_send,
+    a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored,
+    a_reorganization_drops_what_was_mined_above_its_height_and_streams_on,
+    what_only_a_fresh_history_settles_asks_for_one,
+    messages_of_another_connection_or_type_are_not_applied,
+    a_view_only_session_needs_the_primary_address_of_its_view_key,
+  ],
+  [
+    the_feed_logs_in_brings_the_history_and_pushes_what_follows,
+    a_push_tells_the_app_at_once_and_a_quiet_refresh_does_not,
+    a_view_only_session_follows_the_feed_from_the_address_and_view_key,
+    a_server_without_the_feed_is_polled,
+    a_reorganization_streams_on_and_an_error_ends_the_stream_until_the_next_refresh,
+    a_refused_login_fails_the_refresh,
+    a_restore_before_the_accounts_start_asks_for_a_rescan_then_reopens,
+    login_and_rescan_ask_for_200_subaddresses_beyond_the_highest_handed_out,
+    closing_the_wallet_closes_the_feed,
+    a_feed_still_opening_when_the_server_changes_is_not_kept,
+    a_pause_stops_a_feed_that_is_still_opening,
+  ]
+);
