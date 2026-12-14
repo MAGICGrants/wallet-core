@@ -22,6 +22,11 @@ void main() {
     useTestCaBundle();
     backend = FakeMoneroBackend();
     wallet = MoneroWallet(backend: backend);
+    // Every history read also provisions the next receive subaddress with the
+    // light-wallet server (`upsert_subaddrs`). Answer it here: left to the
+    // network it fails, so each read retries it, which reaches out from a unit
+    // test and makes a read outlast [settle].
+    wallet.postJson = (url, body) async => 200;
   });
 
   tearDown(() {
