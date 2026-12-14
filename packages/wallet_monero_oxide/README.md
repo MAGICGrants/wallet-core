@@ -361,9 +361,9 @@ run against monero-lws `develop` (`faef6bb`) and monerod on regtest, which
 chose msgpack when offered both: the login and history, pushed blocks, a pool
 payment and its confirmation, a one-block reorganization (the warning at the
 right height, the stream kept), and a history that matched the REST API's.
-After a ten-block reorganization the server warned at height 0, then ended
-the stream (code 8), over JSON too: the wallet showed nothing until its next
-refresh brought the history back.
+A reorganization deeper than 10 blocks makes monero-lws on regtest warn at
+height 0 and end the stream, a regtest artifact explained above the
+reorganization test in `rust/src/feed_tests.rs`.
 
 ### Departures
 

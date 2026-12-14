@@ -337,6 +337,20 @@ fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
   assert_eq!(*miner_output.mask, hex::encode(DScalar::ONE.to_bytes()));
 }
 
+/// monero-lws names the last block both chains share, as monerod finds it in
+/// the list monero-lws sends of the blocks it knows (`get_blocks` in its
+/// `src/db/storage.cpp`): its last 10, blocks at doubling distances down to
+/// the network's last checkpoint, that checkpoint, and the genesis block.
+///
+/// Only on regtest can that be height 0. Started as `--network main`, the last
+/// checkpoint there is mainnet's, far above the chain, so the list is the last
+/// 10 blocks and the genesis block, and a reorganization deeper than 10 blocks
+/// leaves only the genesis block to match. Seen on monero-lws `develop`
+/// `faef6bb` (2026-12-13), popping 10 blocks and mining 12: a warning at height
+/// 0, then an error ending the stream (code 8, `missed_messages`: its next
+/// update did not follow from 0). The wallet showed nothing until its next
+/// refresh brought the history back. On a real network the warning names a
+/// block near the fork, never one below the last checkpoint.
 fn a_reorganization_drops_what_was_mined_above_its_height_and_streams_on() {
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
