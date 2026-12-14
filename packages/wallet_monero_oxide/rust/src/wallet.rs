@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use monero_patina::Submitted;
-use monero_wallet::{address::MoneroAddress, interface::prelude::*};
+use monero_wallet::{address::MoneroAddress, interface::prelude::*, send::Change};
 
 use crate::{
   background,
@@ -577,7 +577,7 @@ impl Wallet {
       .filter_map(|o| self.data.rings.get(&o.key_image).map(|r| (o.key_image.clone(), r.clone())))
       .collect();
     Ok(BuildInput {
-      view_pair: self.keys.view_pair()?,
+      change: Change::new(self.keys.view_pair()?, None).map_err(|e| Error::msg(e.to_string()))?,
       spend: self.keys.spend_scalar()?,
       candidates,
       destinations,

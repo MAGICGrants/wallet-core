@@ -790,20 +790,20 @@ dependencies = [
 [[package]]
 name = "monero-address"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
+ "curve25519-dalek",
  "monero-base58",
  "monero-ed25519",
  "monero-io",
  "monero-primitives",
  "thiserror 2.0.21",
- "zeroize",
 ]
 
 [[package]]
 name = "monero-base58"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "monero-primitives",
  "std-shims",
@@ -812,7 +812,7 @@ dependencies = [
 [[package]]
 name = "monero-borromean"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "curve25519-dalek",
  "monero-ed25519",
@@ -824,7 +824,7 @@ dependencies = [
 [[package]]
 name = "monero-bulletproofs"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "curve25519-dalek",
  "monero-bulletproofs-generators",
@@ -840,7 +840,7 @@ dependencies = [
 [[package]]
 name = "monero-bulletproofs-generators"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "curve25519-dalek",
  "monero-ed25519",
@@ -852,7 +852,7 @@ dependencies = [
 [[package]]
 name = "monero-clsag"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "curve25519-dalek",
  "group",
@@ -869,7 +869,7 @@ dependencies = [
 [[package]]
 name = "monero-daemon-rpc"
 version = "0.2.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "hex",
  "monero-address",
@@ -884,7 +884,7 @@ dependencies = [
 [[package]]
 name = "monero-ed25519"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "crypto-bigint",
  "curve25519-dalek",
@@ -899,24 +899,23 @@ dependencies = [
 [[package]]
 name = "monero-epee"
 version = "0.2.1"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 
 [[package]]
 name = "monero-interface"
 version = "0.2.1"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "hex",
  "monero-oxide",
  "std-shims",
  "thiserror 2.0.21",
- "zeroize",
 ]
 
 [[package]]
 name = "monero-io"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "std-shims",
 ]
@@ -924,7 +923,7 @@ dependencies = [
 [[package]]
 name = "monero-mlsag"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "curve25519-dalek",
  "monero-ed25519",
@@ -937,7 +936,7 @@ dependencies = [
 [[package]]
 name = "monero-oxide"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "curve25519-dalek",
  "hex-literal",
@@ -966,7 +965,7 @@ dependencies = [
 [[package]]
 name = "monero-primitives"
 version = "0.1.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "sha3",
 ]
@@ -986,7 +985,7 @@ dependencies = [
 [[package]]
 name = "monero-wallet"
 version = "0.2.0"
-source = "git+https://github.com/monero-oxide/monero-oxide?rev=a6b46701fb9b331006d7f2f2278bf51f123b1447#a6b46701fb9b331006d7f2f2278bf51f123b1447"
+source = "git+https://github.com/monero-oxide/monero-oxide?rev=3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff#3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff"
 dependencies = [
  "curve25519-dalek",
  "hex",

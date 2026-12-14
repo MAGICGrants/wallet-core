@@ -30,7 +30,7 @@ MoneroWallet(backend: const OxideMoneroBackend());
 | `rust/examples/oxide_cli.rs` | Drives the same JSON API from the command line, for testing against a network. |
 | `lib/src/oxide_monero_backend.dart` | The Dart `MoneroBackend`. |
 
-All monero-oxide crates are pinned to one commit (`a6b4670`); the seed crates
+All monero-oxide crates are pinned to one commit (`3c0222e`); the seed crates
 come from the same author's `monero-wallet-util` (`797fe70`).
 
 ## What it keeps from monero-oxide

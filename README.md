@@ -146,7 +146,7 @@ Copy the values from the root `pubspec.yaml`.
 
 Everything is pinned to a commit to make builds verifiable.
 
-- `monero-oxide`: every crate at one commit (`a6b4670`), and the seed crates
+- `monero-oxide`: every crate at one commit (`3c0222e`), and the seed crates
   from `kayabaNerve/monero-wallet-util@797fe70`, in
   `packages/wallet_monero_oxide/rust/Cargo.toml`. That package's README has
   what it keeps from monero-oxide and what it does not do yet.

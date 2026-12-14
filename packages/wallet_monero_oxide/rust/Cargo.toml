@@ -23,8 +23,8 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # crates agree with each other. crates.io has monero-wallet 0.2.0, but the
 # repository's monero-interface is already 0.2.1; one git source keeps them
 # from mixing.
-monero-wallet = { git = "https://github.com/monero-oxide/monero-oxide", rev = "a6b46701fb9b331006d7f2f2278bf51f123b1447", default-features = false, features = ["std", "compile-time-generators"] }
-monero-daemon-rpc = { git = "https://github.com/monero-oxide/monero-oxide", rev = "a6b46701fb9b331006d7f2f2278bf51f123b1447", default-features = false, features = ["std"] }
+monero-wallet = { git = "https://github.com/monero-oxide/monero-oxide", rev = "3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff", default-features = false, features = ["std", "compile-time-generators"] }
+monero-daemon-rpc = { git = "https://github.com/monero-oxide/monero-oxide", rev = "3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff", default-features = false, features = ["std"] }
 
 # Seeds, from the monero-oxide author's companion repository. Both depend on
 # `std-shims` through serai's git repository; the [patch] below points that at

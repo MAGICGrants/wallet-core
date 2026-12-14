@@ -107,7 +107,7 @@ impl AccountKeys {
     if *spend == DScalar::ZERO {
       return Err(Error::msg("invalid spend key"));
     }
-    let view_seed = Zeroizing::new(keccak256(spend.to_bytes()));
+    let view_seed = Zeroizing::new(keccak256([spend.to_bytes()]));
     let view = Zeroizing::new(DScalar::from_bytes_mod_order(*view_seed));
     let spend_public = spend.deref() * ED25519_BASEPOINT_TABLE;
     let keys = Self { spend: Some(spend), view, spend_public, network };
@@ -200,7 +200,7 @@ impl AccountKeys {
     let pair = self.view_pair()?;
     Ok(match SubaddressIndex::new(account, index) {
       None => pair.legacy_address(self.network),
-      Some(sub) => pair.subaddress(self.network, sub),
+      Some(sub) => pair.subaddress(self.network, sub).map_err(|e| Error::msg(e.to_string()))?,
     })
   }
 

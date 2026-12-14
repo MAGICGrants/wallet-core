@@ -19,9 +19,10 @@
 //!   `WalletOutput` the scan produced. The ring chosen is kept, and a later
 //!   build spending the same output asks the node for the same ring again
 //!   (`stored_ring`), as wallet2's ring database does.
-//! - The transaction key reported to the user is re-derived from the
-//!   `outgoing_view_key` with `TransactionKeys`, as monero-wallet documents for
-//!   payment proofs, and checked against the published transaction.
+//! - The transaction key reported to the user is the one the
+//!   `SignableTransaction` signs with (`transaction_keys`, read before
+//!   signing), as monero-wallet documents for payment proofs, and checked
+//!   against the published transaction.
 //!
 //! Light-wallet mode cannot use `OutputWithDecoys::new` (there is no
 //! `ProvidesDecoys` for a light-wallet server, and no `WalletOutput` without a
@@ -43,9 +44,9 @@ use monero_wallet::{
   extra::Extra,
   interface::prelude::*,
   ringct::{clsag::Decoys, RctType},
-  send::{Change, SendError, SignableTransaction, TransactionKeys},
+  send::{Change, SendError, SignableTransaction},
   transaction::Transaction,
-  OutputWithDecoys, ViewPair, WalletOutput,
+  OutputWithDecoys, WalletOutput,
 };
 
 use crate::{
@@ -133,7 +134,8 @@ pub struct BuiltTx {
 
 /// Everything a build needs from the wallet, copied out of the lock.
 pub struct BuildInput {
-  pub view_pair: ViewPair,
+  /// Where change goes: the wallet's own primary address.
+  pub change: Change,
   pub spend: Zeroizing<Scalar>,
   pub candidates: Vec<OwnedOutput>,
   pub destinations: Vec<(MoneroAddress, u64)>,
@@ -378,7 +380,7 @@ fn signable(
     outgoing_view_key,
     inputs,
     payments,
-    Change::new(input.view_pair.clone(), None),
+    input.change.clone(),
     vec![],
     input.fee_rate,
   )
@@ -449,17 +451,16 @@ pub fn select(input: &BuildInput) -> Result<(Vec<OwnedOutput>, u64)> {
   Err(Error::msg("not enough money to cover the amount and the fee"))
 }
 
-/// The transaction secret key(s), re-derived as monero-wallet documents
-/// (`TransactionKeys` over the outgoing view key and the inputs), and checked
-/// against the transaction's own public key.
+/// The transaction secret key(s), as the `SignableTransaction` reported them
+/// before signing (`transaction_keys`), checked against the transaction's own
+/// public key.
 ///
 /// The check mirrors monero-wallet's `transaction_keys_pub`: with no
 /// additional keys, a payment to a subaddress (which then must be the only
 /// payment besides change) makes the public key `r B` of that subaddress;
 /// otherwise it is `r G`.
 fn tx_key(
-  outgoing_view_key: &Zeroizing<[u8; 32]>,
-  inputs: &[OutputWithDecoys],
+  (r, additional_keys): (Zeroizing<Scalar>, Vec<Zeroizing<Scalar>>),
   payments: &[(MoneroAddress, u64)],
   tx: &Transaction,
 ) -> Result<Zeroizing<String>> {
@@ -467,11 +468,6 @@ fn tx_key(
     Extra::read(&mut tx.prefix().extra.as_slice()).map_err(|e| Error::msg(e.to_string()))?;
   let (keys, additional) =
     extra.keys().ok_or_else(|| Error::msg("transaction has no public key"))?;
-  let mut derived = TransactionKeys::new(
-    outgoing_view_key,
-    inputs.iter().map(|i| (i.key(), i.commitment().commit())).collect(),
-  );
-  let r = derived.next().expect("TransactionKeys never ends");
   let r_scalar = Zeroizing::new(dscalar(<[u8; 32]>::from(*r))?);
   let generator = match payments.iter().find(|(address, _)| address.is_subaddress()) {
     Some((address, _)) if additional.is_none() => crate::keys::dpoint(&address.spend()),
@@ -480,10 +476,12 @@ fn tx_key(
   if keys.first() != Some(&mpoint(&(*r_scalar * generator))) {
     return Err(Error::msg("derived transaction key does not match the transaction"));
   }
+  if additional_keys.len() != additional.map_or(0, |a| a.len()) {
+    return Err(Error::msg("derived transaction keys do not match the transaction"));
+  }
   let mut out = Zeroizing::new(hex::encode(<[u8; 32]>::from(*r)));
-  for _ in 0..additional.map_or(0, |a| a.len()) {
-    let k = derived.next().expect("TransactionKeys never ends");
-    out.push_str(&hex::encode(<[u8; 32]>::from(*k)));
+  for k in &additional_keys {
+    out.push_str(&hex::encode(<[u8; 32]>::from(**k)));
   }
   Ok(out)
 }
@@ -555,13 +553,13 @@ pub async fn build(
       input.destinations.clone()
     };
 
-    let outgoing_view_key = fresh_outgoing_view_key();
-    match signable(owds.clone(), &input, payments.clone(), outgoing_view_key.clone()) {
+    match signable(owds.clone(), &input, payments.clone(), fresh_outgoing_view_key()) {
       Ok(stx) => {
+        let tx_keys = stx.transaction_keys();
         let tx = stx.sign(&mut OsRng, &input.spend)?;
         let fee = checked_fee(&input.fee_rate, &tx)?;
         let amount: u64 = payments.iter().map(|(_, a)| *a).sum();
-        let tx_key = tx_key(&outgoing_view_key, &owds, &payments, &tx)?;
+        let tx_key = tx_key(tx_keys, &payments, &tx)?;
         return Ok(BuiltTx {
           hash: tx.hash(),
           amount,
@@ -637,7 +635,7 @@ mod tests {
   ) -> BuildInput {
     let to = keys.address(0, 3).unwrap();
     BuildInput {
-      view_pair: keys.view_pair().unwrap(),
+      change: Change::new(keys.view_pair().unwrap(), None).unwrap(),
       spend: keys.spend_scalar().unwrap(),
       candidates,
       destinations: vec![(to, amount)],
@@ -751,12 +749,11 @@ mod tests {
       let owd = output_with_decoys(&out, &placeholder_ring(&out).unwrap()).unwrap();
       let mut build = input(&keys, vec![out], 1_000_000_000, false);
       build.destinations = vec![(to, 1_000_000_000)];
-      let ovk = fresh_outgoing_view_key();
-      let tx = signable(vec![owd.clone()], &build, build.destinations.clone(), ovk.clone())
-        .unwrap()
-        .sign(&mut OsRng, &build.spend)
-        .unwrap();
-      let key = tx_key(&ovk, &[owd], &build.destinations, &tx).unwrap();
+      let stx =
+        signable(vec![owd], &build, build.destinations.clone(), fresh_outgoing_view_key()).unwrap();
+      let tx_keys = stx.transaction_keys();
+      let tx = stx.sign(&mut OsRng, &build.spend).unwrap();
+      let key = tx_key(tx_keys, &build.destinations, &tx).unwrap();
       assert_eq!(key.len(), 64);
     }
   }

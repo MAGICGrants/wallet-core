@@ -174,7 +174,7 @@ fn json_rpc_method(body: &[u8]) -> (String, serde_json::Value) {
 
 /// The hash the mock reports for block `n` (and the wallet remembers).
 fn h(n: u64) -> String {
-  hex::encode(monero_wallet::primitives::keccak256(n.to_le_bytes()))
+  hex::encode(monero_wallet::primitives::keccak256([n.to_le_bytes()]))
 }
 
 /// The first RingCT index of block `n` on the mock's chain: one per block.
@@ -1166,8 +1166,7 @@ fn pool_tx(
     Some((keys, index)) => {
       let shared = keys.output_shared_scalar(&tx_public, 0);
       let key = &shared * ED25519_BASEPOINT_TABLE + keys.subaddress_spend_public(0, index);
-      let pad =
-        monero_wallet::primitives::keccak256([b"amount".as_slice(), &shared.to_bytes()].concat());
+      let pad = monero_wallet::primitives::keccak256([b"amount".as_slice(), &shared.to_bytes()]);
       let encrypted = (amount ^ u64::from_le_bytes(pad[..8].try_into().unwrap())).to_le_bytes();
       let mask = hash_to_dscalar(&[b"commitment_mask".as_slice(), &shared.to_bytes()].concat());
       let commitment = Commitment::new(mscalar(&mask), amount).commit().compress();
