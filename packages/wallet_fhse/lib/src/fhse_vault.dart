@@ -224,16 +224,27 @@ class FhseVault {
     }
   }
 
+  /// The file holds `s_f` as base64 text. It is encoded and decoded as bytes,
+  /// wiped once used, never as a `String`, which could not be.
   static Future<void> _writeSeed(Uint8List sf, String password) async {
-    final blob = await WalletFileCrypto.encryptToBase64(base64.encode(sf), password);
-    await writeFileAtomic(await _file(_seedName), utf8.encode(blob));
+    final text = base64EncodeToBytes(sf);
+    try {
+      final blob = base64.encode(await WalletFileCrypto.encrypt(text, password));
+      await writeFileAtomic(await _file(_seedName), utf8.encode(blob));
+    } finally {
+      wipeBytes(text);
+    }
   }
 
   static Future<Uint8List> _readSeed(String password) async {
     final file = await _file(_seedName);
     if (!await file.exists()) throw const FhseVaultException(FhseVaultFailure.notAvailable);
-    final plain = await WalletFileCrypto.decryptFromBase64(await file.readAsString(), password);
-    return Uint8List.fromList(base64.decode(plain));
+    final text = await WalletFileCrypto.decrypt(base64.decode(await file.readAsString()), password);
+    try {
+      return base64DecodeFromBytes(text);
+    } finally {
+      wipeBytes(text);
+    }
   }
 
   /// Whether `fhse_seed` is here and opens with [password]: false for a wallet

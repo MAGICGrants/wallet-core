@@ -26,7 +26,7 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{
   aead::{Aead as _, KeyInit as _, Payload},
   XChaCha20Poly1305, XNonce,
@@ -55,12 +55,16 @@ pub struct FileKey {
 }
 
 impl FileKey {
+  /// Argon2id over `password`. Its working memory is ours and wiped before
+  /// it is freed: `hash_password_into` frees its own unwiped, and the last
+  /// block left in it is what the key is computed from.
   fn derive(password: &str, m_cost: u32, t_cost: u32, p_cost: u32, salt: [u8; 16]) -> Result<Self> {
     let params = Params::new(m_cost, t_cost, p_cost, Some(32))
       .map_err(|e| Error::msg(format!("argon2 parameters: {e}")))?;
+    let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
     let mut key = Zeroizing::new([0u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-      .hash_password_into(password.as_bytes(), &salt, key.as_mut())
+      .hash_password_into_with_memory(password.as_bytes(), &salt, key.as_mut(), &mut *memory)
       .map_err(|e| Error::msg(format!("argon2: {e}")))?;
     Ok(Self { m_cost, t_cost, p_cost, salt, key })
   }
@@ -90,17 +94,15 @@ impl FileKey {
     }
   }
 
+  /// Decoded straight into wiped memory: `hex::decode` would leave the key
+  /// in a temporary `Vec`.
   pub fn from_record(record: &FileKeyRecord) -> Result<Self> {
-    let salt = hex::decode(&record.salt)
-      .ok()
-      .and_then(|v| <[u8; 16]>::try_from(v).ok())
-      .ok_or_else(|| Error::msg("schema: corrupt background key salt"))?;
-    let key = Zeroizing::new(
-      hex::decode(record.key.as_str())
-        .ok()
-        .and_then(|v| <[u8; 32]>::try_from(v).ok())
-        .ok_or_else(|| Error::msg("schema: corrupt background key"))?,
-    );
+    let mut salt = [0u8; 16];
+    hex::decode_to_slice(&record.salt, &mut salt)
+      .map_err(|_| Error::msg("schema: corrupt background key salt"))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(record.key.as_str(), key.as_mut())
+      .map_err(|_| Error::msg("schema: corrupt background key"))?;
     Ok(Self { m_cost: record.m_cost, t_cost: record.t_cost, p_cost: record.p_cost, salt, key })
   }
 

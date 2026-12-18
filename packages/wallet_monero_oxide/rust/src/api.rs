@@ -12,6 +12,7 @@
 
 use std::{
   collections::HashMap,
+  ffi::CString,
   path::PathBuf,
   sync::{
     atomic::{AtomicU64, Ordering},
@@ -28,6 +29,7 @@ use crate::{
   error::{Error, ErrorKind, Result},
   file, http,
   keys::network_from,
+  secret::{self, Wiped},
   send::BuiltTx,
   state::Mode,
   wallet::{Wallet, WalletCell},
@@ -152,7 +154,7 @@ fn mode_of(params: &Value) -> Result<Mode> {
 
 /// Register an opened or created wallet, always returning a handle; a failure
 /// is left in the handle's error string, as wallet2's manager does.
-fn register(result: Result<Wallet>) -> Value {
+fn register(result: Result<Box<Wallet>>) -> Value {
   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
   let cell = WalletCell::new(result);
   cell.set_id(id);
@@ -168,7 +170,7 @@ fn register(result: Result<Wallet>) -> Value {
 /// left would otherwise keep the app out of its own wallet until the process
 /// ended. `MoneroWallet` closes those it knows of the same way
 /// (`closeOrphanedMoneroWallets`); this covers the ones its list missed.
-fn holding(path: &std::path::Path, make: impl Fn() -> Result<Wallet>) -> Result<Wallet> {
+fn holding(path: &std::path::Path, make: impl Fn() -> Result<Box<Wallet>>) -> Result<Box<Wallet>> {
   match make() {
     Err(e) if e.kind == ErrorKind::AlreadyOpen && close_open_at(path) => make(),
     result => result,
@@ -414,14 +416,18 @@ fn wallet_method(method: &str, name: &str, params: &Value) -> Result<Value> {
     }
     "seed" => {
       let offset = p_secret(params, "offset")?;
-      w()?.with(|w| Ok(json!(w.legacy_seed(&offset)?.as_str())))
+      w()?.with(|w| Ok(Value::String(core::mem::take(&mut *w.legacy_seed(&offset)?))))
     }
     "polyseed" => {
       let passphrase = p_secret(params, "passphrase")?;
-      w()?.with(|w| Ok(json!(w.polyseed(&passphrase)?.as_str())))
+      w()?.with(|w| Ok(Value::String(core::mem::take(&mut *w.polyseed(&passphrase)?))))
     }
-    "secret_view_key" => w()?.with(|w| Ok(json!(w.keys.secret_view_hex()))),
-    "secret_spend_key" => w()?.with(|w| Ok(json!(w.keys.secret_spend_hex()))),
+    // Moved into the answer, not copied (`json!` serializes a copy and drops
+    // the original unwiped); the answer is wiped once written.
+    "secret_view_key" => w()?.with(|w| Ok(Value::String(w.keys.secret_view_hex()))),
+    "secret_spend_key" => {
+      w()?.with(|w| Ok(Value::String(core::mem::take(&mut *w.keys.secret_spend_hex()))))
+    }
     "public_view_key" => w()?.with(|w| Ok(json!(w.keys.public_view_hex()))),
     "public_spend_key" => w()?.with(|w| Ok(json!(w.keys.public_spend_hex()))),
     "restore_height" => w()?.with(|w| Ok(json!(w.data.restore_height.unwrap_or(0)))),
@@ -453,7 +459,9 @@ fn wallet_method(method: &str, name: &str, params: &Value) -> Result<Value> {
     "tx_key" => {
       let txid = p_str(params, "txid")?;
       w()?.with(|w| {
-        Ok(json!(w.data.sent.get(txid).map(|s| s.tx_key.to_string()).unwrap_or_default()))
+        Ok(Value::String(
+          w.data.sent.get(txid).map(|s| s.tx_key.as_str().to_owned()).unwrap_or_default(),
+        ))
       })
     }
     _ => Err(unknown_method(method)),
@@ -551,23 +559,74 @@ fn commit(params: &Value) -> Result<Value> {
   }
 }
 
-/// A request in, an answer out, both JSON.
-pub fn handle(request: &str) -> String {
-  let parsed: Result<(String, Value)> = (|| {
-    let value: Value = serde_json::from_str(request)?;
-    let method = value
-      .get("method")
-      .and_then(Value::as_str)
-      .ok_or_else(|| Error::msg("missing method"))?
-      .to_owned();
-    let params = value.get("params").cloned().unwrap_or(Value::Null);
-    Ok((method, params))
+/// The methods that handle the spend key, a seed, a password or a file key,
+/// or put a wallet together ([`Wallet::assemble`]); a fee estimate copies the
+/// spend key out for a build. Each runs on a thread of its own, whose stack is
+/// wiped before it exits ([`secret::on_clean_thread`]).
+fn handles_secrets(method: &str) -> bool {
+  matches!(
+    method,
+    "wallet.open"
+      | "wallet.open_lws_view_only"
+      | "wallet.restore_legacy"
+      | "wallet.restore_polyseed"
+      | "wallet.set_password"
+      | "wallet.seed"
+      | "wallet.polyseed"
+      | "wallet.secret_spend_key"
+      | "wallet.estimate_fee"
+      | "wallet.create_tx"
+      | "wallet.setup_background_sync"
+      | "wallet.start_background_sync"
+      | "wallet.stop_background_sync"
+  )
+}
+
+/// A request in, an answer out, both JSON; the answer as a C string.
+///
+/// Nothing here copies a password, seed or key it does not wipe: the
+/// parameters are taken out of the request, not cloned, and both are wiped
+/// once answered ([`Wiped`]); the answer is built by moving values in, and
+/// written once into a buffer of its exact size, NUL included
+/// ([`secret::to_json`]), which `moxw_free` wipes.
+pub fn handle_c(request: &str) -> CString {
+  let mut parsed = Wiped::default();
+  let method = (|| {
+    parsed.0 = serde_json::from_str(request)?;
+    let method = parsed.0.get("method").and_then(Value::as_str);
+    Ok(method.ok_or_else(|| Error::msg("missing method"))?.to_owned())
   })();
-  let answer = match parsed.and_then(|(method, params)| dispatch(&method, &params)) {
-    Ok(value) => json!({ "ok": value }),
-    Err(e) => json!({ "err": e.message }),
+  let method = match method {
+    Ok(method) => method,
+    Err(e) => return answer(Err(e)),
   };
-  answer.to_string()
+  let params = Wiped(parsed.0.get_mut("params").map(Value::take).unwrap_or(Value::Null));
+  if handles_secrets(&method) {
+    secret::on_clean_thread(|| answer(dispatch(&method, &params.0)))
+  } else {
+    answer(dispatch(&method, &params.0))
+  }
+}
+
+/// `{"ok": value}` or `{"err": message}`, as a C string.
+fn answer(result: Result<Value>) -> CString {
+  let mut map = serde_json::Map::new();
+  match result {
+    Ok(value) => map.insert("ok".to_owned(), value),
+    Err(e) => map.insert("err".to_owned(), Value::String(e.message)),
+  };
+  let answer = Wiped(Value::Object(map));
+  // A `Value` always serializes; the JSON encoder escapes NUL, so the only
+  // one is the last.
+  let mut json = secret::to_json(&answer.0, 1).expect("a JSON value serializes");
+  json.push(0);
+  CString::from_vec_with_nul(core::mem::take(&mut *json))
+    .unwrap_or_else(|_| CString::new(r#"{"err":"answer contained NUL"}"#).expect("no NUL"))
+}
+
+/// [`handle_c`], for Rust callers (tests and tools).
+pub fn handle(request: &str) -> String {
+  handle_c(request).into_string().expect("JSON is UTF-8")
 }
 
 /// Register a wallet and a transaction built from it, as `wallet.open` and

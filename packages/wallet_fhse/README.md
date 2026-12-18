@@ -296,8 +296,8 @@ Linux logs nothing yet.
 - **A key reset** (too many wrong PINs) removes the key from every wallet it
   protects. Use another enrolled key or the recovery phrase.
 - **Not erased from memory:** whatever is held as a Dart string, which
-  cannot be wiped: PINs, the recovery phrase, the FHSE seed as encoded for
-  storage, FHSE's outer password, the typed password and its `pc1:` form,
+  cannot be wiped: PINs, the recovery phrase, FHSE's outer password, the
+  typed password and its `pc1:` form,
   the z85 wallet password, the Ethereum key in hex and the view keys. On
   Android and Apple the PIN is the platform's own string too. The
   hmac-secret output is wiped where this code holds it, but the platform's

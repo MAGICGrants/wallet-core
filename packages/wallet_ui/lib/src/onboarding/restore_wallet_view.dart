@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:wallet_infra/wallet_infra.dart' show SecureClipboard;
 
 import '../design/brand.dart';
 import '../design/click_cursor.dart';
@@ -237,8 +238,9 @@ class _RestoreWalletViewState extends State<RestoreWalletView> {
   void _setWords(List<String> words) => _applyTokens(words);
 
   /// Detects the seed type from the token count (across all offered types),
-  /// switches to it, then fills the grid. Shared by paste and QR scan.
-  void _applyTokens(List<String> tokens) {
+  /// switches to it, then fills the grid. Shared by paste and QR scan. Whether
+  /// the count was a seed's.
+  bool _applyTokens(List<String> tokens) {
     int? match;
     for (var i = 0; i < widget.seedTypes.length; i++) {
       final t = widget.seedTypes[i];
@@ -258,6 +260,7 @@ class _RestoreWalletViewState extends State<RestoreWalletView> {
       }
     });
     if (match != null) widget.onSeedTypeChanged?.call(_type.id);
+    return match != null;
   }
 
   /// Splits pasted/space-separated input across the slots from [i] onward.
@@ -280,7 +283,9 @@ class _RestoreWalletViewState extends State<RestoreWalletView> {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final text = data?.text?.trim();
     if (text == null || text.isEmpty) return;
-    _applyTokens(text.split(RegExp(r'\s+')));
+    // A seed has no use on the clipboard once it is in the grid, and there
+    // every app can read it. Something else pasted here is left alone.
+    if (_applyTokens(text.split(RegExp(r'\s+')))) await SecureClipboard.clear();
   }
 
   Widget _buildSlot(int i) {

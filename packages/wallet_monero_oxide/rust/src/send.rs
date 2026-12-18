@@ -479,9 +479,13 @@ fn tx_key(
   if additional_keys.len() != additional.map_or(0, |a| a.len()) {
     return Err(Error::msg("derived transaction keys do not match the transaction"));
   }
-  let mut out = Zeroizing::new(hex::encode(<[u8; 32]>::from(*r)));
-  for k in &additional_keys {
-    out.push_str(&hex::encode(<[u8; 32]>::from(**k)));
+  // Sized once: growing it would leave partial copies behind.
+  let mut out = Zeroizing::new(String::with_capacity(64 * (1 + additional_keys.len())));
+  for k in core::iter::once(&r).chain(&additional_keys) {
+    let bytes = Zeroizing::new(<[u8; 32]>::from(**k));
+    let mut hex = Zeroizing::new([0u8; 64]);
+    hex::encode_to_slice(bytes.as_ref(), hex.as_mut()).expect("64 bytes for 32");
+    out.push_str(core::str::from_utf8(hex.as_ref()).expect("hex is ASCII"));
   }
   Ok(out)
 }

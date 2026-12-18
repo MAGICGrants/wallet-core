@@ -91,4 +91,23 @@ class SecureClipboard {
       });
     }
   }
+
+  /// Empties the clipboard: after a seed was pasted from it, where every app
+  /// could read it and some keyboards keep a history.
+  ///
+  /// On Android and iOS through the native side (`clear`), because writing an
+  /// empty clip from Dart shows Android 13's "copied" confirmation for a copy
+  /// nobody made. An older host build without the method gets that empty
+  /// write instead, as desktop always does.
+  static Future<void> clear() async {
+    if (Platform.isAndroid || Platform.isIOS) {
+      try {
+        await _channel.invokeMethod('clear');
+        return;
+      } catch (e) {
+        log(LogLevel.warn, 'secure clipboard clear failed, writing an empty clip: $e');
+      }
+    }
+    await Clipboard.setData(const ClipboardData(text: ''));
+  }
 }

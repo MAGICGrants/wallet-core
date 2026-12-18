@@ -21,6 +21,7 @@ mod keys;
 mod lws_sync;
 mod node;
 mod notify;
+mod secret;
 mod send;
 mod seed;
 mod state;
@@ -48,22 +49,20 @@ pub fn call(request: &str) -> String {
 /// `request` must be a valid NUL-terminated string, readable for the call.
 #[no_mangle]
 pub unsafe extern "C" fn moxw_call(request: *const c_char) -> *mut c_char {
-  let answer = catch_unwind(AssertUnwindSafe(|| {
+  let fixed = |text: &str| CString::new(text).expect("no NUL");
+  catch_unwind(AssertUnwindSafe(|| {
     if request.is_null() {
-      return r#"{"err":"null request"}"#.to_owned();
+      return fixed(r#"{"err":"null request"}"#);
     }
     // SAFETY: the caller promises a valid C string.
     let request = unsafe { CStr::from_ptr(request) };
     match request.to_str() {
-      Ok(text) => api::handle(text),
-      Err(_) => r#"{"err":"request is not UTF-8"}"#.to_owned(),
+      Ok(text) => api::handle_c(text),
+      Err(_) => fixed(r#"{"err":"request is not UTF-8"}"#),
     }
   }))
-  .unwrap_or_else(|_| r#"{"err":"internal error (panic) in the monero-oxide backend"}"#.to_owned());
-  // The JSON encoder escapes NUL, so this cannot fail; fall back regardless.
-  CString::new(answer)
-    .unwrap_or_else(|_| CString::new(r#"{"err":"answer contained NUL"}"#).expect("no NUL"))
-    .into_raw()
+  .unwrap_or_else(|_| fixed(r#"{"err":"internal error (panic) in the monero-oxide backend"}"#))
+  .into_raw()
 }
 
 /// Post wallet-change messages to `port` (a Dart `ReceivePort`'s native port)

@@ -30,7 +30,7 @@ use crate::{
   http::Http,
   keys::{network_from, network_to, AccountKeys},
   lws_sync::{self, LwsClient},
-  seed,
+  secret, seed,
   node::{self, Daemon},
   send::{self, BuildInput, BuiltTx, Source},
   state::{Mode, SeedRecord, SentTx, WalletData, MAX_SUBADDRESS},
@@ -85,6 +85,15 @@ pub struct Wallet {
   pub for_main: ForMain,
 }
 
+/// Put a send's transaction key into the history entry just added for it.
+/// Moved in rather than written in the `json!` above, which serializes a copy
+/// of what it is given and drops the original unwiped.
+fn set_tx_key(history: &mut [Value], sent: &SentTx) {
+  if let Some(entry) = history.last_mut() {
+    entry["txKey"] = Value::String(sent.tx_key.as_str().to_owned());
+  }
+}
+
 /// See [`Wallet::for_main`].
 #[derive(Default)]
 pub struct ForMain {
@@ -109,7 +118,7 @@ impl Wallet {
     network: i64,
     mode: Mode,
     restore_height: u64,
-  ) -> Result<Self> {
+  ) -> Result<Box<Self>> {
     let (spend, language) = seed::decode_legacy(mnemonic, offset)?;
     let keys = AccountKeys::from_spend_bytes(spend, network_from(network)?)?;
     let seed = SeedRecord::Legacy { language: seed::legacy_language_name(language).to_owned() };
@@ -127,7 +136,7 @@ impl Wallet {
     network: i64,
     mode: Mode,
     restore_height: Option<u64>,
-  ) -> Result<Self> {
+  ) -> Result<Box<Self>> {
     let decoded = seed::decode_polyseed(mnemonic, offset)?;
     let keys = AccountKeys::from_spend_bytes(decoded.seed.key(), network_from(network)?)?;
     let seed = SeedRecord::Polyseed { phrase: decoded.seed.to_string() };
@@ -229,7 +238,9 @@ impl Wallet {
 
   /// Save. The main wallet also refreshes its background copy, as every
   /// wallet2 store does with background sync set up; in background mode only
-  /// the copy is written.
+  /// the copy is written. The plaintext holds the spend key and the seed: it
+  /// is written at its exact size, so no partial copy is left behind
+  /// ([`secret::to_json`]), and wiped once sealed.
   pub fn store(&self) -> Result<()> {
     // A memory-only view-only session ([`Self::lws_view_only`]) has no file.
     if self.is_memory_only() {
@@ -237,15 +248,15 @@ impl Wallet {
     }
     if self.background_mode {
       let key = self.background_key.as_ref().ok_or_else(|| Error::msg("no background copy"))?;
-      let plaintext = Zeroizing::new(serde_json::to_vec(&self.data)?);
+      let plaintext = secret::to_json(&self.data, 0)?;
       return file::write_from_main(&background::copy_path(&self.path), key, &plaintext);
     }
     let key = self.file_key.as_ref().ok_or_else(|| Error::msg("wallet key is not in memory"))?;
-    let plaintext = Zeroizing::new(serde_json::to_vec(&self.data)?);
+    let plaintext = secret::to_json(&self.data, 0)?;
     file::write(&self.path, key, &plaintext)?;
     if let Some(background_key) = &self.background_key {
       let copy = self.data.background_projection(&self.keys.public_spend_hex());
-      let plaintext = Zeroizing::new(serde_json::to_vec(&copy)?);
+      let plaintext = secret::to_json(&copy, 0)?;
       file::write_from_main(&background::copy_path(&self.path), background_key, &plaintext)?;
     }
     Ok(())
@@ -375,13 +386,13 @@ impl Wallet {
   /// copy the view key and the public spend key.
   fn keys_of(data: &WalletData) -> Result<AccountKeys> {
     let network = network_from(i64::from(data.network))?;
+    // Decoded straight into wiped memory: `hex::decode` would leave the key
+    // in a temporary `Vec`.
     let hex32 = |value: &str, what: &str| -> Result<Zeroizing<[u8; 32]>> {
-      Ok(Zeroizing::new(
-        hex::decode(value)
-          .ok()
-          .and_then(|v| v.try_into().ok())
-          .ok_or_else(|| Error::msg(format!("schema: corrupt {what}")))?,
-      ))
+      let mut out = Zeroizing::new([0u8; 32]);
+      hex::decode_to_slice(value, out.as_mut())
+        .map_err(|_| Error::msg(format!("schema: corrupt {what}")))?;
+      Ok(out)
     };
     let view = hex32(data.view.as_str(), "view key")?;
     match (&data.spend, &data.spend_public) {
@@ -400,29 +411,68 @@ impl Wallet {
     data: WalletData,
     file_key: FileKey,
     lock: file::Lock,
-  ) -> Result<Self> {
+  ) -> Result<Box<Self>> {
     let keys = Self::keys_of(&data)?;
     let background_key = data.background.as_ref().map(FileKey::from_record).transpose()?;
-    Ok(Self {
-      path,
-      keys,
-      data,
-      file_key: Some(file_key),
-      background_key,
-      background_mode: false,
-      daemon_height: 0,
-      lws_logged_in: false,
-      lws_fees: None,
-      lws_feed: None,
-      ca_pem: None,
-      endpoint: None,
-      conn: None,
-      connected: false,
-      pool: node::PoolView::default(),
-      _lock: lock,
-      network: tokio::sync::watch::Sender::new(0),
-      for_main: ForMain::default(),
-    })
+    let mut wallet = Self::assemble(path, keys, data, lock);
+    wallet.file_key = Some(file_key);
+    // Only a key is written in: a `None` brought in from here would bring
+    // the bytes it leaves unused along with it (see `assemble`).
+    if let Some(key) = background_key {
+      wallet.background_key = Some(key);
+    }
+    Ok(wallet)
+  }
+
+  /// A wallet with `keys` and `data` and nothing else yet (no file keys, no
+  /// connection), on the heap, where it stays until it is closed.
+  ///
+  /// Moving a struct copies all its bytes, those a field set to `None` leaves
+  /// unused included, and those hold whatever was last at that place on the
+  /// stack: in the calls that make a wallet, that can be the spend key. (Half
+  /// of it was found so, in a wallet in background mode, whose spend key had
+  /// been forgotten.) So the stack the wallet is put together on is wiped
+  /// first, its heap block starts as zeros, and it never moves again: only
+  /// the `Box` does. Closing it frees that block, which the allocator wipes
+  /// whole ([`secret::ZeroOnFree`]).
+  fn assemble(path: PathBuf, keys: AccountKeys, data: WalletData, lock: file::Lock) -> Box<Self> {
+    // Below this frame: where the calls that made `keys` and `data` left
+    // their copies, and where the wallet is put together next.
+    zeroize::zeroize_stack::<{ 64 << 10 }>();
+    Self::assemble_on_wiped_stack(path, keys, data, lock)
+  }
+
+  #[inline(never)]
+  fn assemble_on_wiped_stack(
+    path: PathBuf,
+    keys: AccountKeys,
+    data: WalletData,
+    lock: file::Lock,
+  ) -> Box<Self> {
+    // `Box::new_zeroed`, from Rust 1.92.
+    Box::write(
+      Box::new(core::mem::MaybeUninit::zeroed()),
+      Self {
+        path,
+        keys,
+        data,
+        file_key: None,
+        background_key: None,
+        background_mode: false,
+        daemon_height: 0,
+        lws_logged_in: false,
+        lws_fees: None,
+        lws_feed: None,
+        ca_pem: None,
+        endpoint: None,
+        conn: None,
+        connected: false,
+        pool: node::PoolView::default(),
+        _lock: lock,
+        network: tokio::sync::watch::Sender::new(0),
+        for_main: ForMain::default(),
+      },
+    )
   }
 
   /// A light-wallet wallet held only in memory, from the primary address and
@@ -436,16 +486,12 @@ impl Wallet {
   /// lists with possible spends of ours is shown as outgoing
   /// (`lws_sync::apply`, `feed::derive`), never as a payment. It has no path
   /// and no file key, and [`Self::store`] writes nothing for it.
-  pub fn lws_view_only(address: &str, view_key: &str, network: i64) -> Result<Self> {
+  pub fn lws_view_only(address: &str, view_key: &str, network: i64) -> Result<Box<Self>> {
     let net = network_from(network)?;
     let parsed = MoneroAddress::from_str(net, address)
       .map_err(|e| Error::msg(format!("invalid address: {e}")))?;
-    let view = Zeroizing::new(
-      hex::decode(view_key)
-        .ok()
-        .and_then(|v| <[u8; 32]>::try_from(v).ok())
-        .ok_or_else(|| Error::msg("invalid view key"))?,
-    );
+    let mut view = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(view_key, view.as_mut()).map_err(|_| Error::msg("invalid view key"))?;
     let spend_public = crate::keys::dpoint(&parsed.spend()).compress().to_bytes();
     let keys = AccountKeys::view_only(spend_public, view, net)?;
     // Also refuses a subaddress or an integrated address: only the primary
@@ -462,26 +508,7 @@ impl Wallet {
       None,
     );
     data.spend_public = Some(keys.public_spend_hex());
-    Ok(Self {
-      path: PathBuf::new(),
-      keys,
-      data,
-      file_key: None,
-      background_key: None,
-      background_mode: false,
-      daemon_height: 0,
-      lws_logged_in: false,
-      lws_fees: None,
-      lws_feed: None,
-      ca_pem: None,
-      endpoint: None,
-      conn: None,
-      connected: false,
-      pool: node::PoolView::default(),
-      _lock: file::Lock::none(),
-      network: tokio::sync::watch::Sender::new(0),
-      for_main: ForMain::default(),
-    })
+    Ok(Self::assemble(PathBuf::new(), keys, data, file::Lock::none()))
   }
 
   /// Held only in memory: no path and no file key ([`Self::lws_view_only`]).
@@ -498,7 +525,7 @@ impl Wallet {
     mode: Mode,
     seed: SeedRecord,
     restore_height: Option<u64>,
-  ) -> Result<Self> {
+  ) -> Result<Box<Self>> {
     if path.exists() {
       return Err(Error::msg(format!("file already exists: {}", path.display())));
     }
@@ -522,7 +549,7 @@ impl Wallet {
   /// copy's for an unattended run), and hold it ([`file::Lock`]) until the
   /// wallet is dropped. The lock comes first: a file another copy of the app
   /// has open is refused as that, whatever the password.
-  pub fn open(path: PathBuf, password: &str, network: i64, mode: Mode) -> Result<Self> {
+  pub fn open(path: PathBuf, password: &str, network: i64, mode: Mode) -> Result<Box<Self>> {
     let lock = file::Lock::acquire(&path)?;
     let (plaintext, file_key) = file::read(&path, password)?;
     let mut data: WalletData = serde_json::from_slice(&plaintext)?;
@@ -627,9 +654,12 @@ impl Wallet {
         // Our own change output decrypts the dummy payment ID wallet2 adds to
         // two-output transactions; wallet2 shows none for a send.
         "paymentId": if outgoing { "" } else { tx.payment_id.as_str() },
-        "txKey": if with_tx_keys { sent.map(|s| s.tx_key.to_string()).unwrap_or_default() } else { String::new() },
+        "txKey": "",
         "destinations": destinations.iter().map(|(a, v)| json!({"address": a, "amount": v.to_string()})).collect::<Vec<_>>(),
       }));
+      if let Some(sent) = sent.filter(|_| with_tx_keys) {
+        set_tx_key(&mut out, sent);
+      }
     }
     // Sent, not yet seen by the chain (or the server). A failed one paid no
     // fee.
@@ -647,9 +677,12 @@ impl Wallet {
         "isPending": !sent.failed,
         "isFailed": sent.failed,
         "paymentId": "",
-        "txKey": if with_tx_keys { sent.tx_key.to_string() } else { String::new() },
+        "txKey": "",
         "destinations": sent.destinations.iter().map(|(a, v)| json!({"address": a, "amount": v.to_string()})).collect::<Vec<_>>(),
       }));
+      if with_tx_keys {
+        set_tx_key(&mut out, sent);
+      }
     }
     Value::Array(out)
   }
@@ -769,16 +802,17 @@ pub struct WalletCell {
   id: AtomicU64,
   /// A fingerprint of what the app shows from this wallet, as last told.
   shown: Mutex<Option<u64>>,
-  state: Mutex<Option<Wallet>>,
+  /// Boxed where it was made, and never moved ([`Wallet::assemble`]).
+  state: Mutex<Option<Box<Wallet>>>,
   error: Mutex<String>,
   sync_lock: tokio::sync::Mutex<()>,
   refresh: Mutex<RefreshCtl>,
 }
 
 impl WalletCell {
-  pub fn new(wallet: Result<Wallet>) -> Arc<Self> {
+  pub fn new(wallet: Result<impl Into<Box<Wallet>>>) -> Arc<Self> {
     let (state, error) = match wallet {
-      Ok(w) => (Some(w), String::new()),
+      Ok(w) => (Some(w.into()), String::new()),
       Err(e) => (None, e.message),
     };
     Arc::new_cyclic(|me| Self {
@@ -839,10 +873,12 @@ impl WalletCell {
   /// Close: stop refreshing and drop the wallet itself, so its keys, seed and
   /// file keys are wiped now, whatever else still holds this cell (a built
   /// transaction does). Later calls answer "wallet is not open".
+  ///
+  /// Dropped where it lies, which wipes its keys there, and its heap block
+  /// freed, which wipes the rest ([`Wallet::assemble`]).
   pub fn close(&self) {
     self.pause_refresh();
-    let wallet = self.state.lock().unwrap_or_else(|p| p.into_inner()).take();
-    drop(wallet);
+    *self.state.lock().unwrap_or_else(|p| p.into_inner()) = None;
   }
 
   /// Run `f` on the wallet under its lock.

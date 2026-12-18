@@ -150,10 +150,12 @@ impl AccountKeys {
   }
 
   /// Wipe the private spend key from memory (wallet2's `forget_spend_key`).
+  ///
+  /// Dropped where it lies, which wipes it there. Not `take()`: that moves
+  /// the key out and leaves its bytes in place, behind a `None`, for as long
+  /// as the wallet stays open.
   pub fn forget_spend(&mut self) {
-    if let Some(mut spend) = self.spend.take() {
-      spend.zeroize();
-    }
+    self.spend = None;
   }
 
   pub fn network(&self) -> Network {
@@ -171,8 +173,8 @@ impl AccountKeys {
     Ok(Zeroizing::new(mscalar(spend)))
   }
 
-  pub fn secret_spend_hex(&self) -> String {
-    self.spend.as_ref().map(|s| hex::encode(s.to_bytes())).unwrap_or_default()
+  pub fn secret_spend_hex(&self) -> Zeroizing<String> {
+    Zeroizing::new(self.spend.as_ref().map(|s| hex::encode(s.to_bytes())).unwrap_or_default())
   }
 
   pub fn secret_view_hex(&self) -> String {
@@ -244,7 +246,19 @@ impl AccountKeys {
   /// Returns an error for a view-only wallet, and when `b + k` is not the
   /// discrete logarithm of `output_key` (the output is not ours, or the offset
   /// is wrong), so a wrong key image can never be computed silently.
+  ///
+  /// `b + k` opens the output, so it is as secret as the spend key; the
+  /// multiplications leave it on the stack in other forms. Computed in a
+  /// frame of its own, whose stack is then wiped: key images are computed
+  /// during syncs, on whatever thread runs one.
   pub fn key_image(&self, output_key: &Point, key_offset: &DScalar) -> Result<[u8; 32]> {
+    let image = self.key_image_unwiped(output_key, key_offset);
+    zeroize::zeroize_stack::<{ 64 << 10 }>();
+    image
+  }
+
+  #[inline(never)]
+  fn key_image_unwiped(&self, output_key: &Point, key_offset: &DScalar) -> Result<[u8; 32]> {
     let spend = self.spend.as_ref().ok_or_else(|| Error::msg("wallet has no spend key"))?;
     let x = Zeroizing::new(spend.deref() + key_offset);
     let output_point = dpoint(output_key);

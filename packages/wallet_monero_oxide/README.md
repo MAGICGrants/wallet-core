@@ -26,6 +26,7 @@ MoneroWallet(backend: const OxideMoneroBackend());
 | `rust/src/file.rs` | The encrypted wallet file (Argon2id + XChaCha20-Poly1305), and the lock an open wallet holds on it. |
 | `rust/src/background.rs` | Background sync: the view-only copy, and merging it back. |
 | `rust/src/notify.rs` | Change notices to the app: a wallet whose visible state changed posts its handle to a Dart `ReceivePort` (`moxw_set_notify_port`). |
+| `rust/src/secret.rs` | Keeping secrets from being copied where they are not wiped: the library's allocator (wipes every block it frees), JSON written at its exact size, wiped request and answer trees, and a thread of its own, its stack wiped, for calls that handle the spend key, seeds or passwords. |
 | `rust/src/http.rs` | One HTTP client (Tor SOCKS, the app's CA bundle, response caps) for daemon and server, and the feed's websocket upgrade. |
 | `rust/examples/oxide_cli.rs` | Drives the same JSON API from the command line, for testing against a network. |
 | `lib/src/oxide_monero_backend.dart` | The Dart `MoneroBackend`. |
@@ -209,8 +210,32 @@ to keep monero-oxide's own rules wherever they apply:
   not scanned, as wallet2's background wallet does not: without key images,
   a send's change would look like a payment. Tested against monerod and
   Cuprate.
-- **Secrets.** Keys, masks and key offsets are `Zeroizing`; the FFI answer
-  buffer is wiped before it is freed, and Dart wipes its native request buffer.
+- **Secrets.** Keys, masks and key offsets are `Zeroizing`. What can spend or
+  unlock (the spend key, seeds, passwords, file keys) is also kept from being
+  copied anywhere it is not wiped (`rust/src/secret.rs`):
+  - the library's allocator wipes every block before freeing it, and never
+    resizes one in place, so a buffer that grows (here or in a dependency)
+    leaves no copy behind;
+  - wallet saves and FFI answers are written once, at their exact size; an
+    FFI request's parameters are taken, not cloned, and the request and the
+    answer are wiped once answered; the answer buffer is wiped before it is
+    freed, and Dart wipes its native request buffer;
+  - the calls that handle these secrets run on a thread of their own, whose
+    stack is wiped before it exits; key images wipe the stack below them;
+  - Argon2's 32 MiB of working memory is the wallet's own, and wiped;
+  - a wallet is put together on a wiped stack, in a zeroed heap block it never
+    leaves, so the bytes its empty fields leave unused hold nothing of what
+    came before (they held half the spend key, found in a wallet in background
+    mode), and closing it frees and wipes that block whole; the spend key is
+    dropped where it lies, not moved out first.
+
+  Checked in December 2026 with an instrumented allocator and scans of live
+  memory and dead stacks: after every wallet is closed, and in background
+  mode, no copy of the spend key, a seed, a password or a file key is left.
+  The seed crates' growing buffers, and on debug builds the send's future and
+  one of monero-oxide's signing buffers, are left to the allocator. Copies of
+  the view key remain in network buffers. Dart's own strings are not wiped
+  (below).
   `overflow-checks = true` in release builds, as monero-oxide recommends.
 - **No `#[doc(hidden)]` API.** monero-oxide marks its scalar/point conversions
   as outside its API commitment; this crate converts through canonical byte
@@ -459,5 +484,8 @@ password syncs the real wallet.
   several transactions; here they are refused with "too many inputs", and so
   is sending everything from a wallet with more than 60 unlocked outputs.
 - **Daemon digest authentication**, multiple accounts, view-only wallets.
-- The JSON request carries passwords and seeds as Dart strings, which Dart
-  cannot wipe (as with monero_c before).
+- Passwords and seeds reach this package as Dart strings, and seeds read
+  back leave it as one, which Dart cannot wipe (as with monero_c before).
+  The wrapper adds no copies of its own: requests are written straight into
+  native memory, wiped once answered, and answers parsed from the native
+  side's buffer.

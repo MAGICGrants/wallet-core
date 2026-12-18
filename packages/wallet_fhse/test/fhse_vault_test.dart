@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -60,6 +61,26 @@ void main() {
     expect(await FhseVault.isAvailable(), isTrue);
     expect(await FhseVault.isEngaged(), isFalse);
     expect(await FhseVault.keys(), isEmpty);
+  }, skip: skip);
+
+  test('a seed file written before it was kept as bytes still opens to the same seed', () async {
+    final seed = PolyseedSeed(newPolyseed());
+    final password = await createWallet(seed);
+    // As `_writeSeed` used to write it: `s_f` as a base64 string, encrypted.
+    final file = tmp
+        .listSync(recursive: true)
+        .whereType<File>()
+        .singleWhere((f) => f.uri.pathSegments.last == 'fhse_seed');
+    final sf = await WalletKeyTree.fhseSeedFor(seed);
+    file.writeAsStringSync(await WalletFileCrypto.encryptToBase64(base64.encode(sf), password));
+
+    expect(await FhseVault.keptUnder(password), isTrue);
+    // Setting keys up refuses a seed whose root is not the wallet password,
+    // so this is the seed that was written.
+    final setup = await FhseVault.beginSetup(walletPassword: password);
+    await setup.addKey(authenticator: FakeSecurityKey(), verification: _pin, name: 'Blue');
+    await setup.commit();
+    expect(await FhseVault.isEngaged(), isTrue);
   }, skip: skip);
 
   test('set up two keys, then unlock with either', () async {

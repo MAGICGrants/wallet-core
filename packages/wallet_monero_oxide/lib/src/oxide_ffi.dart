@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 const _libName = 'monero_oxide_ffi';
 
@@ -48,22 +50,22 @@ abstract final class OxideFfi {
     final call = lib.lookupFunction<_CallNative, _CallNative>('moxw_call');
     final free = lib.lookupFunction<_FreeNative, _FreeDart>('moxw_free');
 
-    final request = jsonEncode({'method': method, 'params': params}).toNativeUtf8();
+    // Requests can hold a password or a seed, answers a seed or a key. The
+    // caller's strings and the value returned cannot be wiped, but no other
+    // copy is made in Dart: the request is written straight into native
+    // memory (not `jsonEncode`, then `toNativeUtf8`, each a copy), and the
+    // answer parsed straight from it (not `toDartString`, then `jsonDecode`).
+    final (request, size) = nativeJson({'method': method, 'params': params});
     try {
-      final answer = call(request);
+      final answer = call(request.cast());
       try {
-        final decoded = jsonDecode(answer.toDartString()) as Map<String, Object?>;
-        if (decoded.containsKey('err')) throw OxideException(decoded['err'] as String);
-        return decoded['ok'];
+        return answerValue(answer);
       } finally {
-        // The native side wipes the answer before freeing it: answers can hold
-        // keys and seeds.
+        // The native side wipes the answer before freeing it.
         free(answer);
       }
     } finally {
-      // Requests can hold a password or a seed. Dart's own copies of those
-      // strings cannot be wiped, but this native one can.
-      request.cast<Uint8>().asTypedList(request.length).fillRange(0, request.length, 0);
+      request.asTypedList(size).fillRange(0, size, 0);
       malloc.free(request);
     }
   }
@@ -99,6 +101,124 @@ abstract final class OxideFfi {
       // No native library here: nothing will ever be posted.
     }
     return controller.stream;
+  }
+}
+
+/// The value of an answer (`{"ok": value}`), parsed from its native bytes:
+/// one Dart string for each string in it, none for the whole answer. Throws
+/// [OxideException] for `{"err": message}`.
+@visibleForTesting
+Object? answerValue(Pointer<Utf8> answer) {
+  final bytes = answer.cast<Uint8>().asTypedList(answer.length);
+  final decoded =
+      const Utf8Decoder().fuse(const JsonDecoder()).convert(bytes) as Map<String, Object?>;
+  if (decoded.containsKey('err')) throw OxideException(decoded['err'] as String);
+  return decoded['ok'];
+}
+
+/// [value] as UTF-8 JSON with a NUL after it, in native memory allocated with
+/// `malloc` at its exact size (returned with it): what `jsonEncode(value)
+/// .toNativeUtf8()` gives, but with no Dart string or buffer of it made on the
+/// way, so nothing in it is left behind in Dart's heap. For null, booleans,
+/// numbers, strings, lists and maps with string keys.
+@visibleForTesting
+(Pointer<Uint8>, int) nativeJson(Object? value) {
+  final count = _JsonWriter(null)..value(value);
+  final size = count.at + 1;
+  final memory = malloc<Uint8>(size);
+  final writer = _JsonWriter(memory.asTypedList(size))..value(value);
+  assert(writer.at == size - 1, 'the same value counted to another length');
+  writer.out![size - 1] = 0;
+  return (memory, size);
+}
+
+/// Writes JSON into [out], or with no [out] only counts its bytes.
+class _JsonWriter {
+  _JsonWriter(this.out);
+
+  final Uint8List? out;
+  var at = 0;
+
+  static const _hex = '0123456789abcdef';
+
+  void byte(int b) {
+    out?[at] = b;
+    at++;
+  }
+
+  void ascii(String text) {
+    for (var i = 0; i < text.length; i++) {
+      byte(text.codeUnitAt(i));
+    }
+  }
+
+  void value(Object? value) {
+    switch (value) {
+      case null:
+        ascii('null');
+      case bool():
+        ascii(value ? 'true' : 'false');
+      case num():
+        // Not secret, and `jsonEncode` already writes numbers as JSON wants.
+        ascii(jsonEncode(value));
+      case String():
+        string(value);
+      case List<Object?>():
+        byte(0x5B);
+        for (final (i, item) in value.indexed) {
+          if (i > 0) byte(0x2C);
+          this.value(item);
+        }
+        byte(0x5D);
+      case Map<String, Object?>():
+        byte(0x7B);
+        for (final (i, entry) in value.entries.indexed) {
+          if (i > 0) byte(0x2C);
+          string(entry.key);
+          byte(0x3A);
+          this.value(entry.value);
+        }
+        byte(0x7D);
+      default:
+        throw JsonUnsupportedObjectError(value);
+    }
+  }
+
+  /// A JSON string, its characters as UTF-8 (a lone surrogate as U+FFFD, as
+  /// `utf8.encode` writes one).
+  void string(String s) {
+    byte(0x22);
+    for (var i = 0; i < s.length; i++) {
+      var c = s.codeUnitAt(i);
+      if (c == 0x22 || c == 0x5C) {
+        byte(0x5C);
+        byte(c);
+      } else if (c < 0x20) {
+        ascii(r'\u00');
+        byte(_hex.codeUnitAt(c >> 4));
+        byte(_hex.codeUnitAt(c & 0xF));
+      } else if (c < 0x80) {
+        byte(c);
+      } else if (c < 0x800) {
+        byte(0xC0 | c >> 6);
+        byte(0x80 | c & 0x3F);
+      } else if (c >= 0xD800 &&
+          c <= 0xDBFF &&
+          i + 1 < s.length &&
+          s.codeUnitAt(i + 1) & 0xFC00 == 0xDC00) {
+        final point = 0x10000 + (c - 0xD800 << 10) + (s.codeUnitAt(++i) - 0xDC00);
+        byte(0xF0 | point >> 18);
+        byte(0x80 | point >> 12 & 0x3F);
+        byte(0x80 | point >> 6 & 0x3F);
+        byte(0x80 | point & 0x3F);
+      } else {
+        if (c >= 0xD800 && c <= 0xDFFF) c = 0xFFFD;
+        byte(0xE0 | c >> 12);
+        byte(0x80 | c >> 6 & 0x3F);
+        byte(0x80 | c & 0x3F);
+      }
+    }
+    byte(0x22);
   }
 }
 

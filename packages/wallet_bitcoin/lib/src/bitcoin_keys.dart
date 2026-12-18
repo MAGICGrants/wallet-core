@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:bip39/bip39.dart' as bip39;
@@ -83,8 +82,10 @@ openBitcoinWalletFromEncryptedBlob({
   }
 
   final decryptSw = Stopwatch()..start();
-  final json = jsonDecode(
-    await WalletFileCrypto.decryptFromBase64(blob, password, kdf: kdf),
+  final json = await WalletFileCrypto.decryptJsonFromBase64(
+    blob,
+    password,
+    kdf: kdf,
   ) as Map<String, dynamic>;
   decryptSw.stop();
 

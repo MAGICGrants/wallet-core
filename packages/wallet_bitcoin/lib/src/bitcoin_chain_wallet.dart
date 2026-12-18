@@ -446,7 +446,9 @@ class BitcoinChainWallet extends CryptoWallet {
   Future<void> _persistTo(String password) async {
     _lastPassword = password;
     final file = await _walletFile();
-    final json = jsonEncode({
+    // Holds the mnemonic and the account xprv: encrypted from bytes, with no
+    // string of the whole file ([WalletFileCrypto.encryptJsonToBase64]).
+    final json = {
       'mnemonic': _mnemonic,
       'next_receive_index': _nextReceiveIndex,
       'next_change_index': _nextChangeIndex,
@@ -461,8 +463,8 @@ class BitcoinChainWallet extends CryptoWallet {
             'script_hash': a.scriptHash,
           },
       ],
-    });
-    await writeStringAtomic(file, await WalletFileCrypto.encryptToBase64(json, password));
+    };
+    await writeStringAtomic(file, await WalletFileCrypto.encryptJsonToBase64(json, password));
   }
 
   /// This wallet's file holds the mnemonic, the account xprv, the two

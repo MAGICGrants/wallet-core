@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -40,15 +39,17 @@ class SeedStore {
     required RestorePoint from,
     required String password,
   }) async {
-    final body = jsonEncode({
+    // Encrypted from bytes, with no string of the whole file
+    // ([WalletFileCrypto.encryptJsonToBase64]).
+    final body = {
       'v': _currentVersion,
       'format': seed.format.name,
       'mnemonic': seed.mnemonic,
       if (seed.passphrase.isNotEmpty) 'passphrase': seed.passphrase,
       'restore': from.toJson(),
-    });
+    };
     final file = await _file();
-    await writeStringAtomic(file, await WalletFileCrypto.encryptToBase64(body, password));
+    await writeStringAtomic(file, await WalletFileCrypto.encryptJsonToBase64(body, password));
   }
 
   /// Decrypts and returns the stored seed, or null when no file exists.
@@ -69,8 +70,10 @@ class SeedStore {
     String password,
     Pbkdf2Kdf kdf,
   ) async {
-    final body = jsonDecode(
-      await WalletFileCrypto.decryptFromBase64(blob, password, kdf: kdf),
+    final body = await WalletFileCrypto.decryptJsonFromBase64(
+      blob,
+      password,
+      kdf: kdf,
     ) as Map<String, dynamic>;
 
     final mnemonic = body['mnemonic'] as String;

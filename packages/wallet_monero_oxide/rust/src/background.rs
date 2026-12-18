@@ -44,12 +44,9 @@ fn key_image_of(keys: &AccountKeys, output_key: &str, key_offset: &str) -> Resul
       .and_then(|v| v.try_into().ok())
       .ok_or_else(|| Error::msg("corrupt output key"))?,
   )?;
-  let offset_bytes = Zeroizing::new(
-    hex::decode(key_offset)
-      .ok()
-      .and_then(|v| <[u8; 32]>::try_from(v).ok())
-      .ok_or_else(|| Error::msg("corrupt key offset"))?,
-  );
+  let mut offset_bytes = Zeroizing::new([0u8; 32]);
+  hex::decode_to_slice(key_offset, offset_bytes.as_mut())
+    .map_err(|_| Error::msg("corrupt key offset"))?;
   let offset = dscalar(*offset_bytes)?;
   Ok(hex::encode(keys.key_image(&key, &offset)?))
 }

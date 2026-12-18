@@ -35,7 +35,8 @@ monero-seed = { git = "https://github.com/kayabaNerve/monero-wallet-util", rev =
 monero-patina = { path = "monero-patina" }
 
 curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
-zeroize = { version = "1.5", features = ["zeroize_derive", "serde"] }
+# 1.9: `optimization_barrier` and `zeroize_stack` (`src/secret.rs`).
+zeroize = { version = "1.9", features = ["zeroize_derive", "serde"] }
 subtle = "2.4"
 rand_core = { version = "0.6", features = ["getrandom"] }
 

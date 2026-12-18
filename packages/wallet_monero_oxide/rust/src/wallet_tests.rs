@@ -6,7 +6,7 @@ use super::*;
 use crate::test_support::{random_keys, temp_path};
 
 /// A node-mode wallet saved at a fresh path, with background sync set up.
-fn wallet_with_background_copy(password: &str) -> (Wallet, PathBuf) {
+fn wallet_with_background_copy(password: &str) -> (Box<Wallet>, PathBuf) {
   let path = temp_path("oxide-wallet-test");
   let keys = random_keys(Network::Testnet);
   let mut w =

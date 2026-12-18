@@ -43,8 +43,16 @@ class WebCryptoPbkdf2 extends Pbkdf2Kdf {
     required int iterations,
     required int keyLengthBytes,
   }) async {
-    final key = await Pbkdf2SecretKey.importRawKey(utf8.encode(password));
-    return key.deriveBits(keyLengthBytes * 8, Hash.sha256, salt, iterations);
+    final bytes = utf8.encode(password);
+    try {
+      // webcrypto keeps a copy of its own in the key object, which it never
+      // clears (and BoringSSL another while deriving, which it wipes as it
+      // frees); this one at least goes.
+      final key = await Pbkdf2SecretKey.importRawKey(bytes);
+      return await key.deriveBits(keyLengthBytes * 8, Hash.sha256, salt, iterations);
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
   }
 }
 
@@ -64,7 +72,12 @@ class PointyCastlePbkdf2 extends Pbkdf2Kdf {
   }) async {
     final derivator = PBKDF2KeyDerivator(HMac(SHA256Digest(), 64))
       ..init(Pbkdf2Parameters(salt, iterations, keyLengthBytes));
-    return derivator.process(Uint8List.fromList(utf8.encode(password)));
+    final bytes = utf8.encode(password);
+    try {
+      return derivator.process(bytes);
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
   }
 }
 

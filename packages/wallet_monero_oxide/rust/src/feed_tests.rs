@@ -156,7 +156,7 @@ fn mempool(hash: &str, output: &Value) -> String {
   format!("mempool:{body}")
 }
 
-fn wallet() -> (Wallet, PathBuf) {
+fn wallet() -> (Box<Wallet>, PathBuf) {
   let path = temp_path("oxide-feed-test");
   let keys = random_keys(Network::Mainnet);
   let w = Wallet::create(path.clone(), "pw", keys, Mode::Lws, SeedRecord::None, Some(100)).unwrap();

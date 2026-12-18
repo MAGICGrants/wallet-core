@@ -167,10 +167,9 @@ class EthereumChainWallet extends CryptoWallet {
     // The KDF is captured outside because static state does not cross an isolate
     // boundary, so an injected backend would revert to the default inside.
     final kdf = WalletFileCrypto.kdf;
-    final plaintext = await Isolate.run(
-      () => WalletFileCrypto.decryptFromBase64(blob, password, kdf: kdf),
-    );
-    final json = jsonDecode(plaintext) as Map<String, dynamic>;
+    final json = await Isolate.run(
+      () => WalletFileCrypto.decryptJsonFromBase64(blob, password, kdf: kdf),
+    ) as Map<String, dynamic>;
 
     _mnemonic = json['mnemonic'] as String;
     _address = json['address'] as String?;
@@ -255,12 +254,14 @@ class EthereumChainWallet extends CryptoWallet {
   Future<void> _persistTo(String password) async {
     _lastPassword = password;
     final file = await _walletFile();
-    final json = jsonEncode({
+    // Holds the mnemonic: encrypted from bytes, with no string of the whole
+    // file ([WalletFileCrypto.encryptJsonToBase64]).
+    final json = {
       'mnemonic': _mnemonic,
       'address': _address,
       'restore_date_iso': _restoreDate?.toIso8601String(),
-    });
-    await writeStringAtomic(file, await WalletFileCrypto.encryptToBase64(json, password));
+    };
+    await writeStringAtomic(file, await WalletFileCrypto.encryptJsonToBase64(json, password));
   }
 
   /// This wallet's file holds a mnemonic, an address and a restore date, and

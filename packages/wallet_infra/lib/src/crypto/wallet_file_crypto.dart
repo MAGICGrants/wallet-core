@@ -7,12 +7,24 @@ import 'package:pointycastle/export.dart';
 
 import '../logging.dart';
 import 'pbkdf2.dart';
+import 'secret_bytes.dart';
 
 /// AES-256-GCM at-rest encryption for wallet files, keyed via PBKDF2-HMAC-SHA256.
 ///
 /// Blob layout: `magic(4) | version(1) | iterations(4) | salt(32) | iv(12) | ct+tag`.
 ///
 /// Used for the seed store and the per-coin wallet cache.
+///
+/// **Wiping.** The byte buffers made here (the UTF-8 plaintext, the copy the
+/// cipher reads, the decrypted bytes) and the derived key are zeroed once
+/// used. What cannot be: Dart `String`s (a password, a decrypted text from
+/// [decryptFromBase64]); the copy of the password webcrypto keeps in its key
+/// object; pointycastle's AES round keys and the last block it buffered, which
+/// it keeps private and never clears; and copies the garbage collector made by
+/// moving a buffer before it was zeroed. Files whose
+/// contents are JSON go through [encryptJsonToBase64] and
+/// [decryptJsonFromBase64], which make no `String` of the whole plaintext:
+/// only its values become strings.
 class WalletFileCrypto {
   /// 'SKLW'. Not renamed: test builds have written blobs with it and a change
   /// buys nothing.
@@ -78,8 +90,12 @@ class WalletFileCrypto {
     int? iterations,
     Pbkdf2Kdf? kdf,
   }) async {
-    final blob = await encrypt(utf8.encode(plaintext), password, iterations: iterations, kdf: kdf);
-    return base64.encode(blob);
+    final bytes = utf8.encode(plaintext);
+    try {
+      return base64.encode(await encrypt(bytes, password, iterations: iterations, kdf: kdf));
+    } finally {
+      wipeBytes(bytes);
+    }
   }
 
   /// Decrypts a blob previously produced by [encryptToBase64].
@@ -88,9 +104,46 @@ class WalletFileCrypto {
     String password, {
     Pbkdf2Kdf? kdf,
   }) async {
-    final blob = base64.decode(base64Blob);
-    final plaintext = await decrypt(blob, password, kdf: kdf);
-    return utf8.decode(plaintext);
+    final plaintext = await decrypt(base64.decode(base64Blob), password, kdf: kdf);
+    try {
+      return utf8.decode(plaintext);
+    } finally {
+      wipeBytes(plaintext);
+    }
+  }
+
+  /// Encrypts [json] (what `jsonEncode` takes) as UTF-8 JSON, returning a
+  /// base64 blob: as `encryptToBase64(jsonEncode(json), ...)`, but written
+  /// straight to bytes, wiped once sealed, with no `String` of the whole
+  /// plaintext. For files that hold a seed or keys.
+  static Future<String> encryptJsonToBase64(
+    Object? json,
+    String password, {
+    int? iterations,
+    Pbkdf2Kdf? kdf,
+  }) async {
+    final bytes = jsonToUtf8Bytes(json);
+    try {
+      return base64.encode(await encrypt(bytes, password, iterations: iterations, kdf: kdf));
+    } finally {
+      wipeBytes(bytes);
+    }
+  }
+
+  /// Decrypts a blob of UTF-8 JSON and parses it from the bytes themselves:
+  /// as `jsonDecode(await decryptFromBase64(...))`, but with no `String` of
+  /// the whole plaintext, and the decrypted bytes wiped once parsed.
+  static Future<Object?> decryptJsonFromBase64(
+    String base64Blob,
+    String password, {
+    Pbkdf2Kdf? kdf,
+  }) async {
+    final plaintext = await decrypt(base64.decode(base64Blob), password, kdf: kdf);
+    try {
+      return const Utf8Decoder().fuse(const JsonDecoder()).convert(plaintext);
+    } finally {
+      wipeBytes(plaintext);
+    }
   }
 
   static Future<Uint8List> encrypt(
@@ -103,22 +156,28 @@ class WalletFileCrypto {
     final salt = _randomBytes(_saltLen);
     final iv = _randomBytes(_ivLen);
     final key = await _deriveKey(password, salt, rounds, kdf);
+    // The cipher reads a `Uint8List`; a copy made for it is ours to wipe.
+    final input = plaintext is Uint8List ? plaintext : Uint8List.fromList(plaintext);
+    try {
+      final cipher = GCMBlockCipher(AESEngine())
+        ..init(true, AEADParameters(KeyParameter(key), _tagLenBits, iv, Uint8List(0)));
 
-    final cipher = GCMBlockCipher(AESEngine())
-      ..init(true, AEADParameters(KeyParameter(key), _tagLenBits, iv, Uint8List(0)));
+      final ciphertext = cipher.process(input);
 
-    final ciphertext = cipher.process(Uint8List.fromList(plaintext));
+      final iterationsBytes = Uint8List(4)..buffer.asByteData().setUint32(0, rounds, Endian.big);
 
-    final iterationsBytes = Uint8List(4)..buffer.asByteData().setUint32(0, rounds, Endian.big);
-
-    final out = BytesBuilder()
-      ..add(_magic)
-      ..addByte(_version)
-      ..add(iterationsBytes)
-      ..add(salt)
-      ..add(iv)
-      ..add(ciphertext);
-    return out.toBytes();
+      final out = BytesBuilder()
+        ..add(_magic)
+        ..addByte(_version)
+        ..add(iterationsBytes)
+        ..add(salt)
+        ..add(iv)
+        ..add(ciphertext);
+      return out.toBytes();
+    } finally {
+      if (!identical(input, plaintext)) wipeBytes(input);
+      wipeBytes(key);
+    }
   }
 
   static Future<Uint8List> decrypt(List<int> blob, String password, {Pbkdf2Kdf? kdf}) async {
@@ -154,13 +213,14 @@ class WalletFileCrypto {
     final ciphertext = Uint8List.fromList(blob.sublist(offset));
 
     final key = await _deriveKey(password, salt, iterations, kdf);
-    final cipher = GCMBlockCipher(AESEngine())
-      ..init(false, AEADParameters(KeyParameter(key), _tagLenBits, iv, Uint8List(0)));
-
     try {
+      final cipher = GCMBlockCipher(AESEngine())
+        ..init(false, AEADParameters(KeyParameter(key), _tagLenBits, iv, Uint8List(0)));
       return cipher.process(ciphertext);
     } on InvalidCipherTextException {
       throw const FormatException('Wallet decryption failed (wrong password or corrupt file)');
+    } finally {
+      wipeBytes(key);
     }
   }
 
@@ -224,11 +284,59 @@ class WalletFileCrypto {
     keyLengthBytes: _keyLen,
   );
 
+  /// [json] as UTF-8 JSON bytes, as `utf8.encode(jsonEncode(json))` gives,
+  /// with no `String` made on the way. The encoder writes into buffers of its
+  /// own, which are joined into one and then wiped.
+  static Uint8List jsonToUtf8Bytes(Object? json) {
+    final sink = _ChunkSink();
+    JsonUtf8Encoder(null, null, 4096).startChunkedConversion(sink)
+      ..add(json)
+      ..close();
+    return sink.take();
+  }
+
   static Uint8List _randomBytes(int length) {
     final out = Uint8List(length);
     for (var i = 0; i < length; i++) {
       out[i] = _random.nextInt(256);
     }
+    return out;
+  }
+}
+
+/// Collects the encoder's buffers (it starts a new one each time one fills,
+/// so none is written again after it is handed over), then joins them and
+/// wipes each.
+class _ChunkSink extends ByteConversionSinkBase {
+  final _chunks = <Uint8List>[];
+  var _length = 0;
+
+  @override
+  void add(List<int> chunk) => addSlice(chunk, 0, chunk.length, false);
+
+  @override
+  void addSlice(List<int> chunk, int start, int end, bool isLast) {
+    if (end <= start) return;
+    _chunks.add(
+      chunk is Uint8List
+          ? Uint8List.sublistView(chunk, start, end)
+          : Uint8List.fromList(chunk.sublist(start, end)),
+    );
+    _length += end - start;
+  }
+
+  @override
+  void close() {}
+
+  Uint8List take() {
+    final out = Uint8List(_length);
+    var at = 0;
+    for (final chunk in _chunks) {
+      out.setRange(at, at + chunk.length, chunk);
+      at += chunk.length;
+      wipeBytes(chunk);
+    }
+    _chunks.clear();
     return out;
   }
 }
