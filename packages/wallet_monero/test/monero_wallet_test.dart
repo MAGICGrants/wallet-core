@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
@@ -38,6 +39,9 @@ TxDetails _tx({required int confirmations, int height = 3000000}) => TxDetails(
 );
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   late Directory tmp;
   late FakeMoneroBackend backend;
   late MoneroWallet wallet;

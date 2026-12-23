@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:local_auth_platform_interface/local_auth_platform_interface.dart';
 import 'package:wallet_infra/wallet_infra.dart';
 
 /// App Lock is always on: the gates in front of the seed and secret keys always
@@ -85,4 +86,69 @@ void main() {
       expect(await BiometricAuth.isAvailable(), isTrue);
     });
   });
+
+  // The channel above only carries PlatformExceptions. The device plugins
+  // answer with LocalAuthExceptions, so these stand in for the plugin itself.
+  group('confirmOwner, on a device plugin\'s own errors', () {
+    final original = LocalAuthPlatform.instance;
+    tearDown(() => LocalAuthPlatform.instance = original);
+
+    Future<BiometricAuthResult> confirm(LocalAuthExceptionCode code, {required bool hasLock}) {
+      LocalAuthPlatform.instance = _Device(code, hasLock: hasLock);
+      return BiometricAuth.confirmOwner(reason: 'reveal the seed');
+    }
+
+    for (final code in [
+      LocalAuthExceptionCode.userCanceled,
+      LocalAuthExceptionCode.systemCanceled,
+      LocalAuthExceptionCode.timeout,
+    ]) {
+      test('a prompt closed unanswered (${code.name}) fails, whatever the lock', () async {
+        expect(await confirm(code, hasLock: true), BiometricAuthResult.failed);
+        expect(await confirm(code, hasLock: false), BiometricAuthResult.failed);
+      });
+    }
+
+    test('no error lets anyone past a device that has a lock', () async {
+      for (final code in LocalAuthExceptionCode.values) {
+        expect(
+          await confirm(code, hasLock: true),
+          isNot(BiometricAuthResult.authenticated),
+          reason: code.name,
+        );
+      }
+    });
+
+    test('a lockout is an error, not a declined prompt', () async {
+      expect(
+        await confirm(LocalAuthExceptionCode.temporaryLockout, hasLock: true),
+        BiometricAuthResult.error,
+      );
+    });
+
+    test('a device with no lock at all has nothing to ask: it passes', () async {
+      expect(
+        await confirm(LocalAuthExceptionCode.noCredentialsSet, hasLock: false),
+        BiometricAuthResult.authenticated,
+      );
+    });
+  });
+}
+
+/// A device whose plugin refuses every prompt with [code].
+class _Device extends LocalAuthPlatform {
+  _Device(this.code, {required this.hasLock});
+
+  final LocalAuthExceptionCode code;
+  final bool hasLock;
+
+  @override
+  Future<bool> authenticate({
+    required String localizedReason,
+    required Iterable<AuthMessages> authMessages,
+    AuthenticationOptions options = const AuthenticationOptions(),
+  }) async => throw LocalAuthException(code: code);
+
+  @override
+  Future<bool> isDeviceSupported() async => hasLock;
 }

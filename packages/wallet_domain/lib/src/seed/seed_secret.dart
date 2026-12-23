@@ -4,8 +4,8 @@ import 'dart:typed_data';
 
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:pointycastle/export.dart';
-import 'package:polyseed/polyseed.dart';
 
+import 'monero_seed_codec.dart';
 import 'seed.dart';
 
 /// Carrot's keyed hash: BLAKE2b with the "Monero" personalisation over a
@@ -121,24 +121,29 @@ class SeedSecret {
     final format = seed.format;
     final mnemonic = seed.mnemonic;
     final passphrase = seed.passphrase;
-    return Isolate.run(() => deriveSync(format, mnemonic, passphrase, purpose, account: account));
+    // Read out here: static state does not cross into the spawned isolate.
+    final codec = format == SeedFormat.polyseed ? MoneroSeedCodec.current : null;
+    return Isolate.run(
+      () => deriveSync(format, mnemonic, passphrase, purpose, account: account, codec: codec),
+    );
   }
 
   /// [derive], on the calling isolate. For tests and for code already off the
-  /// UI isolate.
+  /// UI isolate, which has to pass a [codec] where none is installed.
   static Uint8List deriveSync(
     SeedFormat format,
     String mnemonic,
     String passphrase,
     SeedPurpose purpose, {
     int account = defaultAccount,
+    MoneroSeedCodec? codec,
   }) {
     switch (format) {
       case SeedFormat.polyseed:
         if (passphrase.isNotEmpty) {
           throw const SeedSecretUnavailable('polyseed offset passphrases are not supported');
         }
-        final rp = polyseedBase(mnemonic);
+        final rp = polyseedBase(mnemonic, codec: codec);
         try {
           // `o` is empty: no offset passphrase.
           return carrotHash32(rp, purpose.domain);
@@ -165,13 +170,8 @@ class SeedSecret {
   ///
   /// An encrypted polyseed is used as decoded, without its passphrase; that is
   /// the same (wrong) wallet the restore produces.
-  static Uint8List polyseedBase(String mnemonic) {
-    final seed = Polyseed.decode(
-      mnemonic,
-      PolyseedLang.getByPhrase(mnemonic),
-      PolyseedCoin.POLYSEED_MONERO,
-    );
-    final full = seed.generateKey(PolyseedCoin.POLYSEED_MONERO, 64);
+  static Uint8List polyseedBase(String mnemonic, {MoneroSeedCodec? codec}) {
+    final full = (codec ?? MoneroSeedCodec.current).polyseedKey(mnemonic);
     final rp = Uint8List.fromList(full.sublist(32, 64));
     full.fillRange(0, full.length, 0);
     return rp;

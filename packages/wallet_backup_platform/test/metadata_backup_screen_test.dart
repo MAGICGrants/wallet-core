@@ -8,6 +8,7 @@ import 'package:wallet_backup/wallet_backup.dart' show MetadataBackupService;
 import 'package:wallet_backup_platform/backup_ui.dart';
 import 'package:wallet_backup_platform/wallet_backup_platform.dart';
 import 'package:wallet_ui/wallet_ui.dart' show BrandButton, BrandSwitch, OptionCard;
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
@@ -18,6 +19,9 @@ import 'support/fake_sync_folder.dart';
 /// test host): the manual backup file, and what is kept on this device.
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   late Directory tmp;
 
   setUp(() async {

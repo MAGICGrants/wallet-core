@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_backup/wallet_backup.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
@@ -124,6 +125,9 @@ TxDetails sentTx() => TxDetails(
 );
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   late Directory tmp;
   late MemoryLocation cloud;
 

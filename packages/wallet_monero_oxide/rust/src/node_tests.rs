@@ -369,6 +369,7 @@ fn wallet(port: u16, restore: Option<u64>) -> Wallet {
     conn: None,
     connected: false,
     pool: Default::default(),
+    scanner: None,
     _lock: crate::file::Lock::none(),
     network: tokio::sync::watch::Sender::new(0),
     for_main: Default::default(),
@@ -896,6 +897,131 @@ async fn payments_are_found_and_move_the_subaddress_window_on() {
   );
   assert_eq!(max_subaddress, 300);
   assert_eq!(balance, 7_000_000_000_000 + 2 * REWARD);
+}
+
+/// How far the scanner the wallet keeps between syncs reaches; `None` when it
+/// keeps none.
+fn kept_window(cell: &WalletCell) -> Option<u32> {
+  cell.with(|w| Ok(w.scanner.as_ref().map(|s| s.window))).unwrap()
+}
+
+/// Widen the kept scanner to 250, past the 200 a new one would cover for these
+/// wallets, so that the two can be told apart.
+fn mark_scanner(cell: &WalletCell) {
+  cell
+    .with(|w| {
+      w.scanner.as_mut().expect("a kept scanner").cover(50);
+      Ok(())
+    })
+    .unwrap();
+  assert_eq!(kept_window(cell), Some(250));
+}
+
+#[tokio::test]
+async fn the_scanner_is_kept_from_one_sync_to_the_next() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2000, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  assert_eq!(kept_window(&cell), None);
+  cell.sync_once().await.unwrap();
+  assert_eq!(kept_window(&cell), Some(200));
+  mark_scanner(&cell);
+
+  // With nothing new, and with a new block.
+  cell.sync_once().await.unwrap();
+  assert_eq!(kept_window(&cell), Some(250));
+  chain.lock().unwrap().tip = 2001;
+  cell.sync_once().await.unwrap();
+  assert_eq!(kept_window(&cell), Some(250));
+
+  // A subaddress handed out since, beyond what it covered, is scanned for in
+  // the next block...
+  let mined = cell
+    .with(|w| {
+      w.address(0, 600)?;
+      Ok(payment_to(&w.keys, 600))
+    })
+    .unwrap();
+  {
+    let mut chain = chain.lock().unwrap();
+    chain.payments = [(2002, mined)].into();
+    chain.tip = 2002;
+  }
+  cell.sync_once().await.unwrap();
+  let found = cell.with(|w| Ok(w.data.outputs.last().map(|o| (o.height, o.subaddress)))).unwrap();
+  assert_eq!(found, Some((Some(2002), 600)));
+  assert_eq!(kept_window(&cell), Some(800));
+
+  // ... and in the pool, with no new block.
+  let pending = cell
+    .with(|w| {
+      w.address(0, 900)?;
+      Ok(pool_tx(Some((&w.keys, 1000)), 1_500_000_000_000, &[], 0, None))
+    })
+    .unwrap();
+  add_to_pool(&chain, &[&pending]);
+  cell.sync_once().await.unwrap();
+  let found = entry(&cell, &pending.hash).expect("the pool payment is listed");
+  assert_eq!(found["subaddrIndex"], "1000");
+  assert_eq!(kept_window(&cell), Some(1100));
+}
+
+#[tokio::test]
+async fn a_sync_that_fails_keeps_the_scanner() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2000, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  cell.sync_once().await.unwrap();
+  mark_scanner(&cell);
+
+  // A batch that fails the scan's checks.
+  {
+    let mut chain = chain.lock().unwrap();
+    chain.tip = 2001;
+    chain.ringct_shift = 5;
+  }
+  assert!(cell.sync_once().await.is_err());
+  assert_eq!(kept_window(&cell), Some(250));
+
+  // A download that fails.
+  {
+    let mut chain = chain.lock().unwrap();
+    chain.ringct_shift = 0;
+    chain.drop_once = Some(2001);
+  }
+  assert!(cell.sync_once().await.is_err());
+  assert_eq!(kept_window(&cell), Some(250));
+
+  cell.sync_once().await.unwrap();
+  assert_eq!(cursor(&cell).1, Some(2002));
+  assert_eq!(kept_window(&cell), Some(250));
+}
+
+/// A pause or a change of server drops a sync where it is, and its scanner
+/// with it if it was scanning. The next sync makes one that covers all the
+/// wallet handed out.
+#[tokio::test]
+async fn a_scanner_lost_with_a_stopped_scan_is_made_again() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2000, ..Default::default() }));
+  let cell = synced_cell(&chain).await;
+  cell.sync_once().await.unwrap();
+  let payment = cell
+    .with(|w| {
+      w.address(0, 600)?;
+      drop(w.take_scanner()?);
+      Ok(payment_to(&w.keys, 750))
+    })
+    .unwrap();
+  assert_eq!(kept_window(&cell), None);
+
+  {
+    let mut chain = chain.lock().unwrap();
+    chain.payments = [(2001, payment)].into();
+    chain.tip = 2001;
+  }
+  cell.sync_once().await.unwrap();
+
+  let found = cell.with(|w| Ok(w.data.outputs.last().map(|o| (o.height, o.subaddress)))).unwrap();
+  assert_eq!(found, Some((Some(2001), 750)));
+  assert_eq!(kept_window(&cell), Some(950));
 }
 
 /// Blocks from `start` on, each paying the subaddress in `payments` (0: the
@@ -1703,6 +1829,48 @@ fn saving_wallet_with_copy(port: u16) -> (Wallet, PathBuf) {
   w.store().unwrap();
   w.setup_background_sync(2, "test password", "cache password").unwrap();
   (w, path)
+}
+
+/// The view key is the same in background mode, so the scanner carries on
+/// through it and after it.
+#[tokio::test]
+async fn the_scanner_is_kept_through_background_mode() {
+  let chain = Arc::new(Mutex::new(Chain { tip: 2000, ..Default::default() }));
+  let port = serve(daemon(chain.clone())).await;
+  let (w, path) = saving_wallet_with_copy(port);
+  let payments = [3, 4].map(|index| payment_to(&w.keys, index));
+  let cell = WalletCell::new(Ok(w));
+  cell.sync_once().await.unwrap();
+  mark_scanner(&cell);
+  let mine = |height, payment| {
+    let mut chain = chain.lock().unwrap();
+    chain.payments.insert(height, payment);
+    chain.tip = height;
+  };
+  // The newest output: its height, subaddress, and whether its key image is
+  // known, which takes the spend key.
+  let newest = || {
+    cell
+      .with(|w| {
+        let output = w.data.outputs.last().expect("an output");
+        Ok((output.height, output.subaddress, !output.key_image.is_empty()))
+      })
+      .unwrap()
+  };
+
+  cell.with(|w| w.start_background_mode()).unwrap();
+  mine(2001, payments[0]);
+  cell.sync_once().await.unwrap();
+  assert_eq!(newest(), (Some(2001), 3, false));
+  assert_eq!(kept_window(&cell), Some(250));
+
+  cell.with(|w| w.stop_background_mode("test password")).unwrap();
+  assert_eq!(newest(), (Some(2001), 3, true), "merged into the main wallet");
+  mine(2002, payments[1]);
+  cell.sync_once().await.unwrap();
+  assert_eq!(newest(), (Some(2002), 4, true));
+  assert_eq!(kept_window(&cell), Some(250));
+  remove_with_copy(&path);
 }
 
 /// A transaction paying `RECIPIENT`, with a recognisable key.

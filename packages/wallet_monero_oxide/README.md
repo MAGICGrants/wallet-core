@@ -13,10 +13,10 @@ MoneroWallet(backend: const OxideMoneroBackend());
 
 | Path | What |
 |---|---|
-| `rust/src/lib.rs` | The C surface: `moxw_call` (JSON request in, JSON answer out) and `moxw_free` (wipes, then frees, the answer). |
+| `rust/src/lib.rs` | The C surface: `moxw_call` (JSON request in, JSON answer out), `moxw_free` (wipes, then frees, the answer), `moxw_set_notify_port` and `moxw_pbkdf2_sha256`. |
 | `rust/src/api.rs` | Request dispatch, one method per `MoneroBackend` method; integer handles. |
 | `rust/src/keys.rs` | Account keys, addresses, subaddress offsets, key images. |
-| `rust/src/seed.rs` | Polyseed and 25-word seeds (`polyseed`, `monero-seed`). |
+| `rust/src/seed.rs` | Polyseed and 25-word seeds (`polyseed`, `monero-seed`), for restoring wallets and for wallet_domain's `MoneroSeedCodec`. |
 | `rust/src/node.rs` | Node mode: scanning with monero-oxide's `Scanner` over a daemon. |
 | `rust/src/lws_sync.rs` | Light-wallet mode: the server's answers checked against the keys and turned into the wallet's outputs and history. |
 | `rust/src/feed.rs` | Light-wallet mode's push channel, monero-lws's `/feed` websocket, applied to the wallet: the view, checks, and the background stream. |
@@ -24,15 +24,18 @@ MoneroWallet(backend: const OxideMoneroBackend());
 | `rust/src/send.rs` | Coin selection and `SignableTransaction` for both modes. |
 | `rust/src/state.rs` | What a wallet persists; balances. |
 | `rust/src/file.rs` | The encrypted wallet file (Argon2id + XChaCha20-Poly1305), and the lock an open wallet holds on it. |
+| `rust/src/kdf.rs` | PBKDF2-HMAC-SHA256 for wallet_infra's `WalletFileCrypto` (the seed store, the per-coin caches), which is not this crate's wallet file. |
 | `rust/src/background.rs` | Background sync: the view-only copy, and merging it back. |
 | `rust/src/notify.rs` | Change notices to the app: a wallet whose visible state changed posts its handle to a Dart `ReceivePort` (`moxw_set_notify_port`). |
 | `rust/src/secret.rs` | Keeping secrets from being copied where they are not wiped: the library's allocator (wipes every block it frees), JSON written at its exact size, wiped request and answer trees, and a thread of its own, its stack wiped, for calls that handle the spend key, seeds or passwords. |
 | `rust/src/http.rs` | One HTTP client (Tor SOCKS, the app's CA bundle, response caps) for daemon and server, and the feed's websocket upgrade. |
 | `rust/examples/oxide_cli.rs` | Drives the same JSON API from the command line, for testing against a network. |
 | `lib/src/oxide_monero_backend.dart` | The Dart `MoneroBackend`. |
+| `lib/src/oxide_pbkdf2.dart` | The Dart `Pbkdf2Kdf` on `kdf.rs`. |
+| `lib/src/oxide_seed_codec.dart` | The Dart `MoneroSeedCodec` on `seed.rs`. |
 
 All monero-oxide crates are pinned to one commit (`3c0222e`); the seed crates
-come from the same author's `monero-wallet-util` (`797fe70`).
+come from its companion repository, `monero-wallet-util` (`011f90d`).
 
 ## What it keeps from monero-oxide
 

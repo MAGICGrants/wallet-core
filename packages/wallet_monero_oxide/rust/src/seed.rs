@@ -3,7 +3,12 @@
 //! Both through the crates written alongside monero-oxide (`polyseed`,
 //! `monero-seed`). Neither crate guesses the language, so a phrase is tried
 //! against each word list in turn; the checksum makes a wrong-language match
-//! negligible, the same approach tevador's `polyseed_decode` takes.
+//! negligible. A Polyseed that still decodes to two different seeds (the two
+//! Chinese lists share words) is refused, as tevador's `polyseed_decode` does.
+//!
+//! Three things that decoder checks and the `polyseed` crate leaves to its
+//! caller are done here: the text's Unicode form, the number of words, and that
+//! what is typed past a word's first four letters belongs to it.
 //!
 //! Seed passphrases ("seed offsets") are not supported by this proof of
 //! concept. wallet2 applies them to the derived key with CryptoNight
@@ -11,12 +16,21 @@
 //! dependency tree yet; a phrase with a passphrase is refused rather than
 //! silently restored to a different wallet.
 
+use std::panic::catch_unwind;
+
+use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
 
 use monero_seed::{Language as LegacyLanguage, Seed as LegacySeed};
 use polyseed::{Language as PolyLanguage, Polyseed};
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  kdf::pbkdf2_sha256,
+};
+
+/// The words in every Polyseed.
+const POLYSEED_WORDS: usize = 16;
 
 const POLY_LANGUAGES: [PolyLanguage; 10] = [
   PolyLanguage::English,
@@ -47,8 +61,13 @@ const LEGACY_LANGUAGES: [LegacyLanguage; 13] = [
   LegacyLanguage::DeprecatedEnglish,
 ];
 
-fn normalize(phrase: &str) -> Zeroizing<String> {
-  Zeroizing::new(phrase.split_whitespace().collect::<Vec<_>>().join(" "))
+/// `characters` as text with one space between words. Its Unicode form is the
+/// caller's to choose, since the crates compare text as it is and their word
+/// lists differ: Polyseed's are decomposed (NFKD) and the 25-word seeds'
+/// composed (NFC). Keyboards type the composed form.
+fn normalize(characters: impl Iterator<Item = char>) -> Zeroizing<String> {
+  let text = Zeroizing::new(characters.collect::<String>());
+  Zeroizing::new(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn refuse_passphrase(passphrase: &str) -> Result<()> {
@@ -59,22 +78,77 @@ fn refuse_passphrase(passphrase: &str) -> Result<()> {
   }
 }
 
-/// A decoded Polyseed.
-pub struct DecodedPolyseed {
-  pub seed: Polyseed,
-}
-
 /// Decode a Polyseed phrase. The error string keeps wallet2's wording
 /// ("Failed polyseed decode"), which the Dart layer matches on.
-pub fn decode_polyseed(phrase: &str, passphrase: &str) -> Result<DecodedPolyseed> {
+pub fn decode_polyseed(phrase: &str, passphrase: &str) -> Result<Polyseed> {
   refuse_passphrase(passphrase)?;
-  let phrase = normalize(phrase);
+  let failed = || Error::msg("Failed polyseed decode");
+  let phrase = normalize(phrase.nfkd());
+  // The crate panics on more words, and reads fewer as if the first word of
+  // the list stood in for the rest.
+  if phrase.split(' ').count() != POLYSEED_WORDS {
+    return Err(failed());
+  }
+  let mut found: Option<Polyseed> = None;
   for language in POLY_LANGUAGES {
-    if let Ok(seed) = Polyseed::from_string(language, phrase.clone()) {
-      return Ok(DecodedPolyseed { seed });
+    let Ok(seed) = Polyseed::from_string(language, phrase.clone()) else { continue };
+    if !spells(&phrase, &seed.to_string()) {
+      continue;
+    }
+    match &found {
+      None => found = Some(seed),
+      Some(first) if same_seed(first, &seed) => {}
+      Some(_) => return Err(failed()),
     }
   }
-  Err(Error::msg("Failed polyseed decode"))
+  found.ok_or_else(failed)
+}
+
+/// Whether each word of `typed` is the word of `full` in its place, or the
+/// start of it. The crate has matched the first four letters already, but looks
+/// at nothing after them. Accents may be left out, as it allows: only ASCII is
+/// compared, which in the lists with other scripts, matched whole, is nothing.
+fn spells(typed: &str, full: &str) -> bool {
+  typed.split(' ').zip(full.split(' ')).all(|(typed, full)| {
+    let mut full = full.chars().filter(char::is_ascii);
+    typed.chars().filter(char::is_ascii).all(|c| full.next() == Some(c))
+  })
+}
+
+fn same_seed(a: &Polyseed, b: &Polyseed) -> bool {
+  a.entropy() == b.entropy() && a.birthday() == b.birthday() && a.features() == b.features()
+}
+
+/// A new English Polyseed, created now.
+pub fn new_polyseed() -> Polyseed {
+  Polyseed::new(&mut rand_core::OsRng, PolyLanguage::English)
+}
+
+/// The phrase of `seed`, every word in full and composed as a keyboard types
+/// it: the form to show, store and compare.
+pub fn polyseed_phrase(seed: &Polyseed) -> Zeroizing<String> {
+  Zeroizing::new(seed.to_string().nfc().collect())
+}
+
+/// 64 bytes of the reference library's `polyseed_keygen`, for Monero: the
+/// spend key's 32, which are all [`Polyseed::key`] gives, and 32 that no wallet
+/// uses for keys. wallet-core derives its seed secrets from the latter.
+pub fn polyseed_key_64(seed: &Polyseed) -> Zeroizing<[u8; 64]> {
+  // The crate's own constants, which it does not export. A test holds this to
+  // `Polyseed::key`.
+  const EPOCH: u64 = 1_635_768_000;
+  const TIME_STEP: u64 = 2_629_746;
+  const ITERATIONS: u32 = 10_000;
+  let birthday = (seed.birthday() - EPOCH) / TIME_STEP;
+  let mut salt = [0; 32];
+  salt[.. 12].copy_from_slice(b"POLYSEED key");
+  salt[13 .. 16].fill(0xff);
+  // 16 .. 20 is the coin: Monero's is 0.
+  salt[20 .. 24].copy_from_slice(&birthday.to_le_bytes()[.. 4]);
+  salt[24] = seed.features();
+  let mut key = Zeroizing::new([0; 64]);
+  pbkdf2_sha256(seed.entropy().as_slice(), &salt, ITERATIONS, key.as_mut_slice());
+  key
 }
 
 /// Decode a 25-word (or 24-word, checksum-less) legacy phrase to the private
@@ -85,9 +159,11 @@ pub fn decode_legacy(
   passphrase: &str,
 ) -> Result<(Zeroizing<[u8; 32]>, LegacyLanguage)> {
   refuse_passphrase(passphrase)?;
-  let phrase = normalize(phrase);
+  let phrase = normalize(phrase.nfc());
   for language in LEGACY_LANGUAGES {
-    if let Ok(seed) = LegacySeed::from_string(language, phrase.clone()) {
+    // The crate panics where three words give a number past 32 bits.
+    let decoded = catch_unwind(|| LegacySeed::from_string(language, phrase.clone()));
+    if let Ok(Ok(seed)) = decoded {
       return Ok((seed.entropy(), language));
     }
   }
@@ -150,8 +226,105 @@ mod tests {
       let seed = Polyseed::new(&mut OsRng, language);
       let phrase = seed.to_string();
       let decoded = decode_polyseed(&phrase, "").unwrap();
-      assert_eq!(decoded.seed.key(), seed.key());
+      assert_eq!(decoded.key(), seed.key());
     }
+  }
+
+  /// `count` seeds in each language, of any birthday the format holds.
+  fn polyseeds(count: usize) -> impl Iterator<Item = Polyseed> {
+    use rand_core::RngCore as _;
+    POLY_LANGUAGES.into_iter().flat_map(move |language| {
+      (0 .. count).map(move |_| {
+        let entropy = Polyseed::new(&mut OsRng, language).entropy().clone();
+        let birthday = 1_635_768_000 + (u64::from(OsRng.next_u32()) % (1024 * 2_629_746));
+        Polyseed::from(language, 0, birthday, entropy).unwrap()
+      })
+    })
+  }
+
+  #[test]
+  fn polyseeds_decode_in_either_unicode_form() {
+    for seed in polyseeds(20) {
+      let phrase = seed.to_string();
+      for text in [phrase.nfkd().collect::<String>(), phrase.nfc().collect()] {
+        let decoded = decode_polyseed(&text, "").unwrap();
+        assert!(same_seed(&decoded, &seed), "{text}");
+        assert_eq!(*polyseed_phrase(&decoded), phrase.nfc().collect::<String>());
+      }
+    }
+  }
+
+  #[test]
+  fn legacy_seeds_decode_in_either_unicode_form() {
+    for language in LEGACY_LANGUAGES {
+      if language == LegacyLanguage::DeprecatedEnglish {
+        continue;
+      }
+      for _ in 0 .. 5 {
+        let seed = LegacySeed::new(&mut OsRng, language);
+        let phrase = seed.to_string();
+        for text in [phrase.nfd().collect::<String>(), phrase.nfc().collect()] {
+          assert_eq!(decode_legacy(&text, "").unwrap().0, seed.entropy(), "{text}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn a_polyseed_has_sixteen_words() {
+    let phrase = Polyseed::new(&mut OsRng, PolyLanguage::English).to_string();
+    assert!(decode_polyseed(&format!("{} abandon", *phrase), "").is_err());
+    assert!(decode_polyseed(&["abandon"; 17].join(" "), "").is_err());
+    assert!(decode_polyseed("", "").is_err());
+    // A seed whose last word is the list's first (its ten bits of the secret,
+    // and the birthday's lowest, are 0), which is also what the crate reads for
+    // a word that is not there.
+    let mut entropy = Polyseed::new(&mut OsRng, PolyLanguage::English).entropy().clone();
+    entropy[17] &= 0xf0;
+    entropy[18] = 0;
+    let seed = Polyseed::from(PolyLanguage::English, 0, 1_635_768_000, entropy).unwrap();
+    let phrase = seed.to_string();
+    let short = phrase.strip_suffix(" abandon").unwrap().to_owned();
+    assert!(Polyseed::from_string(PolyLanguage::English, Zeroizing::new(short.clone())).is_ok());
+    assert!(decode_polyseed(&short, "").is_err());
+  }
+
+  #[test]
+  fn a_polyseed_word_may_be_shortened_but_not_misspelled() {
+    let seed = decode_polyseed(RAVEN, "").unwrap();
+    let four = |word: &str| word[.. word.len().min(4)].to_owned();
+    let short = RAVEN.split(' ').map(four).collect::<Vec<_>>().join(" ");
+    assert_eq!(*polyseed_phrase(&decode_polyseed(&short, "").unwrap()), RAVEN);
+    assert!(same_seed(&decode_polyseed(&short, "").unwrap(), &seed));
+    for wrong in ["infamy", "infants"] {
+      assert!(decode_polyseed(&RAVEN.replace("infant", wrong), "").is_err(), "{wrong}");
+    }
+  }
+
+  /// `r_p` from the reference C library, as `seed_secret_test.dart` has it.
+  const RAVEN: &str =
+    "raven tail swear infant grief assist regular lamp duck valid someone little \
+                       harsh puppy airport language";
+
+  #[test]
+  fn the_long_key_starts_with_the_spend_key() {
+    let key = polyseed_key_64(&decode_polyseed(RAVEN, "").unwrap());
+    assert_eq!(
+      hex::encode(&key[32 ..]),
+      "4fc0b85f6898ac7a75bcf7662edbc14160b9dca3ccb0b110a327b53ede5a4926"
+    );
+    for seed in polyseeds(2) {
+      assert_eq!(polyseed_key_64(&seed)[.. 32], *seed.key());
+    }
+  }
+
+  #[test]
+  fn an_out_of_range_legacy_phrase_is_refused() {
+    // Three of its words give a number past 2^32; the checksum is valid.
+    let phrase = "hemlock abducts abbey hacksaw boil superior inroads epoxy exhale orders \
+                  cavernous second brunt saved richly lower upgrade hitched launching deepest \
+                  mostly playful layout lower hemlock";
+    assert!(decode_legacy(phrase, "").is_err());
   }
 
   #[test]
@@ -198,7 +371,7 @@ mod known_answers {
       "",
     )
     .unwrap();
-    let keys = AccountKeys::from_spend_bytes(decoded.seed.key(), Network::Stagenet).unwrap();
+    let keys = AccountKeys::from_spend_bytes(decoded.key(), Network::Stagenet).unwrap();
     assert_eq!(
       keys.address(0, 0).unwrap().to_string(),
       "56hNZTVouEDhDZfofcaUjWaKN2DPpyZjW4jJfa36BAHtR9FwTvgzf17hX4eN4v7vazgdjZqnK6cGvLZGRz7X168ZRmWi3XB"

@@ -5,8 +5,8 @@ version: 0.1.0
 resolution: workspace
 
 environment:
-  sdk: 3.13.7
-  flutter: 3.47.9
+  sdk: 3.14.3
+  flutter: 3.50.3
 
 dependencies:
   flutter:
@@ -15,7 +15,13 @@ dependencies:
   # this way so wallet_monero itself carries no native library.
   wallet_monero:
     path: ../wallet_monero
-  ffi: 2.1.4
+  # For `Pbkdf2Kdf` and `MoneroSeedCodec`, which `OxidePbkdf2` and
+  # `OxideSeedCodec` implement.
+  wallet_infra:
+    path: ../wallet_infra
+  wallet_domain:
+    path: ../wallet_domain
+  ffi: 2.2.0
 
 dev_dependencies:
   flutter_test:

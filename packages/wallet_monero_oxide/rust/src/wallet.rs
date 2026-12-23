@@ -69,6 +69,16 @@ pub struct Wallet {
   pub connected: bool,
   /// Node mode: what the pool holds for this wallet, kept in memory only.
   pub pool: node::PoolView,
+  /// Node mode: the scanner, with the wallet's subaddresses registered, kept
+  /// in memory from one sync to the next. Registering one derives its key,
+  /// and a wallet can have thousands: doing it again at every sync was most
+  /// of the work of a sync that found nothing new. `None` until the first
+  /// scan, and while a scan has it ([`Self::take_scanner`]). It holds the view
+  /// key and no other secret, so background mode carries on with it.
+  ///
+  /// Boxed, so that a `None` has no unused bytes to bring along
+  /// ([`Self::assemble`]), and handing it to a scan moves only a pointer.
+  pub scanner: Option<Box<node::SubaddressScanner>>,
   /// This wallet's hold on its file, so that no other copy of the app opens
   /// it meanwhile; released when the wallet is dropped.
   pub _lock: file::Lock,
@@ -138,8 +148,8 @@ impl Wallet {
     restore_height: Option<u64>,
   ) -> Result<Box<Self>> {
     let decoded = seed::decode_polyseed(mnemonic, offset)?;
-    let keys = AccountKeys::from_spend_bytes(decoded.seed.key(), network_from(network)?)?;
-    let seed = SeedRecord::Polyseed { phrase: decoded.seed.to_string() };
+    let keys = AccountKeys::from_spend_bytes(decoded.key(), network_from(network)?)?;
+    let seed = SeedRecord::Polyseed { phrase: seed::polyseed_phrase(&decoded) };
     Self::create(path, password, keys, mode, seed, restore_height)
   }
 
@@ -178,6 +188,17 @@ impl Wallet {
       self.data.max_subaddress = index;
     }
     Ok(address)
+  }
+
+  /// The wallet's scanner, to scan with outside the lock: the one kept from
+  /// the last scan, or else a new one. Whoever takes it puts it back in
+  /// [`Self::scanner`]. A scan stopped partway (by a pause or a change of
+  /// server) does not, and the next one starts from a new scanner.
+  pub fn take_scanner(&mut self) -> Result<Box<node::SubaddressScanner>> {
+    match self.scanner.take() {
+      Some(scanner) => Ok(scanner),
+      None => Ok(Box::new(node::SubaddressScanner::new(self.keys.view_pair()?))),
+    }
   }
 
   /// Seal the wallet file under a new password, and save.
@@ -468,6 +489,7 @@ impl Wallet {
         conn: None,
         connected: false,
         pool: node::PoolView::default(),
+        scanner: None,
         _lock: lock,
         network: tokio::sync::watch::Sender::new(0),
         for_main: ForMain::default(),

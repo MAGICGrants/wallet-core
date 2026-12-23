@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:polyseed/polyseed.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_fhse/security_keys_ui.dart' show securityKeysState;
 import 'package:wallet_fhse/wallet_fhse.dart';
@@ -13,21 +13,21 @@ import 'package:wallet_infra/wallet_infra.dart';
 import 'support/fake_security_key.dart';
 import 'support/host_library.dart';
 
-String newPolyseed() => Polyseed.create().encode(
-  PolyseedLang.getByEnglishName('English'),
-  PolyseedCoin.POLYSEED_MONERO,
-);
+String newPolyseed() => MoneroSeedCodec.current.newPolyseed();
 
 const _pin = KeyVerification.pin('123456');
 const _sparePin = KeyVerification.pin('654321');
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   final skip = useHostLibrary();
   late Directory tmp;
   late MemorySecretStore secrets;
 
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() {
     tmp = Directory.systemTemp.createTempSync('fhse_vault');

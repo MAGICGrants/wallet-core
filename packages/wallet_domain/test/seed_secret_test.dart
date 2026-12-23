@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 
 String hex(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
@@ -14,6 +15,9 @@ Uint8List unhex(String s) => Uint8List.fromList([
 /// SLIP-21 and Carrot's hash (stdlib `hashlib`), which also reproduces the
 /// SLIP-21 spec's own vector.
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   const raven =
       'raven tail swear infant grief assist regular lamp duck valid someone little harsh '
       'puppy airport language';

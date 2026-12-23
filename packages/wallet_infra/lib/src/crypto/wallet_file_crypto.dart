@@ -18,10 +18,9 @@ import 'secret_bytes.dart';
 /// **Wiping.** The byte buffers made here (the UTF-8 plaintext, the copy the
 /// cipher reads, the decrypted bytes) and the derived key are zeroed once
 /// used. What cannot be: Dart `String`s (a password, a decrypted text from
-/// [decryptFromBase64]); the copy of the password webcrypto keeps in its key
-/// object; pointycastle's AES round keys and the last block it buffered, which
-/// it keeps private and never clears; and copies the garbage collector made by
-/// moving a buffer before it was zeroed. Files whose
+/// [decryptFromBase64]); pointycastle's AES round keys and the last block it
+/// buffered, which it keeps private and never clears; and copies the garbage
+/// collector made by moving a buffer before it was zeroed. Files whose
 /// contents are JSON go through [encryptJsonToBase64] and
 /// [decryptJsonFromBase64], which make no `String` of the whole plaintext:
 /// only its values become strings.
@@ -224,13 +223,18 @@ class WalletFileCrypto {
     }
   }
 
-  /// Key derivation backend. Defaults to native BoringSSL.
+  /// Key derivation backend. The app sets it once in every isolate that has an
+  /// entry point of its own (`installWalletCore`), before any wallet file is
+  /// touched; unit tests set a pure-Dart one.
   ///
-  /// Unit tests swap in [PointyCastlePbkdf2] because `package:webcrypto` needs
-  /// a host BoringSSL build (cmake + Go) to run under `flutter test`. The two
-  /// are proven byte-identical in `test/pbkdf2_test.dart`. Do not reassign this
-  /// in production code.
-  static Pbkdf2Kdf kdf = const WebCryptoPbkdf2();
+  /// Read before it is set, it throws, here and not where a key is derived: the
+  /// stores take a failed decrypt for a wrong password or a damaged file, and
+  /// a cache that does not open is replaced.
+  static Pbkdf2Kdf get kdf =>
+      _kdf ??
+      (throw StateError('WalletFileCrypto.kdf is not set: this isolate never installed one'));
+  static set kdf(Pbkdf2Kdf? value) => _kdf = value;
+  static Pbkdf2Kdf? _kdf;
 
   static var _derivationsTimed = false;
 
@@ -268,10 +272,9 @@ class WalletFileCrypto {
   /// This exists because **static state does not cross an isolate boundary**.
   /// `SeedStore` and `WalletCacheStore` decrypt inside `Isolate.run` to keep
   /// 600k PBKDF2 rounds off the UI thread, and the spawned isolate gets a fresh
-  /// copy of this class with [kdf] back at its default; so an injected backend
-  /// was silently ignored there, and every decrypt failed. Callers that cross
-  /// an isolate must capture `WalletFileCrypto.kdf` outside and pass it in;
-  /// the backends are const and field-free, so they send cheaply.
+  /// copy of this class with [kdf] unset. Callers that cross an isolate must
+  /// capture `WalletFileCrypto.kdf` outside and pass it in; the backends are
+  /// const and field-free, so they send cheaply.
   static Future<Uint8List> _deriveKey(
     String password,
     Uint8List salt,

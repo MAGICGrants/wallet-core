@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:polyseed/polyseed.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_fhse/wallet_fhse.dart';
 import 'package:wallet_infra/testing.dart';
@@ -17,6 +17,9 @@ import 'support/host_library.dart';
 /// `wallet.key` while keys are off and as the FHSE file's outer password once
 /// they are on.
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   final skip = useHostLibrary();
   late Directory tmp;
   late MemorySecretStore secrets;
@@ -25,7 +28,7 @@ void main() {
   const pin = KeyVerification.pin('123456');
 
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() {
     tmp = Directory.systemTemp.createTempSync('fhse_typed');
@@ -50,12 +53,7 @@ void main() {
 
   File wrapFile() => File('${tmp.path}/wallet.key');
 
-  SeedSource newSeed() => PolyseedSeed(
-    Polyseed.create().encode(
-      PolyseedLang.getByEnglishName('English'),
-      PolyseedCoin.POLYSEED_MONERO,
-    ),
-  );
+  SeedSource newSeed() => PolyseedSeed(MoneroSeedCodec.current.newPolyseed());
 
   /// Onboarding as the desktop apps do it: the typed password, then a restore.
   Future<(WalletManager, String)> onboard(SeedSource seed) async {

@@ -26,11 +26,11 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 monero-wallet = { git = "https://github.com/monero-oxide/monero-oxide", rev = "3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff", default-features = false, features = ["std", "compile-time-generators"] }
 monero-daemon-rpc = { git = "https://github.com/monero-oxide/monero-oxide", rev = "3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff", default-features = false, features = ["std"] }
 
-# Seeds, from the monero-oxide author's companion repository. Both depend on
-# `std-shims` through serai's git repository; the [patch] below points that at
-# the crates.io release monero-oxide itself uses, so serai is never fetched.
-polyseed = { git = "https://github.com/kayabaNerve/monero-wallet-util", rev = "797fe701a6f9e99ae614c49479bb981de1afe8ec", default-features = false, features = ["std"] }
-monero-seed = { git = "https://github.com/kayabaNerve/monero-wallet-util", rev = "797fe701a6f9e99ae614c49479bb981de1afe8ec", default-features = false, features = ["std"] }
+# Seeds, from monero-oxide's companion repository. Its Polyseed decoder takes
+# only NFKD text and trusts the word count; `src/seed.rs` sees to both.
+polyseed = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1", default-features = false, features = ["std"] }
+monero-seed = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1", default-features = false, features = ["std"] }
+unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
 
 monero-patina = { path = "monero-patina" }
 
@@ -46,13 +46,21 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Wallet file: Argon2id for the password, XChaCha20-Poly1305 for the contents.
-argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# `zeroize` in both: neither wipes its keys without it.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+# PBKDF2-HMAC-SHA256, for wallet-core's own encrypted files (`src/kdf.rs`).
+# Not the sha2 0.10 monero-oxide uses: 0.11 finds the processor's SHA-256
+# instructions by itself on ARM too, which the round counts are chosen for.
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 # One HTTP client for the daemon (as monero-daemon-rpc's `HttpTransport`) and
 # for the light-wallet server. rustls with no bundled roots: the app hands over
-# its own CA bundle, and nothing falls back to a platform store.
+# its own CA bundle, and nothing falls back to a platform store. Held at 0.12:
+# 0.13 builds rustls-platform-verifier, the platform store, into every rustls
+# mode.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "socks", "http2"] }
 # Light-wallet mode's `/feed` websocket, over a connection reqwest opens and
 # upgrades (so the proxy, CA bundle and redirect rules above apply). No
@@ -63,9 +71,6 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 [dev-dependencies]
 # `net` and `io-util` for the mock daemon in node mode's tests.
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
-
-[patch."https://github.com/serai-dex/serai"]
-std-shims = { version = "0.1.5" }
 
 # As monero-oxide recommends: overflow checks even in release builds.
 [profile.release]

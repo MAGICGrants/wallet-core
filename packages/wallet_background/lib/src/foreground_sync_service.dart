@@ -196,7 +196,7 @@ class BackgroundSyncTaskHandler extends TaskHandler {
   }
 
   @override
-  Future<void> onDestroy(DateTime timestamp) => _change(_release);
+  Future<void> onDestroy(DateTime timestamp, bool isTimeout) => _change(_release);
 }
 
 /// The coins the Continuous Sync service opens: every one, each marked

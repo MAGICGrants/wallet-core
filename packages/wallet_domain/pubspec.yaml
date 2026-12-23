@@ -5,8 +5,8 @@ version: 0.1.0
 resolution: workspace
 
 environment:
-  sdk: 3.13.7
-  flutter: 3.47.9
+  sdk: 3.14.3
+  flutter: 3.50.3
 
 dependencies:
   flutter:
@@ -15,8 +15,8 @@ dependencies:
     path: ../wallet_infra
 
   # Seed handling lives here, not in wallet_monero, so that SeedPolicy can
-  # classify and validate a mnemonic before any coin is involved. `polyseed`
-  # is a Monero-flavoured standard but the package is pure Dart and small.
+  # classify and validate a mnemonic before any coin is involved. Polyseed
+  # and the 25-word seed are the app's to install (seed/monero_seed_codec.dart).
   # dart-bitcoin/bip39 has an unresolved bug that produces LOWER SEED ENTROPY
   # than intended (dart-bitcoin/bip39#23) and is no longer maintained. Cypher
   # Stack (Stack Wallet) maintain a fork with the fix, so we use theirs.
@@ -31,11 +31,10 @@ dependencies:
       url: https://github.com/cypherstack/stack-bip39
       ref: 0cd6d54e2860bea68fc50c801cb9db2a760192fb # master @ 2023-06-07, includes the entropy fix
   bip32: 2.0.0
-  polyseed: 0.0.7
   # SLIP-21 (HMAC-SHA512) and Carrot's keyed BLAKE2b, for SeedSecret.
   pointycastle: 3.9.1
 
-  http: 1.6.0
+  http: 1.7.0
 
 dev_dependencies:
   flutter_test:

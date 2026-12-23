@@ -5,8 +5,8 @@ version: 0.1.0
 resolution: workspace
 
 environment:
-  sdk: 3.13.7
-  flutter: 3.47.9
+  sdk: 3.14.3
+  flutter: 3.50.3
 
 dependencies:
   flutter:
@@ -18,7 +18,6 @@ dependencies:
 
   # No native library here: the app injects the backend
   # (`MoneroWallet(backend: ...)`), wallet_monero_oxide's on monero-oxide.
-  polyseed: 0.0.7
   # dart-bitcoin/bip39 has an unresolved bug that produces LOWER SEED ENTROPY
   # than intended (dart-bitcoin/bip39#23) and is no longer maintained. Cypher
   # Stack (Stack Wallet) maintain a fork with the fix, so we use theirs.

@@ -127,7 +127,7 @@ void main() {
   final eth = BigInt.parse('1000000000000000000');
 
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() async {
     tmp = Directory.systemTemp.createTempSync('eth_devnet');

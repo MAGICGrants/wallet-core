@@ -6,7 +6,7 @@ import 'package:wallet_infra/wallet_infra.dart';
 
 /// Canonical PBKDF2-HMAC-SHA256 vectors (the SHA-256 analogue of the RFC 6070
 /// SHA-1 set). These are what make it safe for the unit tier to substitute
-/// [PointyCastlePbkdf2] for the production [WebCryptoPbkdf2].
+/// [PointyCastlePbkdf2] for the production backend.
 const _vectors = [
   (
     password: 'password',
@@ -63,6 +63,6 @@ void main() {
     }
   });
 
-  // The production backend is covered in pbkdf2_native_test.dart, which needs
-  // a host BoringSSL build and is therefore tagged `native-crypto`.
+  // The production backend is covered in wallet_monero_oxide's
+  // test/oxide_pbkdf2_test.dart, which needs a host build of its library.
 }

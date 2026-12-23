@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
@@ -50,12 +51,15 @@ class _RefusingSecretStore extends MemorySecretStore {
 }
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   late Directory tmp;
   late MemoryPreferenceStore prefs;
   late MemorySecretStore secrets;
 
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() {
     tmp = Directory.systemTemp.createTempSync('wallet_manager');
@@ -166,6 +170,27 @@ void main() {
       expect(await m.unlockWithRecoveryPhrase('not a phrase'), isFalse);
       expect(await m.unlockWithRecoveryPhrase(''), isFalse);
       expect(m.hasPassword, isFalse, reason: 'a wrong phrase must not load the keystore copy');
+      m.dispose();
+    });
+
+    test('a polyseed stored as an earlier version took it is the same phrase', () async {
+      // An accented letter is one character or two in Unicode. The stored
+      // phrase has two, the typed one is one, and the codec writes one.
+      MoneroSeedCodec.current = const _Composing();
+      addTearDown(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+      installSkylight();
+      WalletSecrets.holdsWalletPassword = true;
+      final m = manager([
+        FakeWallet('XMR', seedFormats: {SeedFormat.polyseed}),
+      ])..useGeneratedPassword();
+      await m.restoreAll(
+        seed: PolyseedSeed(List.filled(16, 'a\u0301baco').join(' ')),
+        from: RestorePoint.date(DateTime.utc(2026)),
+      );
+      m.clearPassword();
+
+      expect(await m.unlockWithRecoveryPhrase(List.filled(16, '\u00e1baco').join(' ')), isTrue);
+      expect(await m.unlockWithRecoveryPhrase(List.filled(16, 'abeto').join(' ')), isFalse);
       m.dispose();
     });
 
@@ -1046,4 +1071,13 @@ class _DeletesCorruptOnly extends FakeWallet {
     corruptDeletes++;
     existing = false;
   }
+}
+
+/// Takes any sixteen words, and writes their accented letters composed.
+class _Composing extends RecordedSeedCodec {
+  const _Composing();
+
+  @override
+  PolyseedInfo? decodePolyseed(String phrase) =>
+      (phrase: phrase.replaceAll('a\u0301', '\u00e1'), birthday: DateTime.utc(2026));
 }

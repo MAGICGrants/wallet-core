@@ -17,6 +17,11 @@ analyzer:
     # half-finished port, not dead weight to ignore.
     unused_element: warning
     unused_field: warning
+    # Flutter 3.50 deprecates its own Material library, so every file that
+    # imports it. Until the move to package:material_ui (with the apps, and once
+    # the plugins that read the theme have made it), this would be one notice
+    # per screen and hide the rest. Look at it when bumping Flutter.
+    deprecated_member_use: ignore
 
 linter:
   rules:

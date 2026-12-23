@@ -8,7 +8,7 @@ on:
 
 # Keep in step with the `environment:` block in the package pubspecs.
 env:
-  FLUTTER_VERSION: 3.47.9
+  FLUTTER_VERSION: 3.50.3
 
 jobs:
   analyze:
@@ -155,7 +155,7 @@ jobs:
         run: cargo test --workspace --locked
 
   native-crypto:
-    name: Native crypto (webcrypto BoringSSL)
+    name: Native crypto (PBKDF2 in Rust)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -166,29 +166,26 @@ jobs:
           channel: stable
           cache: true
 
-      # `dart run webcrypto:setup` builds BoringSSL for the host.
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build golang-go
+      # In release, as the apps ship it: the tests run the real round counts.
+      - name: Build the Rust library for the host
+        working-directory: packages/wallet_monero_oxide/rust
+        run: cargo build --release --locked -p monero_oxide_ffi
 
       - run: flutter pub get
 
-      - name: Build BoringSSL for the host
-        run: dart run webcrypto:setup
-
       # This job is NOT optional. The unit tier substitutes the pure-Dart
-      # PointyCastlePbkdf2 for the production WebCryptoPbkdf2 (package:webcrypto
-      # cannot resolve its symbols under `flutter test` without the build above).
-      # These tests are the only place that substitution is shown to be sound —
-      # without them the fast tests prove something about a backend we do not
-      # ship.
+      # PointyCastlePbkdf2 for the production OxidePbkdf2. These tests are the
+      # only place that substitution is shown to be sound, and that files the
+      # earlier releases wrote still open; without them the fast tests prove
+      # something about a backend we do not ship.
       #
       # REQUIRE_NATIVE_CRYPTO=1 makes the tests FAIL rather than skip when the
-      # backend is unavailable, so a broken setup step can't turn this job green
+      # library is missing, so a broken native build can't turn this job green
       # by quietly skipping everything.
-      - name: wallet_infra (production KDF)
-        working-directory: packages/wallet_infra
+      - name: wallet_monero_oxide (production KDF and bindings)
+        working-directory: packages/wallet_monero_oxide
         env:
           REQUIRE_NATIVE_CRYPTO: '1'
+          LD_LIBRARY_PATH: ${{ github.workspace }}/packages/wallet_monero_oxide/rust/target/release
+          MONERO_OXIDE_LIBRARY: ${{ github.workspace }}/packages/wallet_monero_oxide/rust/target/release/libmonero_oxide_ffi.so
         run: flutter test --no-pub

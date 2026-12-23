@@ -21,6 +21,28 @@ class OxideException implements Exception {
   String toString() => 'OxideException: $message';
 }
 
+typedef _Pbkdf2Native = Int32 Function(
+  Pointer<Uint8>,
+  Size,
+  Pointer<Uint8>,
+  Size,
+  Uint32,
+  Pointer<Uint8>,
+  Size,
+);
+typedef _Pbkdf2Dart = int Function(
+  Pointer<Uint8>,
+  int,
+  Pointer<Uint8>,
+  int,
+  int,
+  Pointer<Uint8>,
+  int,
+);
+
+typedef _PolyseedKeyNative = Int32 Function(Pointer<Uint8>, Size, Pointer<Uint8>);
+typedef _PolyseedKeyDart = int Function(Pointer<Uint8>, int, Pointer<Uint8>);
+
 DynamicLibrary _load() {
   if (Platform.isAndroid || Platform.isLinux) {
     return DynamicLibrary.open('lib$_libName.so');
@@ -40,7 +62,8 @@ typedef _CallNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _FreeNative = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
 
-/// The whole native surface: one JSON request in, one JSON answer out.
+/// The native surface: one JSON request in, one JSON answer out; change
+/// notices; and the two that write a key, PBKDF2 and a polyseed's.
 abstract final class OxideFfi {
   /// Calls [method] on this isolate. Blocks while the native side works (a
   /// network round trip, a wallet file's key derivation), so never from the
@@ -72,6 +95,29 @@ abstract final class OxideFfi {
 
   static Future<Object?> call(String method, Map<String, Object?> params) =>
       Isolate.run(() => callSync(method, params));
+
+  /// PBKDF2-HMAC-SHA256 into [out]. Blocks until done; see [OxidePbkdf2],
+  /// which runs it in an isolate of its own.
+  static void pbkdf2Sync({
+    required Pointer<Uint8> password,
+    required int passwordLength,
+    required Pointer<Uint8> salt,
+    required int saltLength,
+    required int iterations,
+    required Pointer<Uint8> out,
+    required int length,
+  }) {
+    final derive = _load().lookupFunction<_Pbkdf2Native, _Pbkdf2Dart>('moxw_pbkdf2_sha256');
+    final status = derive(password, passwordLength, salt, saltLength, iterations, out, length);
+    if (status != 0) throw OxideException('PBKDF2 failed ($status)');
+  }
+
+  /// A polyseed's 64-byte key into [out]; false when [phrase] is not one.
+  /// Blocks for its 10,000 rounds of PBKDF2.
+  static bool polyseedKeySync(Pointer<Uint8> phrase, int length, Pointer<Uint8> out) {
+    final key = _load().lookupFunction<_PolyseedKeyNative, _PolyseedKeyDart>('moxw_polyseed_key');
+    return key(phrase, length, out) == 0;
+  }
 
   static StreamController<int>? _changes;
 

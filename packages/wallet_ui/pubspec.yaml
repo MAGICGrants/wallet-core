@@ -5,8 +5,8 @@ version: 0.1.0
 resolution: workspace
 
 environment:
-  sdk: 3.13.7
-  flutter: 3.47.9
+  sdk: 3.14.3
+  flutter: 3.50.3
 
 dependencies:
   flutter:
@@ -14,10 +14,10 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   intl: any
-  flutter_svg: 2.2.3
+  flutter_svg: 2.5.1
   qr_flutter: 4.1.0
-  camera: 0.12.0
-  flutter_zxing: 2.3.0
+  camera: 0.12.2
+  flutter_zxing: 3.1.1
   wallet_domain:
     path: ../wallet_domain
   wallet_infra:

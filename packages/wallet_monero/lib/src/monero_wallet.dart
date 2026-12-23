@@ -1139,8 +1139,10 @@ class MoneroWallet extends CryptoWallet {
         // word list first. Done off the UI isolate; mnemonicToSeed is PBKDF2.
         final mnemonic = seed.mnemonic;
         final passphrase = seed.passphrase;
+        // Read out here: static state does not cross into the spawned isolate.
+        final codec = MoneroSeedCodec.current;
         final legacy = await Isolate.run(
-          () => getLegacySeedFromBip39(mnemonic, passphrase: passphrase),
+          () => getLegacySeedFromBip39(mnemonic, passphrase: passphrase, codec: codec),
         );
         return _backend.recoveryWallet(
           manager,

@@ -21,6 +21,7 @@ export 'src/labels/address_label_store.dart';
 export 'src/metadata_backup.dart';
 export 'src/payment_uri.dart';
 export 'src/receive/used_receive_address.dart';
+export 'src/seed/monero_seed_codec.dart';
 export 'src/seed/seed_secret.dart';
 export 'src/seed/restore_qr.dart';
 export 'src/seed/seed.dart';

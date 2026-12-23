@@ -1,5 +1,6 @@
 import 'package:bip39/bip39.dart' as bip39;
-import 'package:polyseed/polyseed.dart';
+
+import 'monero_seed_codec.dart';
 
 /// Mnemonic encodings the shared core knows how to classify.
 ///
@@ -28,11 +29,10 @@ sealed class SeedSource {
   /// Word counts do not collide: polyseed is always 16, BIP39 is 12/15/18/21/24,
   /// legacy Monero is 25. So the order below is for clarity, not correctness.
   ///
-  /// The polyseed branch verifies the checksum itself. `Polyseed.isValidSeed`
-  /// checks only the word count and that the language is recognized; a typo'd
-  /// phrase passes it, and would then be reported as "a polyseed" right up
-  /// until the backend rejected it at restore time. Checking here lets the
-  /// caller say "that isn't a valid seed" while the user is still typing.
+  /// The polyseed and BIP39 branches verify the checksum, so the caller can say
+  /// "that isn't a valid seed" while the user is still typing. A polyseed comes
+  /// back as [MoneroSeedCodec.decodePolyseed] writes it, which is not always as
+  /// it was typed: words may be shortened to four letters.
   ///
   /// Only the 25-word branch is left unverified: its checksum lives in the
   /// Monero word list, and the backend's own check is the authority.
@@ -40,37 +40,18 @@ sealed class SeedSource {
     final normalized = mnemonic.trim().replaceAll(RegExp(r'\s+'), ' ');
     if (normalized.isEmpty) return null;
 
-    if (Polyseed.isValidSeed(normalized) && _polyseedChecksumValid(normalized)) {
-      return PolyseedSeed(normalized, passphrase: passphrase);
+    final words = normalized.split(' ').length;
+    if (words == 16) {
+      final polyseed = MoneroSeedCodec.current.decodePolyseed(normalized);
+      return polyseed == null ? null : PolyseedSeed(polyseed.phrase, passphrase: passphrase);
     }
     if (bip39.validateMnemonic(normalized)) {
       return Bip39Seed(normalized, passphrase: passphrase);
     }
-    if (normalized.split(' ').length == 25) {
+    if (words == 25) {
       return MoneroLegacySeed(normalized, passphrase: passphrase);
     }
     return null;
-  }
-
-  /// Decoding is pure polynomial arithmetic (no KDF), so this is cheap enough
-  /// to run on every keystroke of a restore field.
-  ///
-  /// The catch is deliberately untyped: polyseed 0.0.7 raises a checksum
-  /// mismatch with `throw ChecksumMismatchException`, the *type*, not an
-  /// instance; so `on ChecksumMismatchException` would never match it.
-  /// An encrypted polyseed still decodes without its passphrase; only the
-  /// secret is encrypted, so this produces no false negatives.
-  static bool _polyseedChecksumValid(String normalized) {
-    try {
-      Polyseed.decode(
-        normalized,
-        PolyseedLang.getByPhrase(normalized),
-        PolyseedCoin.POLYSEED_MONERO,
-      );
-      return true;
-    } catch (_) {
-      return false;
-    }
   }
 }
 
@@ -82,15 +63,10 @@ final class PolyseedSeed extends SeedSource {
 
   /// The creation date encoded in the seed itself. A polyseed carries its own
   /// birthday, so a restore never has to ask the user for a height or date.
-  ///
-  /// `Polyseed.birthday` is Unix **seconds**, not a `DateTime` and not millis.
   DateTime get birthday {
-    final decoded = Polyseed.decode(
-      mnemonic,
-      PolyseedLang.getByPhrase(mnemonic),
-      PolyseedCoin.POLYSEED_MONERO,
-    );
-    return DateTime.fromMillisecondsSinceEpoch(decoded.birthday * 1000);
+    final decoded = MoneroSeedCodec.current.decodePolyseed(mnemonic);
+    if (decoded == null) throw const FormatException('Not a polyseed');
+    return decoded.birthday;
   }
 }
 

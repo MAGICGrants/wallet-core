@@ -2,24 +2,20 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:pointycastle/export.dart';
-import 'package:webcrypto/webcrypto.dart' show Hash, Pbkdf2SecretKey;
 
 /// PBKDF2-HMAC-SHA256, behind an interface.
 ///
-/// This exists because of a testability problem, not because we want two
-/// implementations. `package:webcrypto` binds BoringSSL through FFI, and under
-/// `flutter test` it needs a host build produced by `dart run webcrypto:setup`
-///, which requires cmake and Go on the machine. Without them, every test that
-/// touches [WalletFileCrypto] fails with "could not find required symbols",
-/// which would leave the single most security-critical primitive in this repo
-/// covered only by an integration tier that needs a device.
+/// The round counts [WalletFileCrypto] uses need native code, and this package
+/// has none of its own. So the app installs the backend
+/// (`WalletFileCrypto.kdf = const OxidePbkdf2()`, from `wallet_monero_oxide`,
+/// whose Rust library both apps already carry), and unit tests substitute
+/// [PointyCastlePbkdf2] (pure Dart, far too slow for production rounds but fine
+/// at test rounds), so that the single most security-critical primitive in this
+/// repo is not covered only where a native library was built.
 ///
-/// So: production uses [WebCryptoPbkdf2] (native, fast enough for 600k rounds),
-/// unit tests substitute [PointyCastlePbkdf2] (pure Dart, no native deps, far
-/// too slow for production rounds but fine at test rounds). The substitution is
-/// only safe because the two are proven byte-identical; see
-/// `test/pbkdf2_test.dart`, which checks both against published
-/// PBKDF2-HMAC-SHA256 vectors.
+/// The substitution is only safe because the two are proven byte-identical:
+/// `test/pbkdf2_test.dart` here and `test/oxide_pbkdf2_test.dart` there check
+/// them against the same published vectors, and the latter against each other.
 abstract class Pbkdf2Kdf {
   const Pbkdf2Kdf();
 
@@ -29,31 +25,6 @@ abstract class Pbkdf2Kdf {
     required int iterations,
     required int keyLengthBytes,
   });
-}
-
-/// Native BoringSSL via FFI. ~10-50x faster than pure Dart, and safe to call
-/// inside `Isolate.run` (no platform channel). The production default.
-class WebCryptoPbkdf2 extends Pbkdf2Kdf {
-  const WebCryptoPbkdf2();
-
-  @override
-  Future<Uint8List> derive({
-    required String password,
-    required Uint8List salt,
-    required int iterations,
-    required int keyLengthBytes,
-  }) async {
-    final bytes = utf8.encode(password);
-    try {
-      // webcrypto keeps a copy of its own in the key object, which it never
-      // clears (and BoringSSL another while deriving, which it wipes as it
-      // frees); this one at least goes.
-      final key = await Pbkdf2SecretKey.importRawKey(bytes);
-      return await key.deriveBits(keyLengthBytes * 8, Hash.sha256, salt, iterations);
-    } finally {
-      bytes.fillRange(0, bytes.length, 0);
-    }
-  }
 }
 
 /// Pure Dart. No native dependency, so it runs anywhere `dart test` runs.

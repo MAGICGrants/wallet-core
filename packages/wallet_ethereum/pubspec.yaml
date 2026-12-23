@@ -5,8 +5,8 @@ version: 0.1.0
 resolution: workspace
 
 environment:
-  sdk: 3.13.7
-  flutter: 3.47.9
+  sdk: 3.14.3
+  flutter: 3.50.3
 
 dependencies:
   flutter:
@@ -16,7 +16,7 @@ dependencies:
   wallet_infra:
     path: ../wallet_infra
 
-  http: 1.6.0
+  http: 1.7.0
   web3dart: 2.7.1
   # Declared because both wallets import it directly. The BRANCH ref matches
   # bitcoin_base's own constraint so resolution doesn't conflict; the workspace

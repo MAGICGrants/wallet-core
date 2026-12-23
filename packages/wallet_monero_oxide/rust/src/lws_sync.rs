@@ -477,6 +477,7 @@ mod tests {
       conn: None,
       connected: false,
       pool: Default::default(),
+      scanner: None,
       _lock: crate::file::Lock::none(),
       network: tokio::sync::watch::Sender::new(0),
       for_main: Default::default(),

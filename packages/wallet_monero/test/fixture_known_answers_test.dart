@@ -6,6 +6,8 @@ import 'package:bip32/bip32.dart' as bip32;
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:blockchain_utils/blockchain_utils.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wallet_domain/testing.dart';
+import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_monero/wallet_monero.dart';
 
 /// Cross-checks the addresses `test_fixtures/wallets/MANIFEST.json` records
@@ -74,6 +76,9 @@ Uint8List _spendKeyFromBip39(String mnemonic) {
 }
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   final manifestFile = File('../../test_fixtures/wallets/MANIFEST.json');
 
   // A fixed, committed record: without it there is nothing to check, which is

@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 import 'package:bip32/bip32.dart' as bip32;
 import 'package:bip39/bip39.dart' as bip39;
-import 'package:polyseed/polyseed.dart';
+import 'package:wallet_domain/wallet_domain.dart' show MoneroSeedCodec;
 
 /// Converts a BIP39 mnemonic to the equivalent Monero 25-word legacy seed.
 ///
@@ -17,12 +17,19 @@ import 'package:polyseed/polyseed.dart';
 /// **This derivation must never change.** Users' funds sit behind it, and a
 /// different path or reduction silently produces a valid but empty wallet: no
 /// error, no funds. `bip39_legacy_test` pins it with known-answer vectors.
-String getLegacySeedFromBip39(String mnemonic, {int accountIndex = 0, String passphrase = ''}) {
+///
+/// [codec] writes the words; an isolate that has none installed is passed one.
+String getLegacySeedFromBip39(
+  String mnemonic, {
+  int accountIndex = 0,
+  String passphrase = '',
+  MoneroSeedCodec? codec,
+}) {
   final seed = bip39.mnemonicToSeed(mnemonic, passphrase: passphrase);
   final keyPair = bip32.BIP32.fromSeed(seed).derivePath("m/44'/128'/$accountIndex'/0/0");
   final spendKey = _reduceECKey(keyPair.privateKey!);
 
-  return LegacySeedLang.getByEnglishName('English').encodePhrase(spendKey.toHexString());
+  return (codec ?? MoneroSeedCodec.current).legacyPhrase(spendKey);
 }
 
 const _ed25519CurveOrder = '1000000000000000000000000000000014DEF9DEA2F79CD65812631A5CF5D3ED';

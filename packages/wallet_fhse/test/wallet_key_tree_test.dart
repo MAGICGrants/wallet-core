@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:polyseed/polyseed.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_fhse/wallet_fhse.dart';
 
@@ -14,12 +14,12 @@ const bip39Mnemonic =
 
 String hex(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
 
-String newPolyseed() => Polyseed.create().encode(
-  PolyseedLang.getByEnglishName('English'),
-  PolyseedCoin.POLYSEED_MONERO,
-);
+String newPolyseed() => MoneroSeedCodec.current.newPolyseed();
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   final skip = useHostLibrary();
 
   // The KDF FHSE uses for its root, here through wfhse_kdf: the same 32 bytes

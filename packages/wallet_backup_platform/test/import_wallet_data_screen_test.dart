@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_backup/wallet_backup.dart';
 import 'package:wallet_backup_platform/backup_ui.dart';
 import 'package:wallet_backup_platform/wallet_backup_platform.dart' show ICloudLocation;
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
@@ -74,6 +75,9 @@ class CountingLocation extends MemoryLocation {
 Future<bool> isEmptyDir(Directory dir) async => !await dir.exists() || await dir.list().isEmpty;
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   late Directory tmp;
   late MemoryLocation cloud;
 

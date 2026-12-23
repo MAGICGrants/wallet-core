@@ -105,7 +105,7 @@ void main() {
   late Directory tmp;
 
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() async {
     tmp = Directory.systemTemp.createTempSync('wallet_background');

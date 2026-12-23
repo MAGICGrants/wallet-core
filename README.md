@@ -51,7 +51,7 @@ an order of magnitude. `Redact` in `wallet_infra` is the toolkit.
 
 ## Getting started
 
-Requires Flutter 3.47.9. The packages form a Dart pub workspace, so one command
+Requires Flutter 3.50.3. The packages form a Dart pub workspace, so one command
 at the root resolves all of them.
 
 ```bash

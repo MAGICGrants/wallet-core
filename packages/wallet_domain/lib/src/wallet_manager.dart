@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:bip39/bip39.dart' as bip39;
 import 'package:flutter/foundation.dart';
-import 'package:polyseed/polyseed.dart';
 import 'package:wallet_infra/wallet_infra.dart';
 
 import 'app_config.dart';
@@ -11,6 +10,7 @@ import 'crypto_wallet.dart';
 import 'guard_upgrade_files.dart';
 import 'labels/address_label_store.dart';
 import 'metadata_backup.dart';
+import 'seed/monero_seed_codec.dart';
 import 'seed/seed.dart';
 import 'seed/seed_policy.dart';
 import 'stores/seed_check_store.dart';
@@ -435,7 +435,11 @@ class WalletManager with ChangeNotifier {
       log(LogLevel.error, '[WalletManager] Failed to read stored seed: $e');
       return false;
     }
-    if (stored == null || _phrase(stored.seed.mnemonic) != _phrase(typed.mnemonic)) return false;
+    if (stored == null) return false;
+    // Both as `detect` writes them. A stored polyseed can be as an earlier
+    // version took it, and an accented letter has two spellings in Unicode.
+    final own = SeedSource.detect(_phrase(stored.seed.mnemonic)) ?? stored.seed;
+    if (_phrase(own.mnemonic) != _phrase(typed.mnemonic)) return false;
     if (_password == null) _setPassword(password, _PasswordSource.generated);
     return true;
   }
@@ -914,11 +918,8 @@ class WalletManager with ChangeNotifier {
   /// persisted until [restoreAll] runs, after the user confirms they wrote it
   /// down.
   ///
-  /// Both formats are generated in pure Dart. The `polyseed` package produces
-  /// the same standard seed as monero_c's `Wallet_createPolyseed` and keeps
-  /// `wallet_domain` free of FFI, but it is a different code path; a test
-  /// against the real library should confirm a seed generated here restores to
-  /// the same address through monero_c.
+  /// BIP39 is generated in Dart, a polyseed by the library that will restore it
+  /// ([MoneroSeedCodec]).
   ({SeedSource seed, DateTime restoreDate}) generateSeed() {
     final now = DateTime.now();
     return switch (_seedPolicy.generate) {
@@ -928,12 +929,7 @@ class WalletManager with ChangeNotifier {
         restoreDate: now,
       ),
       SeedFormat.polyseed => (
-        seed: PolyseedSeed(
-          Polyseed.create().encode(
-            PolyseedLang.getByEnglishName('English'),
-            PolyseedCoin.POLYSEED_MONERO,
-          ),
-        ),
+        seed: PolyseedSeed(MoneroSeedCodec.current.newPolyseed()),
         restoreDate: now,
       ),
       // Never generated; only ever accepted on restore.

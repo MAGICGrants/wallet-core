@@ -2,7 +2,8 @@
 //!
 //! Requests are `{"method": ..., "params": {...}}` and answers `{"ok": value}`
 //! or `{"err": message}`. Methods mirror the `MoneroBackend` seam in
-//! wallet_monero one to one, so `MoneroWallet` runs unchanged on top. Handles
+//! wallet_monero one to one, so `MoneroWallet` runs unchanged on top; `seed.*`
+//! is wallet_domain's `MoneroSeedCodec`, which needs no wallet. Handles
 //! are plain integers: 1 and 2 for the light-wallet and node "managers"
 //! (kept only because the seam has them), and counters for wallets and
 //! pending transactions.
@@ -30,6 +31,7 @@ use crate::{
   file, http,
   keys::network_from,
   secret::{self, Wiped},
+  seed,
   send::BuiltTx,
   state::Mode,
   wallet::{Wallet, WalletCell},
@@ -249,12 +251,38 @@ pub fn dispatch(method: &str, params: &Value) -> Result<Value> {
     Some(("manager" | "address", _)) => manager_call(method, params),
     Some(("wallet", name)) => wallet_call(method, name, params),
     Some(("tx", name)) => tx_call(method, name, params),
+    Some(("seed", _)) => seed_call(method, params),
     _ => Err(unknown_method(method)),
   }
 }
 
 fn unknown_method(method: &str) -> Error {
   Error::msg(format!("unknown method {method}"))
+}
+
+/// A phrase as an answer: moved in, to be wiped with it.
+fn phrase(mut phrase: Zeroizing<String>) -> Value {
+  Value::String(core::mem::take(&mut *phrase))
+}
+
+fn seed_call(method: &str, params: &Value) -> Result<Value> {
+  match method {
+    "seed.new_polyseed" => Ok(phrase(seed::polyseed_phrase(&seed::new_polyseed()))),
+    // Null for a phrase that is not a Polyseed: an answer, not an error.
+    "seed.decode_polyseed" => Ok(match seed::decode_polyseed(p_str(params, "phrase")?, "") {
+      Ok(seed) => {
+        json!({ "phrase": phrase(seed::polyseed_phrase(&seed)), "birthday": seed.birthday() })
+      }
+      Err(_) => Value::Null,
+    }),
+    "seed.legacy_phrase" => {
+      let mut spend = Zeroizing::new([0; 32]);
+      hex::decode_to_slice(p_str(params, "spend_key")?, spend.as_mut_slice())
+        .map_err(|_| invalid("spend_key"))?;
+      seed::legacy_phrase(spend, "English", "").map(phrase)
+    }
+    _ => Err(unknown_method(method)),
+  }
 }
 
 fn manager_call(method: &str, params: &Value) -> Result<Value> {
@@ -566,7 +594,10 @@ fn commit(params: &Value) -> Result<Value> {
 fn handles_secrets(method: &str) -> bool {
   matches!(
     method,
-    "wallet.open"
+    "seed.new_polyseed"
+      | "seed.decode_polyseed"
+      | "seed.legacy_phrase"
+      | "wallet.open"
       | "wallet.open_lws_view_only"
       | "wallet.restore_legacy"
       | "wallet.restore_polyseed"
@@ -654,12 +685,15 @@ mod tests {
 
   /// Every method the Dart backend calls, read from its source.
   fn dart_methods() -> Vec<String> {
-    let source = include_str!("../../lib/src/oxide_monero_backend.dart");
+    let source = concat!(
+      include_str!("../../lib/src/oxide_monero_backend.dart"),
+      include_str!("../../lib/src/oxide_seed_codec.dart")
+    );
     let mut methods: Vec<String> = source
       .split('\'')
       .filter(|s| {
         s.split_once('.').is_some_and(|(group, name)| {
-          matches!(group, "manager" | "address" | "wallet" | "tx")
+          matches!(group, "manager" | "address" | "wallet" | "tx" | "seed")
             && !name.is_empty()
             && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
         })

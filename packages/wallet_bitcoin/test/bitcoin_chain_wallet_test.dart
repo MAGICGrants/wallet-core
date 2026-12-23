@@ -57,7 +57,7 @@ void main() {
   // Real PBKDF2 at the production round count, run in pure Dart, costs seconds
   // per wallet-file round trip and most cases here do at least one.
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() {
     tmp = Directory.systemTemp.createTempSync('bitcoin_wallet');

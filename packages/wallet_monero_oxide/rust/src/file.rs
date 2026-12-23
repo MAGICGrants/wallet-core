@@ -155,10 +155,10 @@ fn parse(path: &Path) -> Result<(Vec<u8>, Header)> {
 }
 
 fn decrypt(bytes: &[u8], header: &Header, key: &FileKey) -> Result<Zeroizing<Vec<u8>>> {
-  let cipher = XChaCha20Poly1305::new(key.key.as_ref().into());
+  let cipher = XChaCha20Poly1305::new((&*key.key).into());
   cipher
     .decrypt(
-      XNonce::from_slice(&header.nonce),
+      &XNonce::from(header.nonce),
       Payload { msg: &bytes[HEADER_LEN..], aad: &bytes[..HEADER_LEN] },
     )
     .map(Zeroizing::new)
@@ -243,9 +243,9 @@ fn write_through(path: &Path, temp: &str, key: &FileKey, plaintext: &[u8]) -> Re
   let mut nonce = [0u8; 24];
   OsRng.fill_bytes(&mut nonce);
   let header = key.header(&nonce);
-  let cipher = XChaCha20Poly1305::new(key.key.as_ref().into());
+  let cipher = XChaCha20Poly1305::new((&*key.key).into());
   let ciphertext = cipher
-    .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: &header })
+    .encrypt(&XNonce::from(nonce), Payload { msg: plaintext, aad: &header })
     .map_err(|_| Error::msg("failed to encrypt wallet file"))?;
 
   let temp = beside(path, temp);

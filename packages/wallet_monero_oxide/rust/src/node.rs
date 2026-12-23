@@ -200,8 +200,9 @@ fn key_images_and_rings(tx: &Transaction<Pruned>) -> Vec<([u8; 32], Vec<u64>)> {
     .collect()
 }
 
-/// One `Scanner` for a whole sync, with account 0's subaddresses registered
-/// up to `window`.
+/// A `Scanner` with account 0's subaddresses registered up to `window`. The
+/// open wallet keeps it between syncs ([`Wallet::scanner`]), so each
+/// subaddress is registered once, not once a sync.
 pub struct SubaddressScanner {
   scanner: Scanner,
   window: u32,
@@ -945,18 +946,18 @@ fn apply_pool(wallet: &mut Wallet, listed: &BTreeSet<String>, scans: Vec<PoolSca
 async fn update_pool(
   cell: &crate::wallet::Session<'_>,
   daemon: &Daemon,
-  mut scanner: SubaddressScanner,
   listed: &BTreeSet<String>,
   control: &ScanControl,
 ) -> Result<()> {
-  let (new, max_subaddress) = cell.with(|w| {
-    let new: Vec<[u8; 32]> = listed
-      .iter()
-      .filter(|hash| !w.pool.scanned.contains_key(*hash))
-      .filter_map(|hash| bytes32(hash))
-      .take(POOL_SCAN_LIMIT)
-      .collect();
-    Ok((new, w.data.max_subaddress))
+  let new: Vec<[u8; 32]> = cell.with(|w| {
+    Ok(
+      listed
+        .iter()
+        .filter(|hash| !w.pool.scanned.contains_key(*hash))
+        .filter_map(|hash| bytes32(hash))
+        .take(POOL_SCAN_LIMIT)
+        .collect(),
+    )
   })?;
   let mut fetched = Vec::with_capacity(new.len());
   for chunk in new.chunks(POOL_FETCH_BATCH) {
@@ -967,15 +968,19 @@ async fn update_pool(
       Err(_) => break,
     }
   }
+  let (mut scanner, max_subaddress) =
+    cell.with(|w| Ok((w.take_scanner()?, w.data.max_subaddress)))?;
   let control = control.clone();
-  let scans = tokio::task::spawn_blocking(move || {
+  let (scanner, scans) = tokio::task::spawn_blocking(move || {
     scanner.cover(max_subaddress);
-    scan_pool(&scanner.scanner, fetched, &control)
+    let scans = scan_pool(&scanner.scanner, fetched, &control);
+    (scanner, scans)
   })
   .await
-  .map_err(|e| Error::msg(format!("pool scan stopped: {e}")))??;
+  .map_err(|e| Error::msg(format!("pool scan stopped: {e}")))?;
   cell.with(|w| {
-    apply_pool(w, listed, scans, crate::state::now());
+    w.scanner = Some(scanner);
+    apply_pool(w, listed, scans?, crate::state::now());
     Ok(())
   })
 }
@@ -1095,37 +1100,35 @@ pub async fn sync(cell: &crate::wallet::Session<'_>, daemon: &Daemon) -> Result<
     Ok((w.data.node.next_height, fetch_width(address)))
   })?;
   let mut fetcher = Fetcher::new(daemon, first.unwrap_or(chain_height), tip, width);
-  let mut scanner = SubaddressScanner::new(cell.with(|w| w.keys.view_pair())?);
   let control = ScanControl::new(scan_threads());
   let _stop_on_drop = StopOnDrop(control.stop.clone());
   while let Some((start, blocks)) = fetcher.next().await? {
     // Read after the download: the wallet may have moved on meanwhile (a
-    // background copy merged), and the next sync carries on from there.
-    let (max_sub, next, next_ringct, previous) = cell.with(|w| {
+    // background copy merged), and the next sync carries on from there. The
+    // scanner is taken only now, so a download that fails does not lose it.
+    let ready = cell.with(|w| {
+      if w.data.node.next_height != Some(start) {
+        return Ok(None);
+      }
+      let scanner = w.take_scanner()?;
       let data = &w.data;
-      Ok((
-        data.max_subaddress,
-        data.node.next_height,
-        data.node.next_ringct_index,
-        previous_hash(data),
-      ))
+      Ok(Some((scanner, data.max_subaddress, data.node.next_ringct_index, previous_hash(data))))
     })?;
-    if next != Some(start) {
+    let Some((mut scanner, max_sub, next_ringct, previous)) = ready else {
       break;
-    }
+    };
     // Off the runtime's threads, which keep the next batches downloading.
     let control = control.clone();
-    let (returned, scans) = tokio::task::spawn_blocking(move || {
-      let mut scanner = scanner;
+    let (scanner, scans) = tokio::task::spawn_blocking(move || {
       let scans =
         scan_blocks(&mut scanner, max_sub, start, blocks, next_ringct, previous, &control);
       (scanner, scans)
     })
     .await
     .map_err(|e| Error::msg(format!("scan stopped: {e}")))?;
-    scanner = returned;
-    let scans = scans?;
     let applied = cell.with(|w| {
+      w.scanner = Some(scanner);
+      let scans = scans?;
       // And again after the scan, which ran outside the lock.
       if w.data.node.next_height != Some(start) || previous_hash(&w.data) != previous {
         return Ok(None);
@@ -1164,7 +1167,7 @@ pub async fn sync(cell: &crate::wallet::Session<'_>, daemon: &Daemon) -> Result<
   let pool = if watch_pool || unmined { pool_hashes(daemon).await.ok() } else { None };
   if let (true, Some(listed)) = (watch_pool, &pool) {
     // Best effort: a pool the node cannot serve leaves the view as it was.
-    let _ = update_pool(cell, daemon, scanner, listed, &control).await;
+    let _ = update_pool(cell, daemon, listed, &control).await;
   }
   cell.with(|w| {
     w.data.settle_sent(crate::state::now(), chain_height, pool.as_ref());

@@ -57,7 +57,7 @@ class NotificationService {
     );
 
     await notificationsPlugin.initialize(
-      InitializationSettings(
+      settings: InitializationSettings(
         android: initSettingsAndroid,
         iOS: initSettingsIOS,
         macOS: initSettingsMacOS,
@@ -98,10 +98,10 @@ class NotificationService {
 
     const notificationChannelId = 'incoming_transactions';
     await notificationsPlugin.show(
-      0,
-      title,
-      body,
-      NotificationDetails(
+      id: 0,
+      title: title,
+      body: body,
+      notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
           notificationChannelId,
           'Transactions',
