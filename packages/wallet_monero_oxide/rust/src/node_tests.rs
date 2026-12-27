@@ -891,7 +891,7 @@ async fn payments_are_found_and_move_the_subaddress_window_on() {
     vec![
       (Some(2000), 150, REWARD, false, 2060),
       (Some(2001), 300, REWARD, false, 2061),
-      // The same one-time key again: the burning bug, never counted.
+      // The same one-time key again, for no more: the burning bug, not counted.
       (Some(2002), 150, REWARD, true, 2062),
     ]
   );
@@ -1337,6 +1337,61 @@ fn pool_tx(
     "prunable_hash": hex::encode(prunable), "in_pool": true,
   });
   PoolTx { hash, tx_public: tx_public.compress().to_bytes(), reply }
+}
+
+/// Scan `txs`, mined together in block `height`, as a sync scans a batch of one.
+fn mine(w: &mut Wallet, height: u64, txs: &[&PoolTx]) {
+  let previous = previous_hash(&w.data);
+  let mut block = fake_block(height as usize, previous.unwrap_or([0; 32]), None);
+  block.transactions = txs.iter().map(|t| bytes32(&t.hash).unwrap()).collect();
+  let read = |t: &&PoolTx| {
+    let bytes = hex::decode(t.reply["pruned_as_hex"].as_str().unwrap()).unwrap();
+    Transaction::<Pruned>::read(&mut bytes.as_slice()).unwrap()
+  };
+  let block = ScannableBlock {
+    block,
+    transactions: txs.iter().map(read).collect(),
+    output_index_for_first_ringct_output: Some(height * 100),
+  };
+  w.data.node.next_height = Some(height);
+  let mut scanner = SubaddressScanner::new(w.keys.view_pair().unwrap());
+  let control = ScanControl::new(1);
+  let scans =
+    scan_blocks(&mut scanner, 0, height, vec![block], Some(height * 100), previous, &control)
+      .unwrap();
+  let mut index = ScanIndex::new(&w.data);
+  for scan in scans {
+    apply_block(w, &mut index, scan).unwrap();
+  }
+}
+
+#[test]
+fn of_outputs_that_share_a_key_the_largest_counts() {
+  let mut w = wallet(1, Some(2000));
+  let first = pool_tx(Some((&w.keys, 0)), 2 * XMR, &[], 0, None);
+  let larger = pool_tx(Some((&w.keys, 0)), 5 * XMR, &[], 0, Some(first.tx_public));
+  let received = |w: &Wallet, tx: &PoolTx| w.data.txs[&tx.hash].received;
+  mine(&mut w, 2000, &[&first]);
+  assert_eq!(w.data.balance(), 2 * XMR);
+  mine(&mut w, 2001, &[&larger]);
+  assert_eq!((w.data.balance(), w.data.unspent().len()), (5 * XMR, 1));
+  assert_eq!((received(&w, &first), received(&w, &larger)), (2 * XMR, 3 * XMR));
+
+  // The larger leaves the chain with its block, and comes back.
+  rollback(&mut w, Some(2000));
+  assert_eq!((w.data.balance(), received(&w, &first)), (2 * XMR, 2 * XMR));
+  mine(&mut w, 2001, &[&larger]);
+  assert_eq!(w.data.balance(), 5 * XMR);
+
+  // A spend of their key image spends the one that counts.
+  let image = w.data.outputs[0].key_image.clone();
+  let spend = pool_tx(None, 0, &[&image], 0, None);
+  mine(&mut w, 2002, &[&spend]);
+  assert_eq!((w.data.balance(), w.data.txs[&spend.hash].spent), (0, 5 * XMR));
+  // What comes after it adds nothing.
+  let late = pool_tx(Some((&w.keys, 0)), 9 * XMR, &[], 0, Some(first.tx_public));
+  mine(&mut w, 2003, &[&late]);
+  assert_eq!((w.data.balance(), received(&w, &late)), (0, 0));
 }
 
 /// Put `txs` in the mock's pool.

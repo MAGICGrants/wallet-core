@@ -49,7 +49,7 @@ use crate::{
   feed::{self, unlock_height, Opened},
   http::Http,
   keys::{decompress, dpoint, hash_to_dscalar, mscalar, AccountKeys},
-  state::{ChainTx, OwnedOutput, SpentBy},
+  state::{count_outputs, worth_by_key, ChainTx, OwnedOutput, SpentBy},
   wallet::{Session, Wallet},
 };
 
@@ -317,8 +317,6 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
   }
 
   let mut outputs = Vec::with_capacity(outs.outputs.len());
-  let mut received: BTreeMap<String, (u64, BTreeSet<u32>, u32)> = BTreeMap::new();
-  let mut seen_keys = BTreeSet::new();
   for out in &outs.outputs {
     if timelocked(&out.tx_hash) {
       continue;
@@ -331,7 +329,6 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
           .map(|mask| (offset, key, image, mask))
       });
     let Ok((offset, key, image, mask)) = opened else { continue };
-    let burnt = !seen_keys.insert(key);
 
     let height =
       out.height.filter(|_| tx_heights.get(out.tx_hash.as_str()).copied().flatten().is_some());
@@ -339,11 +336,6 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
     let spent = image
       .and_then(|image| spends.get(&image))
       .map(|(tx, height)| SpentBy { tx: tx.clone(), height: *height });
-    if !burnt {
-      let entry = received.entry(out.tx_hash.clone()).or_insert((0, BTreeSet::new(), meta.maj_i));
-      entry.0 = entry.0.saturating_add(out.amount);
-      entry.1.insert(meta.min_i);
-    }
     let _ = &out.spend_key_images;
     let _ = &out.timestamp;
     outputs.push(OwnedOutput {
@@ -361,15 +353,28 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
       key_image: image.map(hex::encode).unwrap_or_default(),
       wallet_output: None,
       spent,
-      burnt,
+      burnt: false,
       spend_candidates: vec![],
     });
+  }
+
+  // Of outputs that share a key, one counts: node mode's rule.
+  let credits = count_outputs(&mut outputs, &wallet.data.sent);
+  let mut received: BTreeMap<String, (u64, BTreeSet<u32>, u32)> = BTreeMap::new();
+  for (i, output) in outputs.iter().enumerate() {
+    let credit = credits.get(&i).copied().unwrap_or(output.amount);
+    if credit > 0 || !output.burnt {
+      let entry = received.entry(output.tx.clone()).or_insert((0, BTreeSet::new(), output.account));
+      entry.0 = entry.0.saturating_add(credit);
+      entry.1.insert(output.subaddress);
+    }
   }
 
   // Payments still in the pool. `get_unspent_outs` lists mined outputs only;
   // these come from `receives` and are checked the same way. They count
   // towards the transaction's history entry alone: neither spendable nor in
   // the balance until mined, as wallet2 treats pool payments.
+  let mut worth = worth_by_key(&outputs, &wallet.data.sent);
   for tx in txs.transactions.iter().filter(|t| t.mempool) {
     // Mined between the two requests: already counted from the unspent list.
     if received.contains_key(&tx.hash) || timelocked(&tx.hash) {
@@ -382,11 +387,13 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
           open_commitment(out.rct.as_deref(), &shared, out.amount, false).map(|_| key)
         });
       let Ok(key) = opened else { continue };
-      if !seen_keys.insert(key) {
+      let before = worth.get(&key).copied().unwrap_or(0);
+      if out.amount <= before {
         continue;
       }
+      worth.insert(key, out.amount);
       let entry = received.entry(tx.hash.clone()).or_insert((0, BTreeSet::new(), meta.maj_i));
-      entry.0 = entry.0.saturating_add(out.amount);
+      entry.0 = entry.0.saturating_add(out.amount - before);
       entry.1.insert(meta.min_i);
     }
   }
@@ -488,8 +495,18 @@ mod tests {
   /// monero-lws lists it: the mask and amount re-encrypted in RingCT's
   /// original form behind the commitment.
   fn output_to(keys: &AccountKeys, amount: u64, minor: u32) -> Value {
-    let r = &random_scalar() * ED25519_BASEPOINT_TABLE;
-    let shared = keys.output_shared_scalar(&r, 0);
+    output_from(keys, &(&random_scalar() * ED25519_BASEPOINT_TABLE), amount, minor)
+  }
+
+  /// As [`output_to`], from a transaction key `r`: another from the same `r`
+  /// has the same one-time key.
+  fn output_from(
+    keys: &AccountKeys,
+    r: &curve25519_dalek::EdwardsPoint,
+    amount: u64,
+    minor: u32,
+  ) -> Value {
+    let shared = keys.output_shared_scalar(r, 0);
     let key = (&shared * ED25519_BASEPOINT_TABLE) + keys.subaddress_spend_public(0, minor);
     let mask = random_scalar();
     let k1 = hash_to_dscalar(&shared.to_bytes());
@@ -655,6 +672,26 @@ mod tests {
     assert_eq!(w.data.outputs[0].tx, plain);
     assert_eq!(w.data.txs.keys().cloned().collect::<Vec<_>>(), vec![plain]);
     assert_eq!(w.data.balance(), 70_000);
+  }
+
+  #[test]
+  fn of_outputs_that_share_a_key_the_largest_counts() {
+    let mut w = wallet();
+    let r = &random_scalar() * ED25519_BASEPOINT_TABLE;
+    let small = output_from(&w.keys, &r, 1_000_000, 0);
+    let large = output_from(&w.keys, &r, 4_000_000, 0);
+    let (first, second) = ("aa".repeat(32), "bb".repeat(32));
+    let listed =
+      |hash: &str, height: u64| json!({"hash": hash, "height": height, "total_received": "1"});
+    let txs = || address_txs(json!([listed(&first, 900), listed(&second, 950)]));
+    // Listed out of order.
+    let outs =
+      unspent(json!([unspent_output(&large, &second, 950), unspent_output(&small, &first, 900)]));
+    apply(&mut w, txs(), outs).unwrap();
+    assert_eq!(w.data.balance(), 4_000_000);
+    assert_eq!(w.data.unspent().len(), 1);
+    // The second is worth what it adds.
+    assert_eq!((w.data.txs[&first].received, w.data.txs[&second].received), (1_000_000, 3_000_000));
   }
 
   #[test]

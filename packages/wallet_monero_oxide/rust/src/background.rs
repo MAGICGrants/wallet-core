@@ -120,6 +120,8 @@ pub fn merge(main_out: &mut WalletData, copy: &WalletData, keys: &AccountKeys) -
     }
   }
 
+  // The spends found below, by key image.
+  let mut spends: BTreeMap<String, SpendCandidate> = BTreeMap::new();
   // By the output's identity (transaction and index), not its key: a burnt
   // duplicate shares the key of the output it repeats.
   let known: BTreeMap<(String, u64), usize> =
@@ -142,20 +144,26 @@ pub fn merge(main_out: &mut WalletData, copy: &WalletData, keys: &AccountKeys) -
             continue;
           }
           output.spent = Some(SpentBy { tx: candidate.tx.clone(), height: Some(candidate.height) });
-          if !output.burnt {
-            let tx = main.txs.entry(candidate.tx.clone()).or_insert_with(|| ChainTx {
-              hash: candidate.tx.clone(),
-              height: Some(candidate.height),
-              timestamp: candidate.timestamp,
-              ..Default::default()
-            });
-            tx.spent = tx.spent.saturating_add(output.amount);
-            tx.fee = candidate.fee;
-          }
+          spends.entry(candidate.key_image.clone()).or_insert(candidate);
         }
         main.outputs.push(output);
       }
     }
+  }
+
+  // One output per key, whichever of the two wallets found each. Only then is
+  // it known what a spend is worth: what the counted output of its key is.
+  main.settle_burnt();
+  for output in main.outputs.iter().filter(|o| !o.burnt) {
+    let Some(spend) = spends.remove(&output.key_image) else { continue };
+    let tx = main.txs.entry(spend.tx.clone()).or_insert_with(|| ChainTx {
+      hash: spend.tx,
+      height: Some(spend.height),
+      timestamp: spend.timestamp,
+      ..Default::default()
+    });
+    tx.spent = tx.spent.saturating_add(output.amount);
+    tx.fee = spend.fee;
   }
 
   main.node = copy.node.clone();
@@ -295,6 +303,39 @@ mod tests {
 
     // A copy that is not ahead merges nothing.
     assert!(!merge(&mut main, &copy, &keys).unwrap());
+  }
+
+  #[test]
+  fn merge_counts_one_output_per_key_and_finds_its_spend_through_either() {
+    let keys = keys();
+    for through_the_larger in [false, true] {
+      let mut main = data(&keys, 150);
+      let mut copy = main.background_projection(&keys.public_spend_hex());
+      copy.synced_height = 200;
+      copy.node.next_height = Some(200);
+      // The copy cannot tell whether their key is spent: it counts the first.
+      let mut small = found(&keys, 7, 160);
+      let mut large = small.clone();
+      (large.tx, large.global_index, large.amount) = ("0b".repeat(32), 8, 5_000);
+      large.height = Some(161);
+      large.burnt = true;
+      let real = key_image_of(&keys, &small.output_key, &small.key_offset).unwrap();
+      let in_ring = if through_the_larger { &mut large } else { &mut small };
+      in_ring.spend_candidates.push(SpendCandidate {
+        key_image: real,
+        tx: "bb".repeat(32),
+        height: 180,
+        timestamp: 1,
+        fee: 5,
+      });
+      copy.outputs = vec![small, large];
+
+      assert!(merge(&mut main, &copy, &keys).unwrap());
+      assert_eq!(main.outputs.iter().map(|o| o.burnt).collect::<Vec<_>>(), [true, false]);
+      assert_eq!((main.balance(), main.unspent().len()), (0, 0));
+      let spend = &main.txs[&"bb".repeat(32)];
+      assert_eq!((spend.spent, spend.fee, spend.height), (5_000, 5, Some(180)));
+    }
   }
 
   #[test]

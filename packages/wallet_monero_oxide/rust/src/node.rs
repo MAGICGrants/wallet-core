@@ -16,9 +16,10 @@
 //!   the real output among its first batch of candidates.
 //!   The ring chosen for an output is kept and asked for again by a later
 //!   build (`send::stored_ring`).
-//! - Every scanned output key is checked against those already seen, and a
-//!   repeat (the burning bug) is recorded as burnt and never counted, nor
-//!   matched to a spend (it shares its original's key image).
+//! - Every scanned output key is checked against those already seen. Of
+//!   outputs that share one (the burning bug) the largest counts, as in
+//!   wallet2; the others are recorded as burnt, never counted, nor matched to
+//!   a spend (they share its key image).
 //! - Outputs are bound to the blocks they were found in. The last
 //!   `RECENT_BLOCKS` hashes are kept; on a reorganization everything above the
 //!   fork point is discarded and rescanned. Each batch must build on the
@@ -59,7 +60,8 @@ use crate::{
   http::Http,
   keys::dscalar,
   state::{
-    ChainTx, OwnedOutput, SpendCandidate, SpentBy, WalletData, MAX_SUBADDRESS, RECENT_BLOCKS,
+    worth_by_key, ChainTx, OwnedOutput, SpendCandidate, SpentBy, WalletData, MAX_SUBADDRESS,
+    RECENT_BLOCKS,
   },
   wallet::Wallet,
 };
@@ -582,12 +584,12 @@ pub struct ScanIndex {
   /// Every output key the wallet holds: a repeat is the burning bug.
   seen_keys: HashSet<[u8; 32]>,
   /// Counted outputs by key image. A burnt duplicate has the same key image
-  /// as the output it repeats and is left out, so a spend is always the
-  /// counted output's.
+  /// as the counted output and is left out, so a spend is always the counted
+  /// output's.
   ours: HashMap<[u8; 32], usize>,
   /// Unspent outputs whose key image is unknown (the background copy has no
   /// spend key), by global index: any ring that includes one may be its
-  /// spend.
+  /// spend. Burnt ones too: a wallet elsewhere may have spent through them.
   unknown: HashMap<u64, usize>,
 }
 
@@ -605,14 +607,11 @@ impl ScanIndex {
   }
 
   fn add(&mut self, i: usize, output: &OwnedOutput) {
-    if output.burnt {
-      return;
-    }
     if output.key_image.is_empty() {
       if output.spent.is_none() {
         self.unknown.insert(output.global_index, i);
       }
-    } else if let Some(image) = bytes32(&output.key_image) {
+    } else if let Some(image) = bytes32(&output.key_image).filter(|_| !output.burnt) {
       self.ours.insert(image, i);
     }
   }
@@ -636,12 +635,16 @@ pub fn apply_block(wallet: &mut Wallet, index: &mut ScanIndex, block: BlockScan)
     let tx_hex = hex::encode(output.transaction());
     let key_bytes = output.key().compress().to_bytes();
     let key_hex = hex::encode(key_bytes);
-    let burnt = !index.seen_keys.insert(key_bytes);
+    let repeat = !index.seen_keys.insert(key_bytes);
     let key_offset = dscalar(<[u8; 32]>::from(output.key_offset()))?;
     // Without the spend key (the background copy) there is no key image;
     // possible spends are recorded below instead.
     let key_image = if wallet.keys.has_spend() {
       hex::encode(wallet.keys.key_image(&output.key(), &key_offset)?)
+    } else if repeat {
+      // The same key's is the same, where the main wallet already knew it.
+      let twin = |o: &&OwnedOutput| o.output_key == key_hex && !o.key_image.is_empty();
+      wallet.data.outputs.iter().find(twin).map(|o| o.key_image.clone()).unwrap_or_default()
     } else {
       String::new()
     };
@@ -667,13 +670,11 @@ pub fn apply_block(wallet: &mut Wallet, index: &mut ScanIndex, block: BlockScan)
       coinbase: output.transaction() == block.miner_tx,
       ..Default::default()
     });
-    if !burnt {
-      tx.received = tx.received.saturating_add(amount);
-      tx.account = account;
-      tx.subaddresses.insert(subaddress);
-      if tx.payment_id.is_empty() {
-        tx.payment_id = payment_id_hex(output.payment_id());
-      }
+    tx.received = tx.received.saturating_add(amount);
+    tx.account = account;
+    tx.subaddresses.insert(subaddress);
+    if tx.payment_id.is_empty() {
+      tx.payment_id = payment_id_hex(output.payment_id());
     }
 
     let owned = OwnedOutput {
@@ -691,11 +692,20 @@ pub fn apply_block(wallet: &mut Wallet, index: &mut ScanIndex, block: BlockScan)
       key_image,
       wallet_output: Some(Zeroizing::new(hex::encode(output.serialize()))),
       spent: None,
-      burnt,
+      burnt: false,
       spend_candidates: vec![],
     };
-    index.add(wallet.data.outputs.len(), &owned);
+    let first = wallet.data.outputs.len();
     wallet.data.outputs.push(owned);
+    if repeat {
+      wallet.data.settle_burnt();
+      let key = wallet.data.outputs[first].output_key.clone();
+      for (i, twin) in wallet.data.outputs.iter().enumerate().filter(|(_, o)| o.output_key == key) {
+        index.add(i, twin);
+      }
+    } else {
+      index.add(first, &wallet.data.outputs[first]);
+    }
   }
 
   // Spends: our key images among this block's inputs, or, for outputs whose
@@ -771,6 +781,8 @@ pub fn rollback(wallet: &mut Wallet, fork: Option<u64>) {
     output.spend_candidates.retain(|c| !above(Some(c.height)));
   }
   data.txs.retain(|_, tx| !above(tx.height));
+  // What is gone may have been the counted one of several with its key.
+  data.settle_burnt();
   match fork {
     Some(f) => {
       let removed_first = data.node.recent.iter().find(|(h, ..)| *h == f + 1).map(|(.., r)| *r);
@@ -799,9 +811,9 @@ pub struct PoolView {
 
 struct PoolEntry {
   tx: ChainTx,
-  /// The output keys it pays this wallet, to catch a repeat in another pool
-  /// transaction (the burning bug).
-  output_keys: Vec<[u8; 32]>,
+  /// The output keys it pays this wallet and what each is worth, to catch a
+  /// repeat in another pool transaction (the burning bug).
+  output_keys: Vec<([u8; 32], u64)>,
 }
 
 impl PoolView {
@@ -889,9 +901,11 @@ fn apply_pool(wallet: &mut Wallet, listed: &BTreeSet<String>, scans: Vec<PoolSca
   let pool = &mut wallet.pool;
   pool.scanned.retain(|hash, _| listed.contains(hash));
 
-  let mut seen_keys: HashSet<[u8; 32]> =
-    data.outputs.iter().filter_map(|o| bytes32(&o.output_key)).collect();
-  seen_keys.extend(pool.scanned.values().flatten().flat_map(|e| e.output_keys.iter().copied()));
+  let mut worth = worth_by_key(&data.outputs, &data.sent);
+  for (key, amount) in pool.scanned.values().flatten().flat_map(|e| e.output_keys.iter().copied()) {
+    let most = worth.entry(key).or_default();
+    *most = amount.max(*most);
+  }
   // Our unspent outputs by key image, as a block's spends are matched.
   let ours: HashMap<[u8; 32], u64> = data
     .outputs
@@ -913,13 +927,16 @@ fn apply_pool(wallet: &mut Wallet, listed: &BTreeSet<String>, scans: Vec<PoolSca
     let mut output_keys = Vec::new();
     for output in scan.outputs {
       let key = output.key().compress().to_bytes();
-      if !seen_keys.insert(key) {
+      let amount = output.commitment().amount;
+      let before = worth.get(&key).copied().unwrap_or(0);
+      if amount <= before {
         continue;
       }
-      output_keys.push(key);
+      worth.insert(key, amount);
+      output_keys.push((key, amount));
       let (account, subaddress) =
         output.subaddress().map(|s| (s.account(), s.address())).unwrap_or((0, 0));
-      tx.received = tx.received.saturating_add(output.commitment().amount);
+      tx.received = tx.received.saturating_add(amount - before);
       tx.account = account;
       tx.subaddresses.insert(subaddress);
       if tx.payment_id.is_empty() {

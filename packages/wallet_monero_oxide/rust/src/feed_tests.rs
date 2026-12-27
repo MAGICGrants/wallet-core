@@ -337,6 +337,45 @@ fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
   assert_eq!(*miner_output.mask, hex::encode(DScalar::ONE.to_bytes()));
 }
 
+fn of_outputs_that_share_a_key_the_largest_counts() {
+  let (mut w, path) = wallet();
+  crate::test_support::remove_wallet(&path);
+  let hash = |b: &str| b.repeat(32);
+  let small = output_to(&w.keys, 1_000_000, 0, Some(10));
+  let with = |amount: u64, index: Option<u64>| {
+    let mut out = small.clone();
+    out["amount"] = json!(amount);
+    out.as_object_mut().unwrap().remove("id");
+    if let Some(index) = index {
+      out["id"] = json!({"legacy": {"amount": 0, "index": index}});
+    }
+    out
+  };
+  let first = tx(&hash("aa"), Some(900), vec![small.clone()], vec![]);
+  let larger = tx(&hash("bb"), Some(950), vec![with(4_000_000, Some(20))], vec![]);
+  feed(&mut w, tx_sync(100, 1_000, vec![larger.clone(), first.clone()]), &[]);
+  let received = |w: &Wallet, b: &str| w.data.txs.get(&hash(b)).map(|t| t.received);
+  let burnt: Vec<_> = w.data.outputs.iter().map(|o| (o.global_index, o.burnt)).collect();
+  assert_eq!(burnt, [(10, true), (20, false)]);
+  assert_eq!(w.data.balance(), 4_000_000);
+  // The second is worth what it adds.
+  assert_eq!((received(&w, "aa"), received(&w, "bb")), (Some(1_000_000), Some(3_000_000)));
+
+  // While it is in the pool, too, where it is not in the balance.
+  let pending = mempool(&hash("bb"), &with(4_000_000, None));
+  feed(&mut w, tx_sync(100, 1_000, vec![first.clone()]), &[pending]);
+  assert_eq!((w.data.balance(), received(&w, "bb")), (1_000_000, Some(3_000_000)));
+
+  // Once the key is spent, a repeat adds nothing, in the pool or mined.
+  let image = w.data.outputs[0].key_image.clone();
+  let spend = tx(&hash("cc"), Some(940), vec![], vec![image.as_str()]);
+  for repeat in [larger, tx(&hash("bb"), None, vec![with(4_000_000, None)], vec![])] {
+    feed(&mut w, tx_sync(100, 1_000, vec![first.clone(), spend.clone(), repeat]), &[]);
+    assert_eq!((w.data.balance(), received(&w, "bb")), (0, None));
+    assert_eq!(w.data.txs[&hash("cc")].spent, 1_000_000);
+  }
+}
+
 /// monero-lws names the last block both chains share, as monerod finds it in
 /// the list monero-lws sends of the blocks it knows (`get_blocks` in its
 /// `src/db/storage.cpp`): its last 10, blocks at doubling distances down to
@@ -1152,6 +1191,7 @@ in_both_formats!(
     a_transaction_sent_twice_counts_once,
     a_send_pushed_only_as_its_change_is_still_a_send,
     a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored,
+    of_outputs_that_share_a_key_the_largest_counts,
     a_reorganization_drops_what_was_mined_above_its_height_and_streams_on,
     what_only_a_fresh_history_settles_asks_for_one,
     messages_of_another_connection_or_type_are_not_applied,

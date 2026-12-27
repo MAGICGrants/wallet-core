@@ -99,9 +99,20 @@ to keep monero-oxide's own rules wherever they apply:
   after a failure) and the same CA bundle again only remake the connection, as
   before, and leave work under way running.
 - **Burning bug.** Every output key is checked against those already seen
-  (the `Scanner` documentation's MUST); a repeat is kept as burnt and never
-  counted or spent. A burnt repeat shares the key image of the output it
-  repeats, so spends are matched to the counted output only.
+  (the `Scanner` documentation's MUST). Outputs that share one share its key
+  image, so only one can ever be spent. As in wallet2 the largest counts (the
+  earliest of equals); the others are kept as burnt, never counted or spent,
+  and spends are matched to the counted output only. A transaction is credited
+  with what its output added to those before it, and with nothing if it came
+  after the key was spent, by a send of ours not mined yet included. Both
+  modes use the same rule (`count_outputs` in `rust/src/state.rs`), which
+  runs again on opening, on a reorganization, on merging the background copy
+  and when a send is given up on. Without the spend key (that copy, a
+  view-only session) nothing tells whether a key is spent, so there the first
+  counts and a repeat adds nothing.
+- **Outputs that cost more than they are worth.** An output worth no more than
+  the fee for spending it is left out of every send, a sweep included, as
+  wallet2 does (`ignore-fractional-outputs`). It stays in the balance.
 - **Subaddresses.** Node mode scans 200 subaddresses beyond the highest handed
   out (wallet2's lookahead), and a payment found to one moves the window on,
   so a restored wallet finds subaddresses handed out one per payment. Indexes

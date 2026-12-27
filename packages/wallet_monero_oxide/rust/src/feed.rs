@@ -70,7 +70,7 @@ use crate::{
   http::{FeedSocket, Http},
   keys::AccountKeys,
   lws_sync::{hex32, open_output, MAX_BLOCK_NUMBER},
-  state::{ChainTx, OwnedOutput, SpentBy, WalletData},
+  state::{count_outputs, worth_by_key, ChainTx, OwnedOutput, SpentBy, WalletData},
   wallet::{Session, Wallet, WalletCell},
 };
 
@@ -314,8 +314,7 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
   let timelocked = |tx: &ViewTx| !tx.coinbase && tx.unlock_time != 0;
   let chain_height = view.chain.saturating_add(1);
 
-  // Mined outputs in chain order, so that of two with one key (the burning
-  // bug) the earlier is counted and the later is the burnt repeat.
+  // Mined outputs, in chain order.
   let mut mined: Vec<(&String, &ViewTx, &Received, u64)> = view
     .txs
     .iter()
@@ -326,19 +325,7 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
     .collect();
   mined.sort_by_key(|(_, tx, _, g)| (tx.height, *g));
 
-  let mut seen_keys = BTreeSet::new();
-  let mut burnt = Vec::with_capacity(mined.len());
-  // Our key images, counted once each, with their amounts.
-  let mut ours: BTreeMap<[u8; 32], u64> = BTreeMap::new();
-  for (_, _, r, _) in &mined {
-    let repeat = !seen_keys.insert(r.key);
-    burnt.push(repeat);
-    if !repeat {
-      if let Some(image) = r.key_image {
-        ours.entry(image).or_insert(r.amount);
-      }
-    }
-  }
+  let ours: BTreeSet<[u8; 32]> = mined.iter().filter_map(|(_, _, r, _)| r.key_image).collect();
 
   // A send of ours that the server lists: its inputs are ours for certain
   // (we built it), and in the pool they may be all the wallet knows of its
@@ -358,7 +345,7 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
   let mut spent_by: BTreeMap<[u8; 32], (&String, Option<u64>)> = BTreeMap::new();
   for (hash, tx) in &view.txs {
     let listed = tx.spends.iter().chain(own_spends.get(hash.as_str()).into_iter().flatten());
-    for image in listed.filter(|i| ours.contains_key(*i)) {
+    for image in listed.filter(|i| ours.contains(*i)) {
       let earlier = spent_by
         .get(image)
         .is_none_or(|(_, h)| tx.height.unwrap_or(u64::MAX) < h.unwrap_or(u64::MAX));
@@ -367,20 +354,8 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
       }
     }
   }
-  let mut spent_by_tx: BTreeMap<&str, u64> = BTreeMap::new();
-  for (image, (hash, _)) in &spent_by {
-    let spent = spent_by_tx.entry(hash.as_str()).or_default();
-    *spent = spent.saturating_add(ours[image]);
-  }
-
-  let mut received: BTreeMap<&str, (u64, BTreeSet<u32>, u32)> = BTreeMap::new();
   let mut outputs = Vec::with_capacity(mined.len());
-  for ((hash, tx, r, global_index), burnt) in mined.iter().zip(burnt) {
-    if !burnt {
-      let entry = received.entry(hash.as_str()).or_insert((0, BTreeSet::new(), r.meta.maj_i));
-      entry.0 = entry.0.saturating_add(r.amount);
-      entry.1.insert(r.meta.min_i);
-    }
+  for (hash, tx, r, global_index) in &mined {
     let height = tx.height.unwrap_or(0);
     outputs.push(OwnedOutput {
       tx: (*hash).clone(),
@@ -400,18 +375,40 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
         .key_image
         .and_then(|image| spent_by.get(&image))
         .map(|(tx, height)| SpentBy { tx: (*tx).clone(), height: *height }),
-      burnt,
+      burnt: false,
       spend_candidates: vec![],
     });
   }
 
+  // Of outputs that share a key, one counts: node mode's rule.
+  let credits = count_outputs(&mut outputs, &wallet.data.sent);
+  let mut received: BTreeMap<&str, (u64, BTreeSet<u32>, u32)> = BTreeMap::new();
+  let mut spent_by_tx: BTreeMap<&str, u64> = BTreeMap::new();
+  for (i, (output, (hash, _, r, _))) in outputs.iter().zip(&mined).enumerate() {
+    let credit = credits.get(&i).copied().unwrap_or(r.amount);
+    if credit > 0 || !output.burnt {
+      let entry = received.entry(hash.as_str()).or_insert((0, BTreeSet::new(), r.meta.maj_i));
+      entry.0 = entry.0.saturating_add(credit);
+      entry.1.insert(r.meta.min_i);
+    }
+    if !output.burnt {
+      if let Some((spender, _)) = r.key_image.and_then(|image| spent_by.get(&image)) {
+        let spent = spent_by_tx.entry(spender.as_str()).or_default();
+        *spent = spent.saturating_add(r.amount);
+      }
+    }
+  }
+
   // Payments still in the pool: history only, neither spendable nor in the
   // balance until mined, as wallet2 treats them.
+  let mut worth = worth_by_key(&outputs, &wallet.data.sent);
   for (hash, tx) in view.txs.iter().filter(|(_, tx)| tx.height.is_none() && !timelocked(tx)) {
     for r in tx.receives.values() {
-      if seen_keys.insert(r.key) {
+      let before = worth.get(&r.key).copied().unwrap_or(0);
+      if r.amount > before {
+        worth.insert(r.key, r.amount);
         let entry = received.entry(hash.as_str()).or_insert((0, BTreeSet::new(), r.meta.maj_i));
-        entry.0 = entry.0.saturating_add(r.amount);
+        entry.0 = entry.0.saturating_add(r.amount - before);
         entry.1.insert(r.meta.min_i);
       }
     }

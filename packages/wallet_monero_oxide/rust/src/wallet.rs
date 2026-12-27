@@ -584,6 +584,8 @@ impl Wallet {
       data.reset_scan();
     }
     let mut wallet = Self::from_data(path, data, file_key, lock)?;
+    // Files from before the largest output of a key was the one counted.
+    wallet.data.settle_burnt();
     wallet.merge_background_copy();
     Ok(wallet)
   }

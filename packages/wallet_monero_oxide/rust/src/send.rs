@@ -407,26 +407,51 @@ fn necessary_fee(
     .iter()
     .map(|o| output_with_decoys(o, &placeholder_ring(o)?))
     .collect::<Result<Vec<_>>>()?;
-  // Weigh with zero-amount payments so the funds check cannot fail first.
+  // Weigh with zero-amount payments, so that only the fee itself can be more
+  // than the inputs hold; the error then says what it is.
   let zero: Vec<_> = payments.iter().map(|(a, _)| (*a, 0)).collect();
-  let tx = signable(owds, input, zero, fresh_outgoing_view_key())?;
-  Ok(tx.necessary_fee())
+  match signable(owds, input, zero, fresh_outgoing_view_key()) {
+    Ok(tx) => Ok(tx.necessary_fee()),
+    Err(SendError::NotEnoughFunds { necessary_fee: Some(fee), .. }) => Ok(fee),
+    Err(e) => Err(e.into()),
+  }
+}
+
+/// The outputs a send may use, largest first: the candidates worth more than
+/// the fee for spending them. Any other would cost money to spend, so even a
+/// sweep leaves it, as wallet2 does (`ignore-fractional-outputs`).
+fn worth_spending(input: &BuildInput) -> Result<Vec<OwnedOutput>> {
+  let mut candidates = input.candidates.clone();
+  candidates.sort_by_key(|o| core::cmp::Reverse(o.amount));
+  // One alone has nothing to be left out of: it covers the fee or it does not.
+  if candidates.len() > 1 {
+    let fee_for = |n: usize| necessary_fee(input, &candidates[..n], &input.destinations);
+    let fee_per_input = fee_for(2)?.saturating_sub(fee_for(1)?);
+    candidates.retain(|o| o.amount > fee_per_input);
+    if candidates.is_empty() {
+      return Err(Error::msg("not enough money to pay the fee"));
+    }
+  }
+  Ok(candidates)
 }
 
 /// Coin selection: largest first, adding inputs until they cover the amount
-/// and the fee that many inputs needs. A sweep takes every candidate. Either
-/// is refused when it needs more than [`MAX_INPUTS`].
+/// and the fee that many inputs needs. A sweep takes every output worth
+/// spending ([`worth_spending`]). Either is refused when it needs more than
+/// [`MAX_INPUTS`].
 pub fn select(input: &BuildInput) -> Result<(Vec<OwnedOutput>, u64)> {
-  let mut candidates = input.candidates.clone();
-  candidates.sort_by_key(|o| core::cmp::Reverse(o.amount));
-  if candidates.is_empty() {
+  if input.candidates.is_empty() {
     return Err(Error::msg("not enough money: no unlocked outputs"));
   }
+  let candidates = worth_spending(input)?;
   if input.sweep {
     if candidates.len() > MAX_INPUTS {
       return Err(too_many_inputs());
     }
     let fee = necessary_fee(input, &candidates, &input.destinations)?;
+    if total(&candidates) <= fee {
+      return Err(Error::msg("not enough money to pay the fee"));
+    }
     return Ok((candidates, fee));
   }
   let wanted = input
@@ -504,6 +529,7 @@ pub async fn build(
   new_rings: &mut Vec<(String, Vec<u64>)>,
 ) -> Result<BuiltTx> {
   let (mut chosen, _estimate) = select(&input)?;
+  let spendable = worth_spending(&input)?;
   // Rings in use: the wallet's, then any chosen here, so a retry that adds an
   // input keeps the rings of the inputs it already had.
   let mut rings = input.rings.clone();
@@ -578,11 +604,9 @@ pub async fn build(
       // The estimate was for placeholder rings; real offsets can weigh a
       // little more. Take one more input and try again.
       Err(SendError::NotEnoughFunds { .. })
-        if !input.sweep && chosen.len() < input.candidates.len().min(MAX_INPUTS) =>
+        if !input.sweep && chosen.len() < spendable.len().min(MAX_INPUTS) =>
       {
-        let mut rest = input.candidates.clone();
-        rest.sort_by_key(|o| core::cmp::Reverse(o.amount));
-        chosen = rest[..chosen.len() + 1].to_vec();
+        chosen = spendable[..chosen.len() + 1].to_vec();
       }
       Err(e) => return Err(e.into()),
     }
@@ -717,10 +741,48 @@ mod tests {
     assert!(fee > 0 && fee < 100_000_000, "fee {fee}");
     // More than there is.
     assert!(select(&input(&keys, outs.clone(), 6_000_000_000, false)).is_err());
-    // A sweep takes everything.
+    // A sweep takes everything worth its fee.
+    let mut outs = outs;
+    outs[2].amount = 100_000_000;
     let (all, sweep_fee) = select(&input(&keys, outs, 0, true)).unwrap();
     assert_eq!(all.len(), 3);
     assert!(sweep_fee > fee);
+  }
+
+  #[test]
+  fn outputs_worth_less_than_their_own_fee_are_left_out() {
+    let keys = keys();
+    let fee_for = |n: u64| {
+      let outs = (0..n).map(|i| owned(&keys, 3_000_000_000, 10 + i)).collect();
+      select(&input(&keys, outs, 0, true)).unwrap().1
+    };
+    let fee_per_input = fee_for(2) - fee_for(1);
+    let with = |amount: u64| {
+      let outs = vec![owned(&keys, amount, 10), owned(&keys, 3_000_000_000, 20)];
+      let (chosen, fee) = select(&input(&keys, outs, 0, true)).unwrap();
+      (chosen.len(), fee)
+    };
+    // It would lower what a sweep sends, or add nothing.
+    assert_eq!(with(1), (1, fee_for(1)));
+    assert_eq!(with(fee_per_input), (1, fee_for(1)));
+    assert_eq!(with(fee_per_input + 1), (2, fee_for(2)));
+
+    // Nothing but such outputs pays for no send.
+    let small = || (0..3).map(|i| owned(&keys, 1_000, 10 + i)).collect::<Vec<_>>();
+    for sweep in [true, false] {
+      let err = select(&input(&keys, small(), 0, sweep)).err().unwrap();
+      assert!(err.message.contains("not enough money"), "{}", err.message);
+    }
+    // Several that each cover their own fee, but not a transaction's alone.
+    let several = || (0..20).map(|i| owned(&keys, 2 * fee_per_input, 10 + i)).collect::<Vec<_>>();
+    assert!(2 * fee_per_input < fee_for(1));
+    assert_eq!(select(&input(&keys, several(), 0, true)).unwrap().0.len(), 20);
+    assert!(select(&input(&keys, several(), 1, false)).unwrap().0.len() > 1);
+    // Outputs left out do not count towards the limit on inputs.
+    let mut outs: Vec<_> =
+      (0..MAX_INPUTS as u64).map(|i| owned(&keys, 100_000_000, 10 + i)).collect();
+    outs.extend(small());
+    assert_eq!(select(&input(&keys, outs, 0, true)).unwrap().0.len(), MAX_INPUTS);
   }
 
   #[test]
