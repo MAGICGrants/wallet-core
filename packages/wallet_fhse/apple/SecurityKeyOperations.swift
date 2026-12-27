@@ -752,8 +752,8 @@ actor SecurityKeyOperations {
   }
 
   /// Runs a CTAP status stream to its result, keeping the cancel handle while
-  /// the key waits for a touch and reporting the waits. Never cancels the
-  /// Swift task (YubiKit's streams treat that as a programming error).
+  /// the key waits for a touch and reporting the waits. The handle stops the
+  /// key, not the Swift task, so the key's own answer still ends the stream.
   private func finish<R: Sendable>(_ stream: CTAP2.StatusStream<R>) async throws -> R {
     defer { ctapCancel = nil }
     var waited = false
@@ -844,7 +844,7 @@ actor SecurityKeyOperations {
   }
 
   /// getPinUvAuthTokenUsingUvWithPermissions: the key waits for a matching
-  /// fingerprint. YubiKit 1.4.0 only exposes this call without keepalive
+  /// fingerprint. YubiKit 1.5.0 only exposes this call without keepalive
   /// updates (getPinUVTokenUpdates is internal), so the wait is reported
   /// around it, and cancel() cannot abort it on the key: a cancelled request
   /// ends once the key stops waiting.
@@ -1198,6 +1198,8 @@ actor SecurityKeyOperations {
   /// USB HID (macOS).
   private static func map(fido error: FIDOConnectionError) -> SecurityKeyError {
     switch error {
+    case .cancelled:
+      return .cancelled
     case .busy:
       return SecurityKeyError(.busy, "The security key is busy with another request.")
     case .unsupported:

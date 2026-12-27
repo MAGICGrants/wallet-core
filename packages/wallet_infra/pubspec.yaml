@@ -21,7 +21,7 @@ dependencies:
   tor_ffi_plugin:
     git:
       url: https://github.com/MAGICGrants/tor
-      ref: 609b2ddf794694fefd88306ee3a9329190d4499f
+      ref: 4375470ef14dc31f6572a76eda057e62915f9c6a
 
   path_provider: 2.1.6
   shared_preferences: 2.5.6

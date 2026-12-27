@@ -40,7 +40,8 @@ android {
         namespace = "org.magicgrants.wallet_fhse"
     }
 
-    compileSdk = 36
+    // yubikit-android 3.4.0 requires it (its AAR's minCompileSdk).
+    compileSdk = 37
 
     sourceSets {
         main.java.srcDirs += "src/main/kotlin"
@@ -59,8 +60,6 @@ android {
 
     defaultConfig {
         minSdk = 21
-        // R8 rules the app picks up: see consumer-rules.pro.
-        consumerProguardFiles("consumer-rules.pro")
     }
 }
 
@@ -70,9 +69,8 @@ dependencies {
     // proprietary code, so F-Droid builds stay clean. `android` is USB/NFC
     // discovery and transports; `fido` is the CTAP2 layer; `management` reads
     // the key's serial number (to tell registered keys apart).
-    // Held at 3.1.0: 3.2.x's AAR requires compileSdk 37, above what Flutter and
-    // AGP 8.12 use (36).
-    implementation("com.yubico.yubikit:android:3.1.0")
-    implementation("com.yubico.yubikit:fido:3.1.0")
-    implementation("com.yubico.yubikit:management:3.1.0")
+    // It needs compileSdk 37, here and in the app.
+    implementation("com.yubico.yubikit:android:3.4.0")
+    implementation("com.yubico.yubikit:fido:3.4.0")
+    implementation("com.yubico.yubikit:management:3.4.0")
 }

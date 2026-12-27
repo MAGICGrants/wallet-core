@@ -6,7 +6,9 @@ ARG FLUTTER_VERSION
 ARG RUST_VERSION=1.83.0
 ARG ANDROID_CMDLINE_TOOLS_VERSION=11076708
 ARG ANDROID_BUILD_TOOLS_VERSION=36.0.0
-ARG ANDROID_PLATFORM_VERSION=36
+# 37.0: the app and wallet_fhse compile against it. 36: Flutter's default, for the other plugins.
+ARG ANDROID_PLATFORM_VERSION=37.0
+ARG ANDROID_PLUGIN_PLATFORM_VERSION=36
 ARG ANDROID_NDK_VERSION=28.1.13356709
 
 # Install system dependencies with pinned versions
@@ -64,6 +66,7 @@ RUN yes | sdkmanager --licenses && \
     sdkmanager --install \
     "platform-tools" \
     "platforms;android-${ANDROID_PLATFORM_VERSION}" \
+    "platforms;android-${ANDROID_PLUGIN_PLATFORM_VERSION}" \
     "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
     "ndk;${ANDROID_NDK_VERSION}" && \
     rm -rf ${ANDROID_HOME}/.android/cache && \

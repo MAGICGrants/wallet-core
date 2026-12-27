@@ -1053,11 +1053,13 @@ packages:
     source: hosted
     version: "0.18.0"
   tor_ffi_plugin:
-    dependency: "direct overridden"
+    dependency: transitive
     description:
-      path: "../tor-magic"
-      relative: true
-    source: path
+      path: "."
+      ref: "4375470ef14dc31f6572a76eda057e62915f9c6a"
+      resolved-ref: "4375470ef14dc31f6572a76eda057e62915f9c6a"
+      url: "https://github.com/MAGICGrants/tor"
+    source: git
     version: "0.2.0"
   typed_data:
     dependency: transitive

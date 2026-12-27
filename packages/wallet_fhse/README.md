@@ -233,7 +233,7 @@ How each part fits:
   and Lightning on iOS; USB HID on macOS), with `PrivacyCover.swift` (iOS). A
   CocoaPods plugin cannot depend on a Swift package, so each app adds YubiKit
   Swift to its Runner target and compiles these files there, through
-  Flutter's plugin link (`apple/README.md`). YubiKit Swift 1.4.0 needs iOS 16 and macOS 13, so both
+  Flutter's plugin link (`apple/README.md`). YubiKit Swift 1.5.0 needs iOS 16 and macOS 13, so both
   apps require them (macOS on Apple silicon only).
 
 ## Why not a Rust crate like wallet_openalias

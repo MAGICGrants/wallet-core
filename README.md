@@ -147,10 +147,10 @@ Copy the values from the root `pubspec.yaml`.
 Everything is pinned to a commit to make builds verifiable.
 
 - `monero-oxide`: every crate at one commit (`3c0222e`), and the seed crates
-  from `kayabaNerve/monero-wallet-util@797fe70`, in
+  from `monero-oxide/monero-wallet-util@011f90d`, in
   `packages/wallet_monero_oxide/rust/Cargo.toml`. That package's README has
   what it keeps from monero-oxide and what it does not do yet.
-- `tor_ffi_plugin`: `MAGICGrants/tor@609b2dd`, a fork of `cypherstack/tor`
+- `tor_ffi_plugin`: `MAGICGrants/tor@4375470`, a fork of `cypherstack/tor`
   `native-0.2.0` that uses rustls (ring) instead of OpenSSL, and whose build
   hook sets a fixed `SOURCE_DATE_EPOCH` and remaps the cargo home, so the Tor
   library is reproducible.
