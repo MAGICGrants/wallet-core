@@ -11,6 +11,14 @@ cd "$CARGOKIT_TOOL_TEMP_DIR"
 # Write a very simple bin package in temp folder that depends on build_tool package
 # from Cargokit. This is done to ensure that we don't pollute Cargokit folder
 # with .dart_tool contents.
+#
+# wallet-core change: the bin package depends on a copy of build_tool beside it,
+# rather than on its absolute path, so that its lockfile is the same on every
+# machine and can be committed (build_tool/runner.pubspec.lock). Upstream has no
+# lockfile here: build_tool's own dependencies resolved to whatever pub.dev had
+# at the time, and that code ran in every build. After changing build_tool's
+# dependencies, delete `pubspec.lock` and run `dart pub get` in the temp folder,
+# and copy the new lockfile back.
 
 BUILD_TOOL_PKG_DIR="$BASEDIR/build_tool"
 
@@ -30,7 +38,7 @@ environment:
 
 dependencies:
   build_tool:
-    path: "$BUILD_TOOL_PKG_DIR"
+    path: build_tool
 EOF
 
 mkdir -p "bin"
@@ -72,7 +80,10 @@ fi
 
 # Run pub get if needed.
 if [ ! -f "$PACKAGE_HASH_FILE" ]; then
-    "$DART" pub get --no-precompile
+    rm -rf build_tool
+    cp -R "$BUILD_TOOL_PKG_DIR" build_tool
+    cp build_tool/runner.pubspec.lock pubspec.lock
+    "$DART" pub get --no-precompile --enforce-lockfile
     "$DART" compile kernel bin/build_tool_runner.dart
     echo "$PACKAGE_HASH" > "$PACKAGE_HASH_FILE"
 fi
@@ -90,7 +101,7 @@ exit_code=$?
 
 # 253 means invalid snapshot version.
 if [ $exit_code == 253 ]; then
-  "$DART" pub get --no-precompile
+  "$DART" pub get --no-precompile --enforce-lockfile || exit 1
   "$DART" compile kernel bin/build_tool_runner.dart
   "$DART" bin/build_tool_runner.dill "$@"
   exit_code=$?

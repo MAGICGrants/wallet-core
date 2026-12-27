@@ -19,7 +19,7 @@
 #
 set -euo pipefail
 
-TOOLCHAIN="${1:-1.96.1}"
+TOOLCHAIN="${1:-1.100.1}"
 CACHE="${PUB_CACHE:-$HOME/.pub-cache}"
 
 n=0

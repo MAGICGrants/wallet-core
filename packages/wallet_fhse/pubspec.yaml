@@ -32,7 +32,7 @@ dependencies:
   fhse_native:
     git:
       url: https://github.com/MAGICGrants/fhse_native
-      ref: b9a533d27b7f2146abbfba4ad11409d1ffaaa095 # main
+      ref: 0d208ebeb804c3564fa402a92bfead6066e4c6e9 # main
 
 dev_dependencies:
   flutter_test:
