@@ -221,11 +221,13 @@ packages:
     source: hosted
     version: "2.2.0"
   fhse_native:
-    dependency: "direct overridden"
+    dependency: transitive
     description:
-      path: "../fhse_native"
-      relative: true
-    source: path
+      path: "."
+      ref: b9a533d27b7f2146abbfba4ad11409d1ffaaa095
+      resolved-ref: b9a533d27b7f2146abbfba4ad11409d1ffaaa095
+      url: "https://github.com/MAGICGrants/fhse_native"
+    source: git
     version: "0.1.0"
   file:
     dependency: transitive

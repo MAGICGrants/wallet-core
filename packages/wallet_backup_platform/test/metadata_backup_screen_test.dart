@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -93,6 +94,18 @@ void main() {
       await settle(tester);
       if (idle()) return;
     }
+  }
+
+  /// Waits for the service's queued work. A tap queues it under the test's fake
+  /// clock, where it only moves on while [settle] pumps: awaiting it in runAsync
+  /// hangs when any is left.
+  Future<void> serviceIdle(WidgetTester tester) async {
+    var done = false;
+    unawaited(service.idle().then((_) => done = true));
+    for (var i = 0; i < 40 && !done; i++) {
+      await settle(tester);
+    }
+    expect(done, isTrue, reason: 'the queued work finished');
   }
 
   /// One contact in the address book, so turning a location on writes a file.
@@ -191,7 +204,7 @@ void main() {
     await tester.tap(switchOf(i18n.backupSyncFolder));
     await waitIdle(tester);
     // A second location's first sync runs after its switch: wait for it.
-    await tester.runAsync(service.idle);
+    await serviceIdle(tester);
     await settle(tester);
 
     final folder = service.folderName!;
@@ -236,7 +249,7 @@ void main() {
     syncFolder.files.folders.clear();
     syncFolder.next = 'Documents/Other';
     await tapText(tester, i18n.backupSyncFolderChange);
-    await tester.runAsync(service.idle);
+    await serviceIdle(tester);
     await waitIdle(tester);
     expect(find.text('Documents/Other'), findsOneWidget);
     expect(syncFolder.files.folders[folder]?.keys, unorderedEquals(written.keys));
