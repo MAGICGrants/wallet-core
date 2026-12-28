@@ -24,6 +24,10 @@ pub enum Submitted {
   Accepted,
   /// Refused, with the reason: it was not relayed.
   Rejected(String),
+  /// The node has it and did not relay it: what monero-lws answers for one its
+  /// node already had. For a first submission it says little (it may yet
+  /// reach the network); for a repeat, that an earlier one arrived.
+  Held,
   /// An answer that says neither: the transaction may or may not be in the
   /// network.
   Unknown(String),
@@ -213,13 +217,9 @@ impl<T: Transport> Client<T> {
     Ok(match status {
       200 => match parsed {
         None => Submitted::Unknown("light-wallet server sent an unreadable answer".to_owned()),
-        // monero-lws answers "OK", with `not_relayed` when the node kept the
-        // transaction without relaying it (it may yet reach the network). An
-        // answer with no status says nothing either way.
+        // An answer with no status says nothing either way.
         Some(r) => match r.status.as_str() {
-          "OK" | "success" if r.not_relayed => {
-            Submitted::Unknown("the node did not relay the transaction".to_owned())
-          }
+          "OK" | "success" if r.not_relayed => Submitted::Held,
           "OK" | "success" => Submitted::Accepted,
           "" => Submitted::Unknown("the light-wallet server's answer had no status".to_owned()),
           _ => Submitted::Rejected(if r.reason.is_empty() { r.status } else { r.reason }),
@@ -358,9 +358,9 @@ mod tests {
     assert_eq!(submit(200, json!({"status": "OK"})).await, Submitted::Accepted);
     // No status: unknown, so the send is kept and settled later.
     assert!(matches!(submit(200, json!({})).await, Submitted::Unknown(_)));
-    // Kept by the node but not relayed: unknown too.
+    // Kept by the node but not relayed: what a repeat gets.
     let kept = submit(200, json!({"status": "OK", "not_relayed": true})).await;
-    assert!(matches!(kept, Submitted::Unknown(_)));
+    assert_eq!(kept, Submitted::Held);
     let refused = submit(200, json!({"status": "Failed", "reason": "double spend"})).await;
     assert_eq!(refused, Submitted::Rejected("double spend".to_owned()));
     let refused = submit(422, json!({"status": "Failed", "reason": "fee too low"})).await;

@@ -24,6 +24,10 @@ use crate::{files, keys::AccountKeys, state::Mode, wallet::NewWallet};
 /// Answers a request (route, body) with (status, body).
 pub type Handler = Arc<dyn Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync>;
 
+/// A status that is never sent: the request gets no answer, on a connection
+/// that stays open. (0 closes it.)
+pub const SILENT: u16 = 1;
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
   hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -82,6 +86,10 @@ pub async fn serve_counting(handler: Handler) -> (u16, Arc<AtomicUsize>) {
           let (status, response) = handler(&route, &body);
           if status == 0 {
             return;
+          }
+          if status == SILENT {
+            // The connection stays open, with no answer on it.
+            std::future::pending::<()>().await;
           }
           let header = format!(
             "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",

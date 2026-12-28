@@ -493,6 +493,7 @@ class OxideMoneroBackend extends MoneroBackend {
           subaddrIndex: raw['subaddrIndex'] as String,
           isPending: raw['isPending'] as bool,
           isFailed: raw['isFailed'] as bool,
+          isUnanswered: raw['isUnanswered'] as bool? ?? false,
           paymentId: raw['paymentId'] as String,
           txKey: raw['txKey'] as String,
           destinations: [
@@ -533,9 +534,6 @@ class OxideMoneroBackend extends MoneroBackend {
       _big(await _call<Object?>('tx.fee', _t(tx)));
 
   @override
-  Future<int> pendingTxStatus(NativeHandle tx) => _call('tx.status', _t(tx));
-
-  @override
   Future<String> pendingTxErrorString(NativeHandle tx) => _call('tx.error', _t(tx));
 
   @override
@@ -543,7 +541,25 @@ class OxideMoneroBackend extends MoneroBackend {
       (await _call<List<Object?>>('tx.ids', _t(tx))).cast<String>();
 
   @override
-  Future<bool> commitPendingTx(NativeHandle tx) => _call('tx.commit', _t(tx));
+  Future<CommitOutcome> commitPendingTx(NativeHandle tx) async =>
+      _outcome(await _call('tx.commit', _t(tx)));
+
+  @override
+  Future<bool> serverLacksTx(NativeHandle wallet, String txid) =>
+      _call('wallet.lacks', _w(wallet, {'txid': txid}));
+
+  @override
+  Future<CommitOutcome> resendTx(NativeHandle wallet, String txid) async =>
+      _outcome(await _call('wallet.resend', _w(wallet, {'txid': txid})));
+
+  /// By its word (`Outcome::word`). One this version does not know is not a
+  /// reason to pay again.
+  static CommitOutcome _outcome(String word) => switch (word) {
+    'taken' => CommitOutcome.taken,
+    'refused' => CommitOutcome.refused,
+    'not_sent' => CommitOutcome.notSent,
+    _ => CommitOutcome.unknown,
+  };
 
   @override
   Future<String> txKey(NativeHandle wallet, String txid) =>

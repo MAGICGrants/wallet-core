@@ -69,7 +69,9 @@ impl Kind {
   /// only adds entries, which an older app keeps.
   const fn version(self) -> (u8, u8) {
     match self {
-      Kind::Keys | Kind::Records | Kind::Scan => (1, 0),
+      Kind::Keys | Kind::Scan => (1, 0),
+      // 1: a send's signed transaction, and when a server had it.
+      Kind::Records => (1, 1),
     }
   }
 }

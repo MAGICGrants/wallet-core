@@ -191,9 +191,9 @@ class ConfirmSendView extends StatelessWidget {
     // Desktop modal: the card owns the edge padding.
     final hpad = isDesktopModal ? 0.0 : 22.0;
 
-    return PopScope(
-      // Block drag/back dismissal while the commit is in flight.
-      canPop: !loading,
+    return SheetHold(
+      // The payment is on its way: how it ended is still to be said.
+      held: loading,
       child: SafeArea(
         top: false,
         child: ConstrainedBox(
@@ -428,6 +428,10 @@ class ConfirmSendView extends StatelessWidget {
 /// [onConfirm] succeeds (mirroring the source-of-truth Spice flow), or null if
 /// the user dismisses/cancels. [onConfirm] should do the app's own tx commit;
 /// the sheet pops `true` after it returns.
+///
+/// The sheet stays while [onConfirm] runs. Should something else take it away
+/// all the same, this still resolves only once [onConfirm] is done, and to how
+/// that ended: a payment on its way must not look cancelled.
 Future<bool?> showConfirmSendSheet({
   required BuildContext context,
   required ConfirmSendLabels labels,
@@ -447,8 +451,9 @@ Future<bool?> showConfirmSendSheet({
   String? highFeeWarning,
   String? highFeeToken,
   String? highFeePercent,
-}) {
-  return showBrandSheet<bool>(
+}) async {
+  Future<void>? sending;
+  final confirmed = await showBrandSheet<bool>(
     context: context,
     isScrollControlled: true,
     builder: (_) => _ConfirmSendSheet(
@@ -468,9 +473,17 @@ Future<bool?> showConfirmSendSheet({
       highFeeWarning: highFeeWarning,
       highFeeToken: highFeeToken,
       highFeePercent: highFeePercent,
-      onConfirm: onConfirm,
+      onConfirm: () => sending = onConfirm(),
     ),
   );
+  if (confirmed != null || sending == null) return confirmed;
+  try {
+    await sending;
+    return true;
+  } catch (_) {
+    // [onConfirm] has said why.
+    return null;
+  }
 }
 
 /// Stateful wrapper that owns the in-flight [loading] flag: runs [onConfirm],

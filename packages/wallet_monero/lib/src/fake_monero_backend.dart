@@ -1146,6 +1146,7 @@ class FakeMoneroBackend extends MoneroBackend {
     subaddrIndex: tx.subaddrIndex,
     isPending: tx.isPending,
     isFailed: tx.isFailed,
+    isUnanswered: tx.isUnanswered,
     paymentId: tx.paymentId,
     txKey: key,
     // Carried, not dropped. Rebuilding without this quietly emptied the
@@ -1195,9 +1196,11 @@ class FakeMoneroBackend extends MoneroBackend {
 
   BigInt pendingAmount = BigInt.zero;
   BigInt pendingFee = BigInt.zero;
-  int pendingStatus = 0;
   String pendingError = '';
-  bool commitResult = true;
+
+  /// How a commit ends; null: with an exception, as for a transaction handle
+  /// the backend no longer knows.
+  CommitOutcome? commitOutcome = CommitOutcome.taken;
 
   @override
   Future<BigInt> pendingTxAmount(NativeHandle tx) async => pendingAmount;
@@ -1205,21 +1208,8 @@ class FakeMoneroBackend extends MoneroBackend {
   @override
   Future<BigInt> pendingTxFee(NativeHandle tx) async => pendingFee;
 
-  /// When set, what reading a transaction's status or error throws, as a
-  /// handle the backend no longer knows does.
-  Object? pendingReadError;
-
   @override
-  Future<int> pendingTxStatus(NativeHandle tx) async {
-    if (pendingReadError case final error?) throw error;
-    return pendingStatus;
-  }
-
-  @override
-  Future<String> pendingTxErrorString(NativeHandle tx) async {
-    if (pendingReadError case final error?) throw error;
-    return pendingError;
-  }
+  Future<String> pendingTxErrorString(NativeHandle tx) async => pendingError;
 
   /// What `pendingTxIds` answers.
   List<String> pendingIds = const [];
@@ -1231,9 +1221,26 @@ class FakeMoneroBackend extends MoneroBackend {
   Future<List<String>> pendingTxIds(NativeHandle tx) async => pendingIds;
 
   @override
-  Future<bool> commitPendingTx(NativeHandle tx) async {
+  Future<CommitOutcome> commitPendingTx(NativeHandle tx) async {
     _record('commitPendingTx');
-    return commitResult;
+    return commitOutcome ?? (throw Exception('unknown transaction handle'));
+  }
+
+  /// The sends the server says it does not have; null: it cannot be asked.
+  Set<String>? lackedTxs = {};
+
+  @override
+  Future<bool> serverLacksTx(NativeHandle wallet, String txid) async =>
+      (lackedTxs ?? (throw Exception('could not connect'))).contains(txid);
+
+  /// Every [resendTx], and how it ends.
+  final List<String> resent = [];
+  CommitOutcome resendOutcome = CommitOutcome.taken;
+
+  @override
+  Future<CommitOutcome> resendTx(NativeHandle wallet, String txid) async {
+    resent.add(txid);
+    return resendOutcome;
   }
 
   @override

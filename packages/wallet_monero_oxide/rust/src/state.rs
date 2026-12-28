@@ -31,6 +31,12 @@ pub const FAILED_AFTER_SECS: u64 = 500;
 /// ... and only once this many blocks have passed since, because a
 /// light-wallet server's view of the pool can lag or be missing.
 pub const FAILED_AFTER_BLOCKS: u64 = 10;
+/// How deep a send is when its signed transaction is no longer kept.
+pub const SETTLED_BLOCKS: u64 = 10;
+/// How long a server that took a send may not list it before that means
+/// anything. A node lists one it is passing on privately (Dandelion++) only to
+/// its operator, for up to a few minutes.
+pub const UNLISTED_AFTER_SECS: u64 = 180;
 
 /// Unix seconds now.
 pub fn now() -> u64 {
@@ -195,8 +201,29 @@ pub struct SentTx {
   /// light-wallet send of an earlier app) one key for each destination.
   pub key_per_destination: bool,
   pub payment_id: String,
+  /// The signed transaction, to hand to a server again if none has it: never
+  /// another in its place, which could be mined as well as this one. Kept
+  /// until this is given up on, or [`SETTLED_BLOCKS`] deep: a reorganization
+  /// can take it out of a block. Empty then, in the background copy, and for a
+  /// send recorded before it was kept.
+  pub signed: Vec<u8>,
+  /// When a server last said that it had it: its word, and no more than that.
+  pub taken_at: Option<u64>,
   /// Entries a newer app wrote for this send, kept as they are.
   pub unknown: Unknown,
+}
+
+impl SentTx {
+  /// Whether no server is known to have it: the answer was lost, or the app was
+  /// closed before there was one.
+  pub fn unanswered(&self) -> bool {
+    !self.signed.is_empty() && self.taken_at.is_none() && self.mined_at.is_none()
+  }
+
+  /// When it last went out, for how long to wait for it.
+  fn last_out(&self) -> u64 {
+    self.sent_at.max(self.taken_at.unwrap_or(0))
+  }
 }
 
 /// Entries of a wallet file this version does not know, by number, as the CBOR
@@ -383,6 +410,7 @@ impl WalletData {
       sent.tx_key.zeroize();
       *sent.tx_key = String::new();
       sent.destinations.clear();
+      sent.signed = vec![];
       sent.unknown.clear();
     }
     (copy.unknown_keys, copy.unknown_records) = (vec![], vec![]);
@@ -445,6 +473,17 @@ impl WalletData {
     sent.mined_at.is_none() && !self.txs.get(&sent.hash).is_some_and(|tx| tx.height.is_some())
   }
 
+  /// The send `hash`, if it is one to hand to a server again should the server
+  /// not have it: still waiting, with its signed transaction at hand, and not
+  /// taken by a server moments ago.
+  pub fn resendable(&self, hash: &str, now: u64) -> Option<&SentTx> {
+    self.sent.get(hash).filter(|sent| {
+      let listed_by_now =
+        sent.taken_at.is_none_or(|at| now >= at.saturating_add(UNLISTED_AFTER_SECS));
+      self.awaiting(sent) && !sent.signed.is_empty() && listed_by_now
+    })
+  }
+
   /// Whether the scan has been over the block at `height`.
   fn has_covered(&self, height: u64) -> bool {
     let start = match self.mode {
@@ -478,7 +517,7 @@ impl WalletData {
       !sent.failed
         && sent.mined_at.is_none()
         && !self.txs.contains_key(&sent.hash)
-        && now >= sent.sent_at.saturating_add(FAILED_AFTER_SECS)
+        && now >= sent.last_out().saturating_add(FAILED_AFTER_SECS)
         && chain_height >= sent.sent_height.saturating_add(FAILED_AFTER_BLOCKS)
     })
   }
@@ -494,7 +533,8 @@ impl WalletData {
   ///   confirmed, and left as it is.
   /// - One of its inputs spent on chain by another transaction: failed.
   /// - Otherwise failed once [`FAILED_AFTER_SECS`] and [`FAILED_AFTER_BLOCKS`]
-  ///   have passed since it was sent, and it stays failed.
+  ///   have passed since it was sent, and it stays failed. The time starts
+  ///   again when a server takes it on being sent again.
   pub fn settle_sent(&mut self, now: u64, chain_height: u64, pool: Option<&BTreeSet<String>>) {
     let spent_on_chain: BTreeMap<&str, &str> = self
       .outputs
@@ -536,10 +576,19 @@ impl WalletData {
         true
       } else {
         pool.is_some()
-          && now >= sent.sent_at.saturating_add(FAILED_AFTER_SECS)
+          && now >= sent.last_out().saturating_add(FAILED_AFTER_SECS)
           && chain_height >= sent.sent_height.saturating_add(FAILED_AFTER_BLOCKS)
       };
       sent.given_up_at = sent.failed.then(|| sent.given_up_at.unwrap_or(now));
+      if in_pool && sent.unanswered() {
+        // The attempt whose answer was lost had arrived.
+        sent.taken_at = Some(now);
+      }
+      let settled =
+        sent.mined_at.is_some_and(|height| chain_height >= height.saturating_add(SETTLED_BLOCKS));
+      if settled || sent.failed {
+        sent.signed = vec![];
+      }
     }
     // Which output of a key counts depends on the sends given up on.
     if self.outputs.iter().any(|o| o.burnt) {

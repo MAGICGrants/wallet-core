@@ -8,6 +8,7 @@
 //! only one sync runs at a time.
 
 use std::{
+  collections::BTreeSet,
   hash::{Hash as _, Hasher},
   path::PathBuf,
   sync::{
@@ -25,6 +26,7 @@ use monero_wallet::{
   address::{MoneroAddress, Network},
   interface::prelude::*,
   send::Change,
+  transaction::{Input, NotPruned, Transaction},
 };
 
 use crate::{
@@ -143,6 +145,8 @@ pub struct ForMain {
   rings: Vec<(String, Vec<u64>)>,
   /// Sends recorded before they were published, then refused or never sent.
   unsent: Vec<String>,
+  /// Sends a server took, and when.
+  taken: Vec<(String, u64)>,
 }
 
 impl Wallet {
@@ -400,6 +404,11 @@ impl Wallet {
     main.rings.extend(held.rings);
     for hash in &held.unsent {
       main.sent.remove(hash);
+    }
+    for (hash, at) in held.taken {
+      if let Some(sent) = main.sent.get_mut(&hash) {
+        sent.taken_at = Some(at);
+      }
     }
     self.data = main;
     self.keys = keys;
@@ -747,6 +756,7 @@ impl Wallet {
         "subaddrIndex": "0",
         "isPending": !sent.failed,
         "isFailed": sent.failed,
+        "isUnanswered": sent.unanswered(),
         "paymentId": "",
         "txKey": "",
         "destinations": sent.destinations.iter().map(|(a, v)| json!({"address": a, "amount": v.to_string()})).collect::<Vec<_>>(),
@@ -773,6 +783,7 @@ impl Wallet {
     }
     for sent in self.data.sent.values() {
       (&sent.hash, sent.amount, sent.fee, sent.sent_at, sent.failed).hash(hasher);
+      sent.unanswered().hash(hasher);
     }
   }
 
@@ -790,6 +801,7 @@ impl Wallet {
         sent_at: crate::state::now(),
         key_images: built.key_images.clone(),
         sent_height: self.daemon_height,
+        signed: built.tx.serialize(),
         ..Default::default()
       },
     );
@@ -1250,8 +1262,9 @@ impl WalletCell {
     built
   }
 
-  /// Remember a send, then publish it: its key, its destinations, and the
-  /// outputs it spends (not spendable or counted again while it is pending).
+  /// Remember a send, then publish it: its key, its destinations, the signed
+  /// transaction, and the outputs it spends (not spendable or counted again
+  /// while it is pending).
   ///
   /// The record is saved in the main wallet file *before* the transaction
   /// goes out. The broadcast can take as long as the network does, and the
@@ -1263,75 +1276,179 @@ impl WalletCell {
   /// Saved first, it is in the main file whatever happens next, and the copy
   /// gets only what it gets of every send (no key, no recipient).
   ///
-  /// Four outcomes, which `MoneroWallet` tells apart by their words:
-  /// - sent;
-  /// - refused ("transaction rejected: …"; nothing moved);
-  /// - never sent ([`ErrorKind::NotConnected`], "could not connect …"): no
-  ///   connection could be made, or the wallet was locked or closed, or could
-  ///   not be saved, before anything went out;
-  /// - unknown: the request went out but no answer came back.
+  /// How it ended is an [`Outcome`], after [`SEND_ATTEMPTS`]. A refused or never-sent one is forgotten
+  /// again. If the wallet is locked by then, it is forgotten at unlock; if it
+  /// is closed, the main file keeps it as unanswered, and `settle_sent` gives
+  /// it up and frees its inputs, as it does for any send the chain never
+  /// shows. An unknown one stays recorded, so its key survives, its inputs are
+  /// not spent twice, and it can be sent again ([`Self::resend`]).
+  pub async fn commit(&self, built: &BuiltTx) -> Outcome {
+    let hash = hex::encode(built.hash);
+    let mut recorded = false;
+    let outcome = self
+      .publish(&built.tx, false, || {
+        if recorded {
+          return Ok(());
+        }
+        self.with(|w| {
+          if w.background_mode || !w.keys.has_spend() {
+            return Err(Error::msg("the wallet is locked"));
+          }
+          w.record_sent(built);
+          if let Err(e) = w.store() {
+            w.data.sent.remove(&hash);
+            return Err(Error::msg(format!("the send could not be saved first: {}", e.message)));
+          }
+          Ok(())
+        })?;
+        recorded = true;
+        Ok(())
+      })
+      .await;
+    match outcome {
+      Outcome::Taken => self.note_taken(&hash),
+      Outcome::Refused(_) | Outcome::NotSent(_) if recorded => self.forget_unsent(&hash),
+      Outcome::Refused(_) | Outcome::NotSent(_) | Outcome::Unknown => {}
+    }
+    outcome
+  }
+
+  /// Hand a recorded send to the server again: the transaction that was signed
+  /// then, byte for byte. It spends what it spent, so however often it goes
+  /// out it is paid once.
   ///
-  /// A refused or never-sent one is forgotten again. If the wallet is locked
-  /// by then, it is forgotten at unlock; if it is closed, the main file keeps
-  /// it as unknown, and `settle_sent` gives it up and frees its inputs, as it
-  /// does for any send the chain never shows. An unknown one stays recorded,
-  /// so its key survives and its inputs are not spent twice.
+  /// It ends in [`Outcome::Taken`] or [`Outcome::Unknown`], whatever else the
+  /// server says: it went out before, so that this server refuses it, or
+  /// cannot be reached, does not make its inputs free to spend.
+  pub async fn resend(&self, hash: &str) -> Result<Outcome> {
+    let tx = self.with(|w| {
+      let sent = w.data.resendable(hash, crate::state::now());
+      sent.ok_or_else(|| Error::msg("not a send to send again")).and_then(signed_tx)
+    })?;
+    let outcome = self.publish(&tx, true, || Ok(())).await;
+    if outcome == Outcome::Taken {
+      self.note_taken(hash);
+      self.notify_if_changed();
+    }
+    Ok(outcome)
+  }
+
+  /// Whether the server says it does not have the send `hash`, neither waiting
+  /// nor mined, so that there is a point in [`Self::resend`]. False while it
+  /// cannot tell (it has blocks that were not scanned yet) and for one that
+  /// cannot be sent again.
   ///
-  /// Published over the settings as they are when it goes out: a connection
-  /// that a change of server or proxy overtook while it was being made is
-  /// made again. The request itself, once sent, is left to finish.
-  pub async fn commit(&self, built: &BuiltTx) -> Result<()> {
+  /// Nothing rests on the answer but whether to offer it. A server that lies
+  /// can have the same transaction sent once more, or not. It is asked for all
+  /// it has, not for this one, so a node learns nothing of whose it is.
+  pub async fn lacks(&self, hash: &str) -> Result<bool> {
+    let session = self.session()?;
+    let waiting = |w: &mut Wallet| Ok(w.data.resendable(hash, crate::state::now()).is_some());
+    session
+      .run(async {
+        if !session.with(waiting)? {
+          return Ok(false);
+        }
+        match self.connection(&session).await? {
+          Connection::Node(daemon) => {
+            if node::pool_hashes(&daemon).await?.contains(hash) {
+              return Ok(false);
+            }
+            // After the pool: one mined in between has left it for a block
+            // that this height counts, and the scan shows.
+            let blocks = (daemon.latest_block_number().await? as u64).saturating_add(1);
+            session.with(|w| Ok(w.data.synced_height >= blocks && waiting(w)?))
+          }
+          Connection::Lws(client) => {
+            let (address, view_key) = session.with(|w| {
+              Ok((w.keys.address(0, 0)?.to_string(), Zeroizing::new(w.keys.secret_view_hex())))
+            })?;
+            let listed = client.api.address_txs(&address, &view_key).await?;
+            Ok(
+              listed.scanned_block_height >= listed.blockchain_height
+                && !listed.transactions.iter().any(|tx| tx.hash.eq_ignore_ascii_case(hash))
+                && session.with(waiting)?,
+            )
+          }
+        }
+      })
+      .await
+  }
+
+  /// Hand `tx` to the server, and once more if that did not work: a network
+  /// that changed or a circuit that broke is most often back in a moment.
+  /// `before_it_goes` runs once there is a connection to send it on.
+  ///
+  /// `went_out`: it may have reached the network before. From the first
+  /// attempt whose answer was lost, it may have too. Only a server that takes
+  /// it settles that. That a later attempt was refused, or never left, says
+  /// nothing of the earlier one.
+  async fn publish(
+    &self,
+    tx: &Transaction,
+    mut went_out: bool,
+    mut before_it_goes: impl FnMut() -> Result<()>,
+  ) -> Outcome {
+    let mut last = Outcome::Unknown;
+    for attempt in 0..SEND_ATTEMPTS {
+      if attempt > 0 {
+        tokio::time::sleep(SEND_AGAIN_AFTER).await;
+      }
+      last = match self.connection_to_send().await {
+        Ok(conn) => {
+          if let Err(e) = before_it_goes() {
+            return Outcome::NotSent(e.message);
+          }
+          // A server that holds the connection open and says nothing.
+          let answer = tokio::time::timeout(SEND_TIMEOUT, submit(conn, tx, went_out));
+          answer.await.unwrap_or(Outcome::Unknown)
+        }
+        Err(e) => Outcome::NotSent(e.message),
+      };
+      match last {
+        Outcome::Taken => return last,
+        Outcome::Refused(_) if !went_out => return last,
+        Outcome::Unknown => went_out = true,
+        Outcome::Refused(_) | Outcome::NotSent(_) => {}
+      }
+    }
+    if went_out {
+      Outcome::Unknown
+    } else {
+      last
+    }
+  }
+
+  /// The connection to send over, under the settings as they are now: one that
+  /// a change of server or proxy overtook while it was being made is made
+  /// again. The request itself, once sent, is left to finish.
+  async fn connection_to_send(&self) -> Result<Connection> {
     let mut attempts = 0;
-    let conn = loop {
-      let session = self.session().map_err(|e| not_sent(&e.message))?;
+    loop {
+      let session = self.session()?;
       // Dropped at once if the settings change, so no more of a handshake
       // goes over the route the user just left.
       match session.run(self.connection(&session)).await {
         Err(e) if e.kind == ErrorKind::Superseded && attempts < 3 => attempts += 1,
-        // Still changing: nothing was sent, and it is said in the words for
-        // that ("could not connect"), so it is not read as an unknown outcome.
-        Err(e) if e.kind == ErrorKind::Superseded => return Err(not_sent(&e.message)),
-        conn => break conn?,
+        conn => return conn,
       }
-    };
-    let hash = hex::encode(built.hash);
-    self
-      .with(|w| {
-        if w.background_mode || !w.keys.has_spend() {
-          return Err(Error::msg("the wallet is locked"));
-        }
-        w.record_sent(built);
-        if let Err(e) = w.store() {
-          w.data.sent.remove(&hash);
-          return Err(Error::msg(format!("the send could not be saved first: {}", e.message)));
-        }
-        Ok(())
-      })
-      .map_err(|e| not_sent(&e.message))?;
-
-    let outcome = match conn {
-      Connection::Node(daemon) => match daemon.publish_transaction(&built.tx).await {
-        Ok(()) => Ok(()),
-        Err(PublishTransactionError::TransactionRejected(reason)) => {
-          Err(Error::msg(format!("transaction rejected: {reason}")))
-        }
-        Err(PublishTransactionError::InterfaceError(e)) => Err(unknown(Error::from(e))),
-      },
-      Connection::Lws(client) => {
-        match client.api.submit(&hex::encode(built.tx.serialize())).await {
-          Ok(Submitted::Accepted) => Ok(()),
-          Ok(Submitted::Rejected(reason)) => {
-            Err(Error::msg(format!("transaction rejected: {reason}")))
-          }
-          Ok(Submitted::Unknown(reason)) => Err(unknown(Error::msg(reason))),
-          Err(e) => Err(unknown(Error::from(e))),
-        }
-      }
-    };
-    if outcome.as_ref().is_err_and(|e| !is_unknown(e)) {
-      self.forget_unsent(&hash);
     }
-    outcome
+  }
+
+  /// A server has the send `hash`, by its word.
+  fn note_taken(&self, hash: &str) {
+    let at = crate::state::now();
+    let _ = self.with(|w| {
+      if w.background_mode {
+        // The main wallet's own record hears of it when it is back in memory.
+        w.for_main.taken.push((hash.to_owned(), at));
+      } else if let Some(sent) = w.data.sent.get_mut(hash) {
+        sent.taken_at = Some(at);
+        // It is in memory either way; the next save writes it.
+        let _ = w.store();
+      }
+      Ok(())
+    });
   }
 
   /// Forget the record of a send that was refused or never went out
@@ -1350,53 +1467,103 @@ impl WalletCell {
   }
 }
 
-/// A send that never went out ([`WalletCell::commit`]), in the words
-/// `MoneroWallet` reads as that ("could not connect"), so that it is neither
-/// taken for a refusal nor for an unknown outcome.
-fn not_sent(reason: &str) -> Error {
-  if reason.starts_with(crate::http::NOT_CONNECTED) {
-    return Error::new(ErrorKind::NotConnected, reason);
+/// How often a send is handed over before the user hears that it did not work.
+const SEND_ATTEMPTS: usize = 2;
+/// How long to leave the network to recover in between.
+const SEND_AGAIN_AFTER: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2_000 });
+/// How long a server has to answer. The user watches this.
+const SEND_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+/// How handing a send to a server ended. A value of its own all the way to the
+/// app, and never read out of an error's words: a lost answer whose error said
+/// "no route to host" was shown as never sent, and one that is never sent is
+/// paid again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+  /// The server has it, by its word.
+  Taken,
+  /// The server refused the only attempt, and says why: it is not in the
+  /// network.
+  Refused(String),
+  /// Nothing went out: there was no connection, or the wallet was locked or
+  /// closed, or could not be saved.
+  NotSent(String),
+  /// It went out and no answer came back: it may be in the network or not.
+  Unknown,
+}
+
+impl Outcome {
+  /// The word the Dart layer acts on.
+  pub fn word(&self) -> &'static str {
+    match self {
+      Outcome::Taken => "taken",
+      Outcome::Refused(_) => "refused",
+      Outcome::NotSent(_) => "not_sent",
+      Outcome::Unknown => "unknown",
+    }
   }
-  Error::new(ErrorKind::NotConnected, format!("{}: {reason}", crate::http::NOT_CONNECTED))
-}
 
-const UNCONFIRMED: &str =
-  "the broadcast was not confirmed, so the transaction may or may not be in the network";
-
-/// The outcome of a broadcast that went out with no answer, or `error`
-/// itself if the request never went out (no connection).
-fn unknown(error: Error) -> Error {
-  if error.kind == ErrorKind::NotConnected {
-    return error;
+  /// For the log, and a refusal's reason for the user.
+  pub fn message(&self) -> &str {
+    match self {
+      Outcome::Taken => "",
+      Outcome::Refused(reason) | Outcome::NotSent(reason) => reason,
+      Outcome::Unknown => {
+        "the broadcast was not confirmed, so the transaction may or may not be in the network"
+      }
+    }
   }
-  Error::msg(format!("{UNCONFIRMED}: {}", unconfirmed_detail(&error.message)))
 }
 
-fn is_unknown(error: &Error) -> bool {
-  error.message.starts_with(UNCONFIRMED)
+/// One attempt. `went_out`: an earlier one may have arrived.
+async fn submit(conn: Connection, tx: &Transaction, went_out: bool) -> Outcome {
+  // An error is the transport's. All it can say for certain is that there was
+  // no connection to send it on.
+  let failed = |e: Error| {
+    if e.kind == ErrorKind::NotConnected {
+      Outcome::NotSent(e.message)
+    } else {
+      Outcome::Unknown
+    }
+  };
+  match conn {
+    Connection::Node(daemon) => match daemon.publish_transaction(tx).await {
+      Ok(()) => Outcome::Taken,
+      Err(PublishTransactionError::TransactionRejected(reason)) => Outcome::Refused(reason),
+      Err(PublishTransactionError::InterfaceError(e)) => failed(Error::from(e)),
+    },
+    Connection::Lws(client) => match client.api.submit(&hex::encode(tx.serialize())).await {
+      Ok(Submitted::Accepted) => Outcome::Taken,
+      Ok(Submitted::Held) if went_out => Outcome::Taken,
+      Ok(Submitted::Rejected(reason)) => Outcome::Refused(reason),
+      Ok(Submitted::Held | Submitted::Unknown(_)) => Outcome::Unknown,
+      Err(e) => failed(Error::from(e)),
+    },
+  }
 }
 
-/// The transport's words, without any that `MoneroWallet` reads as a refusal
-/// (a word like "rejected" from a proxy would turn "unknown" into "nothing
-/// moved").
-pub(crate) fn unconfirmed_detail(detail: &str) -> String {
-  const REFUSAL_WORDS: [&str; 10] = [
-    "double spend",
-    "double-spend",
-    "not possible",
-    "too big",
-    "too large",
-    "ring size",
-    "mixin",
-    "overspend",
-    "fee too low",
-    "rejected",
-  ];
-  let lower = detail.to_lowercase();
-  if REFUSAL_WORDS.iter().any(|w| lower.contains(w)) {
-    "no answer from the server".to_owned()
+/// The transaction recorded for `sent`, if it is that one: with its hash, and
+/// spending what it was recorded as spending.
+fn signed_tx(sent: &SentTx) -> Result<Transaction> {
+  let not_it = || Error::msg("the recorded transaction is not the one that was sent");
+  let mut rest = sent.signed.as_slice();
+  let tx = Transaction::<NotPruned>::read(&mut rest).map_err(|_| not_it())?;
+  let spends: Vec<String> = tx
+    .prefix()
+    .inputs
+    .iter()
+    .filter_map(|input| match input {
+      Input::ToKey { key_image, .. } => Some(hex::encode(key_image.to_bytes())),
+      Input::Gen(_) => None,
+    })
+    .collect();
+  let same = |a: &[String], b: &[String]| {
+    a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>()
+  };
+  if rest.is_empty() && hex::encode(tx.hash()) == sent.hash && same(&spends, &sent.key_images) {
+    Ok(tx)
   } else {
-    detail.to_owned()
+    Err(not_it())
   }
 }
 

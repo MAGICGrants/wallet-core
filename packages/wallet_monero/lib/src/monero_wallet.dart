@@ -2260,7 +2260,11 @@ class MoneroWallet extends CryptoWallet {
           // `paymentId`, a different value that proves nothing.
           key: info.txKey,
           // A send the backend gave up on: never mined, its inputs free again.
-          status: info.isFailed ? TxStatus.failed : TxStatus.ok,
+          status: info.isFailed
+              ? TxStatus.failed
+              : info.isUnanswered
+              ? TxStatus.unknown
+              : TxStatus.ok,
         ),
       );
     }
@@ -2751,40 +2755,31 @@ class MoneroWallet extends CryptoWallet {
     // is keyed on.
     final txids = await _txIdsForBackup(pending);
 
-    final committed = await _backend.commitPendingTx(pending.handle);
-    // From here the transaction may be in the network. A backend that cannot
-    // say how the commit ended (its handle gone with the wallet, say) has
-    // left the outcome unknown, which is what the user must be told: a bare
-    // unknown error, with the send sheet still open, invites paying twice.
-    final int status;
-    final String error;
+    var outcome = CommitOutcome.unknown;
     try {
-      status = await _backend.pendingTxStatus(pending.handle);
-      error = await _backend.pendingTxErrorString(pending.handle);
+      outcome = await _backend.commitPendingTx(pending.handle);
     } catch (e) {
-      walletLog(LogLevel.error, 'commit outcome unreadable: result=$committed: $e');
-      throw const BroadcastFailure(
-        BroadcastOutcome.unknown,
-        detail: 'the broadcast was not confirmed; the transaction may or may not be in the network',
-      );
+      // A backend that cannot say how the commit ended (its handle gone with
+      // the wallet, say) has left the outcome unknown, which is what the user
+      // must be told: a bare unknown error, with the send sheet still open,
+      // invites paying twice.
+      walletLog(LogLevel.error, 'commit outcome unreadable: $e');
     }
-    final cleanError = error == 'Schema expected string' ? '' : error;
-
-    // Gated on commit result and status too: a broadcast can fail with an empty
-    // errorString, and reporting that as sent is the worst outcome.
-    final failed = !committed || status != 0 || cleanError.isNotEmpty;
-    if (failed) {
-      walletLog(LogLevel.error, 'commit failed: result=$committed status=$status');
-      if (_isDefiniteDaemonRejection(cleanError)) {
-        throw FormatException(cleanError); // nothing moved; keep the reason
-      }
-      if (_isConnectionNeverEstablished(cleanError)) {
-        throw const RequestNotSentException(); // nothing sent; safe to retry
-      }
-      throw const BroadcastFailure(
-        BroadcastOutcome.unknown,
-        detail: 'the broadcast was not confirmed; the transaction may or may not be in the network',
-      );
+    switch (outcome) {
+      case CommitOutcome.taken:
+        break;
+      case CommitOutcome.refused:
+        walletLog(LogLevel.error, 'commit refused');
+        // Nothing moved; the server's reason is for the user to act on.
+        throw FormatException(await _backend.pendingTxErrorString(pending.handle));
+      case CommitOutcome.notSent:
+        walletLog(LogLevel.error, 'commit not sent');
+        throw const RequestNotSentException(); // safe to pay again
+      case CommitOutcome.unknown:
+        walletLog(LogLevel.error, 'commit unanswered');
+        // Recorded, with its inputs reserved: shown at once, as unanswered.
+        await _showSends();
+        throw _unanswered;
     }
 
     // The new transaction key must survive, and any stale negative cache entry
@@ -2798,51 +2793,61 @@ class MoneroWallet extends CryptoWallet {
     try {
       await refresh();
       await store();
+    } catch (e) {
+      walletLog(LogLevel.warn, 'post-broadcast bookkeeping failed: ${e.runtimeType}');
+    }
+    await _showSends();
+  }
+
+  static const _unanswered = BroadcastFailure(
+    BroadcastOutcome.unknown,
+    detail: 'the broadcast was not confirmed; the transaction may or may not be in the network',
+  );
+
+  /// Reads the balances and the history again after a send, from the wallet
+  /// alone: there may be no connection.
+  Future<void> _showSends() async {
+    try {
       await Future.wait([loadTotalBalance(), loadUnlockedBalance()]);
       await loadTxHistory();
       await persistWalletSnapshot();
       await persistCache();
     } catch (e) {
-      walletLog(LogLevel.warn, 'post-broadcast bookkeeping failed: ${e.runtimeType}');
+      walletLog(LogLevel.warn, 'reading the send back failed: ${e.runtimeType}');
     }
     notifyListeners();
   }
 
-  /// A *definite* daemon rejection (nothing moved). An allowlist, not a denylist:
-  /// anything unrecognised falls through to unknown, the safe default.
-  static bool _isDefiniteDaemonRejection(String error) {
-    if (error.isEmpty) return false;
-    final e = error.toLowerCase();
-    return e.contains('double spend') ||
-        e.contains('double-spend') ||
-        e.contains('not possible') ||
-        e.contains('too big') ||
-        e.contains('too large') ||
-        e.contains('ring size') ||
-        e.contains('mixin') ||
-        e.contains('overspend') ||
-        e.contains('fee too low') ||
-        e.contains('rejected');
+  /// Whether to offer sending [tx] again: only while the server says it does
+  /// not have it. Asked now, and no when it cannot be asked.
+  @override
+  Future<bool> canResend(TxDetails tx) async {
+    final wallet = _wallet;
+    if (wallet == null || _isBackgroundWallet || _inBackgroundMode) return false;
+    if (tx.direction != txDirectionOutgoing || tx.height > 0 || tx.status == TxStatus.failed) {
+      return false;
+    }
+    try {
+      return await _backend.serverLacksTx(wallet, tx.hash);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'could not ask the server for a send: ${e.runtimeType}');
+      return false;
+    }
   }
 
-  /// The connection never opened, so nothing was transmitted (safe to retry).
-  /// Narrow on purpose: a timeout or dropped connection could be mid-send, so
-  /// those stay unknown rather than risk a double-send.
-  static bool _isConnectionNeverEstablished(String error) {
-    if (error.isEmpty) return false;
-    final e = error.toLowerCase();
-    return e.contains('host not found') ||
-        e.contains('could not resolve') ||
-        e.contains('name not resolved') ||
-        e.contains('name or service not known') ||
-        e.contains('nodename nor servname') ||
-        e.contains('no address associated') ||
-        e.contains('connection refused') ||
-        e.contains('could not connect') ||
-        e.contains("couldn't connect") ||
-        e.contains('failed to connect') ||
-        e.contains('no route to host') ||
-        e.contains('network is unreachable');
+  @override
+  Future<void> resendTx(TxDetails tx) async {
+    final wallet = _wallet;
+    if (wallet == null) throw Exception('No open Monero wallet.');
+    var outcome = CommitOutcome.unknown;
+    try {
+      outcome = await _backend.resendTx(wallet, tx.hash);
+    } catch (e) {
+      walletLog(LogLevel.error, 'resend failed: $e');
+    }
+    walletLog(LogLevel.info, 'Sent ${Redact.id(tx.hash)} again: ${outcome.name}');
+    await _showSends();
+    if (outcome != CommitOutcome.taken) throw _unanswered;
   }
 
   Future<List<String>> _txIdsForBackup(MoneroPendingTransaction pending) async {

@@ -703,6 +703,16 @@ class WalletUiLocalizationsEn extends WalletUiLocalizations {
       'This transaction was not confirmed as sent. Check before sending again.';
 
   @override
+  String get txResend => 'Retry Sending';
+
+  @override
+  String get txResendNote =>
+      'Your server does not have this transaction. Retrying sends the exact same one, so you cannot pay twice.';
+
+  @override
+  String get txResendFailed => 'Still not confirmed as sent. You can try again.';
+
+  @override
   String get lwsKeysTitle => 'LWS Keys';
 
   @override

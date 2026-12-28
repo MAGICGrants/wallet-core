@@ -849,131 +849,95 @@ void main() {
           as MoneroPendingTransaction;
     }
 
-    test('a failed broadcast with no error reason is unknown, not a flat failure', () async {
-      // A broadcast can fail without setting errorString; with no reason the tx
-      // may or may not be out, so it is unknown — never silently "sent", never a
-      // flat failure that invites a retry.
+    final unanswered = throwsA(
+      isA<BroadcastFailure>().having((e) => e.outcome, 'outcome', BroadcastOutcome.unknown),
+    );
+
+    test('a lost answer is unknown, whatever the words of the error', () async {
+      // These read as "never sent, pay again" when the outcome was looked for
+      // in the text, and the payment was out.
       final tx = await pending();
-      backend.commitResult = false;
-      await expectLater(
-        wallet.commitTx(tx, '4${'A' * 94}'),
-        throwsA(
-          isA<BroadcastFailure>().having((e) => e.outcome, 'outcome', BroadcastOutcome.unknown),
-        ),
-      );
+      for (final words in [
+        '',
+        'No route to host',
+        'Network is unreachable',
+        'Connection refused',
+        'could not connect',
+        'host not found',
+        'transaction rejected: double spend',
+      ]) {
+        backend
+          ..commitOutcome = CommitOutcome.unknown
+          ..pendingError = words;
+        await expectLater(wallet.commitTx(tx, '4${'A' * 94}'), unanswered, reason: words);
+      }
     });
 
-    test('an outcome the backend can no longer read is unknown, not an unknown error', () async {
+    test('an outcome the backend can no longer tell is unknown, not an unknown error', () async {
       // The wallet closed under the commit and its transaction handle went
       // with it: the transaction may be out, so it must read as "may or may
       // not have been sent", never as a generic error that invites a resend.
       final tx = await pending();
-      backend.commitResult = false;
-      backend.pendingReadError = Exception('unknown transaction handle');
-      await expectLater(
-        wallet.commitTx(tx, '4${'A' * 94}'),
-        throwsA(
-          isA<BroadcastFailure>().having((e) => e.outcome, 'outcome', BroadcastOutcome.unknown),
-        ),
-      );
+      backend.commitOutcome = null;
+      await expectLater(wallet.commitTx(tx, '4${'A' * 94}'), unanswered);
     });
 
-    test('a non-zero status with no reason is unknown', () async {
+    test('one that never went out is not-sent, whatever the words of the error', () async {
       final tx = await pending();
-      backend.commitResult = true;
-      backend.pendingStatus = 2;
-      await expectLater(
-        wallet.commitTx(tx, '4${'A' * 94}'),
-        throwsA(
-          isA<BroadcastFailure>().having((e) => e.outcome, 'outcome', BroadcastOutcome.unknown),
-        ),
-      );
-    });
-
-    test('a lost-connection error is unknown', () async {
-      final tx = await pending();
-      backend.commitResult = false;
-      backend.pendingError = 'no connection to daemon';
-      await expectLater(
-        wallet.commitTx(tx, '4${'A' * 94}'),
-        throwsA(
-          isA<BroadcastFailure>().having((e) => e.outcome, 'outcome', BroadcastOutcome.unknown),
-        ),
-      );
-    });
-
-    test('a connection that never opened (DNS failure) is not-sent, not unknown', () async {
-      // The socket never opened, so nothing was transmitted: a plain network error
-      // the user can safely retry, not an ambiguous unknown.
-      final tx = await pending();
-      backend.commitResult = false;
-      backend.pendingError = 'host not found (authoritative)';
-      await expectLater(
-        wallet.commitTx(tx, '4${'A' * 94}'),
-        throwsA(isA<RequestNotSentException>()),
-      );
-    });
-
-    test('a timeout stays unknown (could be mid-send), not not-sent', () async {
-      // A timeout may have reached the daemon, so it must not read as "not sent".
-      final tx = await pending();
-      backend.commitResult = false;
-      backend.pendingError = 'operation timed out';
-      await expectLater(
-        wallet.commitTx(tx, '4${'A' * 94}'),
-        throwsA(
-          isA<BroadcastFailure>().having((e) => e.outcome, 'outcome', BroadcastOutcome.unknown),
-        ),
-      );
-    });
-
-    test('a daemon rejection keeps its message so the user can act on it', () async {
-      // Nothing moved; the daemon gave a reason. Surface it (not an opaque
-      // unknown) and let the user fix and retry.
-      final tx = await pending();
-      backend.commitResult = false;
-      backend.pendingError = 'double spend detected';
-      await expectLater(
-        wallet.commitTx(tx, '4${'A' * 94}'),
-        throwsA(
-          isA<FormatException>().having((e) => e.message, 'message', contains('double spend')),
-        ),
-      );
-    });
-
-    // The strings below are how a light-wallet backend may word a broadcast:
-    // lwsf's (MAGICGrants/lwsf, pending_transaction.cpp). monero-lws answers a
-    // daemon rejection with HTTP 422 and the reason, which lwsf words like
-    // wallet2's node-mode "... rejected by daemon ...".
-    test('an LWS daemon rejection keeps its reason, like node mode', () async {
-      final tx = await pending();
-      backend.commitResult = false;
-      backend.pendingError = 'Transaction was rejected by daemon. Reason: invalid input';
-      await expectLater(
-        wallet.commitTx(tx, '4${'A' * 94}'),
-        throwsA(
-          isA<FormatException>().having((e) => e.message, 'message', contains('invalid input')),
-        ),
-      );
-    });
-
-    for (final lwsError in [
-      'HTTP error code 500', // monero-lws before the 422 reply: no reason given
-      'HTTP error code 422', // a 422 without the expected body
-      'Sent 1 of 2 transactions before an error', // part of the send went out
-    ]) {
-      test('an LWS broadcast "$lwsError" stays unknown', () async {
-        final tx = await pending();
-        backend.commitResult = false;
-        backend.pendingError = lwsError;
+      for (final words in ['', 'operation timed out', 'the wallet is locked']) {
+        backend
+          ..commitOutcome = CommitOutcome.notSent
+          ..pendingError = words;
         await expectLater(
           wallet.commitTx(tx, '4${'A' * 94}'),
-          throwsA(
-            isA<BroadcastFailure>().having((e) => e.outcome, 'outcome', BroadcastOutcome.unknown),
-          ),
+          throwsA(isA<RequestNotSentException>()),
         );
-      });
-    }
+      }
+    });
+
+    test('a refusal keeps its message so the user can act on it', () async {
+      final tx = await pending();
+      backend
+        ..commitOutcome = CommitOutcome.refused
+        ..pendingError = 'transaction rejected: fee too low';
+      await expectLater(
+        wallet.commitTx(tx, '4${'A' * 94}'),
+        throwsA(
+          isA<FormatException>().having((e) => e.message, 'message', contains('fee too low')),
+        ),
+      );
+    });
+
+    test('an unanswered send is in the history at once, as that', () async {
+      final tx = await pending();
+      backend
+        ..commitOutcome = CommitOutcome.unknown
+        ..calls.clear()
+        ..transactions = [
+          NativeTxInfo(
+            direction: txDirectionOutgoing,
+            hash: 'ab' * 32,
+            amount: BigInt.one,
+            fee: BigInt.one,
+            timestamp: 1700000000,
+            blockHeight: 0,
+            confirmations: 0,
+            subaddrAccount: 0,
+            subaddrIndex: '0',
+            isPending: true,
+            isFailed: false,
+            isUnanswered: true,
+            paymentId: '',
+            txKey: '',
+          ),
+        ];
+      var told = 0;
+      wallet.addListener(() => told++);
+      await expectLater(wallet.commitTx(tx, '4${'A' * 94}'), unanswered);
+      expect(wallet.txHistory.single.status, TxStatus.unknown);
+      expect(told, greaterThan(0));
+      expect(backend.called('refresh'), isFalse, reason: 'there may be no connection');
+    });
 
     test('a clean commit succeeds and persists', () async {
       final tx = await pending();
@@ -1009,10 +973,76 @@ void main() {
       addTearDown(() => MetadataBackup.instance = null);
       final tx = await pending();
       backend.pendingIds = ['ab' * 32];
-      backend.commitResult = false;
+      backend.commitOutcome = CommitOutcome.unknown;
       await expectLater(wallet.commitTx(tx, '4${'A' * 94}'), throwsA(isA<BroadcastFailure>()));
       expect(backup.sent, isEmpty);
       expect(backend.called('txKey'), isFalse);
+    });
+  });
+
+  group('sending a payment again', () {
+    TxDetails send({int height = 0, TxStatus status = TxStatus.unknown, int? direction}) =>
+        TxDetails(
+          index: 0,
+          direction: direction ?? txDirectionOutgoing,
+          hash: 'ab' * 32,
+          amountBaseUnits: BigInt.one,
+          feeBaseUnits: BigInt.one,
+          recipients: const [],
+          accountIndex: 0,
+          subaddrIndexList: const [],
+          timestamp: 1700000000,
+          height: height,
+          confirmations: 0,
+          key: '',
+          status: status,
+        );
+
+    Future<void> open() async {
+      connect();
+      backend.existingWalletPaths.add(await walletPath());
+      await wallet.openExisting(password: 'pw');
+    }
+
+    test('is offered only for a send that the server says it does not have', () async {
+      expect(await wallet.canResend(send()), isFalse, reason: 'no wallet is open');
+      await open();
+      expect(await wallet.canResend(send()), isFalse, reason: 'it has it');
+      backend.lackedTxs = {'ab' * 32};
+      expect(await wallet.canResend(send()), isTrue);
+      expect(await wallet.canResend(send(status: TxStatus.ok)), isTrue, reason: 'it lost it');
+      expect(await wallet.canResend(send(height: 5)), isFalse, reason: 'mined');
+      expect(await wallet.canResend(send(status: TxStatus.failed)), isFalse);
+      expect(await wallet.canResend(send(direction: txDirectionIncoming)), isFalse);
+      backend.lackedTxs = null;
+      expect(await wallet.canResend(send()), isFalse, reason: 'it cannot be asked');
+    });
+
+    test('hands over the one that was sent, and builds nothing', () async {
+      await open();
+      await wallet.resendTx(send());
+      expect(backend.resent, ['ab' * 32]);
+      expect(backend.createTransactionRequests, isEmpty);
+    });
+
+    test('is still unknown unless a server took it', () async {
+      await open();
+      for (final outcome in CommitOutcome.values) {
+        backend.resendOutcome = outcome;
+        await expectLater(
+          wallet.resendTx(send()),
+          outcome == CommitOutcome.taken
+              ? completes
+              : throwsA(
+                  isA<BroadcastFailure>().having(
+                    (e) => e.outcome,
+                    'outcome',
+                    BroadcastOutcome.unknown,
+                  ),
+                ),
+          reason: outcome.name,
+        );
+      }
     });
   });
 

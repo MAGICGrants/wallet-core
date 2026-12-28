@@ -825,6 +825,17 @@ abstract class CryptoWallet with ChangeNotifier {
   /// confirmed. Nothing below this line re-checks the fee.
   Future<void> commitTx(PendingTransaction tx, String destinationAddress);
 
+  /// Whether [tx] is a send that the server says it does not have, and that can
+  /// be handed to it again with [resendTx]. False for a coin that cannot.
+  Future<bool> canResend(TxDetails tx) async => false;
+
+  /// Hands [tx] to the server again: the very transaction that was signed when
+  /// it was sent, never one built anew, so it cannot be paid twice.
+  ///
+  /// Throws a [BroadcastFailure] when no server is known to have it still.
+  Future<void> resendTx(TxDetails tx) =>
+      throw UnsupportedError('$coinSymbol cannot send a transaction again');
+
   @protected
   Future<void> onTxHistoryGrew() async {}
 

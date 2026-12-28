@@ -1,8 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import 'package:wallet_domain/wallet_domain.dart'
-    show CryptoWallet, TxDetails, TxRecipient, TxStatus, txDirectionIncoming;
+    show CryptoWallet, TxDetails, TxRecipient, TxStatus, txDirectionIncoming, txDirectionOutgoing;
 import 'package:wallet_infra/wallet_infra.dart' show SecureClipboard;
 
 import '../design/brand.dart';
@@ -88,6 +90,9 @@ class TxDetailsSheetLabels {
 /// value is tappable to copy (SecureClipboard, so the clip is treated as
 /// sensitive). Amounts/fee format per the [wallet]'s own decimals/symbols. A
 /// status banner is shown at the top for failed/reverted/unknown txs.
+///
+/// A send that is not mined, and that the server says it does not have, can be
+/// sent again from here ([CryptoWallet.resendTx]).
 ///
 /// Presentational: the app injects its translated [labels]; no app l10n here.
 ///
@@ -196,6 +201,10 @@ class _TxDetailsSheet extends StatelessWidget {
             if (!desktop) const SheetHandle(),
             _header(context, incoming),
             if (statusBanner != null) ...[const SizedBox(height: 14), _banner(statusBanner)],
+            if (tx.direction == txDirectionOutgoing &&
+                tx.height <= 0 &&
+                tx.status != TxStatus.failed)
+              _Resend(wallet: wallet, tx: tx),
             const SizedBox(height: 18),
             Flexible(
               child: SingleChildScrollView(
@@ -530,6 +539,88 @@ class _TxDetailsSheet extends StatelessWidget {
           open(address);
         },
         child: chip,
+      ),
+    );
+  }
+}
+
+/// "Retry Sending", for as long as the server says it does not have [tx]: asked
+/// when the sheet opens, and again while it is open, as either can change.
+class _Resend extends StatefulWidget {
+  final CryptoWallet wallet;
+  final TxDetails tx;
+
+  const _Resend({required this.wallet, required this.tx});
+
+  @override
+  State<_Resend> createState() => _ResendState();
+}
+
+class _ResendState extends State<_Resend> {
+  static const _askAgainAfter = Duration(seconds: 10);
+
+  Timer? _next;
+  bool _offered = false;
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_ask());
+  }
+
+  @override
+  void dispose() {
+    _next?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _ask() async {
+    final offered = await widget.wallet.canResend(widget.tx);
+    if (!mounted) return;
+    if (!_sending) setState(() => _offered = offered);
+    _next = Timer(_askAgainAfter, _ask);
+  }
+
+  Future<void> _resend() async {
+    final strings = uiStringsOf(context);
+    setState(() => _sending = true);
+    try {
+      await widget.wallet.resendTx(widget.tx);
+    } catch (_) {
+      // Still where it was, and as safe to try again.
+      if (!mounted) return;
+      setState(() => _sending = false);
+      if (strings != null) showBrandToast(context, strings.txResendFailed);
+      return;
+    }
+    if (!mounted) return;
+    // What the sheet shows of it is no longer so.
+    if (strings != null) showBrandToast(context, strings.sendTransactionSuccessfullySent);
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = uiStringsOf(context);
+    if (!_offered || strings == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            strings.txResendNote,
+            style: BrandText.bodyMuted.copyWith(fontSize: 13, height: 1.5),
+          ),
+          const SizedBox(height: 10),
+          BrandButton(
+            label: strings.txResend,
+            icon: Icons.refresh_rounded,
+            loading: _sending,
+            onPressed: _resend,
+          ),
+        ],
       ),
     );
   }

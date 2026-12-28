@@ -217,8 +217,7 @@ void main() {
       await openAndConnect();
       final tx = await wallet.createTx('4${'a' * 94}', BigInt.from(1000), false);
 
-      backend.commitResult = false;
-      // No daemon reason given, so the outcome is unknown, not a flat failure.
+      backend.commitOutcome = CommitOutcome.unknown;
       await expectLater(
         wallet.commitTx(tx, '4${'a' * 94}'),
         throwsA(

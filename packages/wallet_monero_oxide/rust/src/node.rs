@@ -133,7 +133,7 @@ pub async fn check_network(daemon: &Daemon, network: Network) -> Result<()> {
 }
 
 /// The pool's transaction hashes, which tell nothing about the wallet.
-async fn pool_hashes(daemon: &Daemon) -> Result<BTreeSet<String>> {
+pub(crate) async fn pool_hashes(daemon: &Daemon) -> Result<BTreeSet<String>> {
   #[derive(serde::Deserialize)]
   struct Pool {
     #[serde(default)]

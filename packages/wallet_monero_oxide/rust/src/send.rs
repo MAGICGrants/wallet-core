@@ -642,7 +642,7 @@ pub fn estimate(input: &BuildInput) -> Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
   use crate::keys::AccountKeys;
   use monero_wallet::address::Network;
@@ -827,6 +827,36 @@ mod tests {
     // At the limit, a sweep goes through.
     let (all, _) = select(&input(&keys, outs[..MAX_INPUTS].to_vec(), 0, true)).unwrap();
     assert_eq!(all.len(), MAX_INPUTS);
+  }
+
+  /// A payment signed offline over a placeholder ring: genuine in everything
+  /// but its decoys, and never published.
+  pub(crate) fn signed_offline() -> BuiltTx {
+    let [one, _] = signed_offline_twice();
+    one
+  }
+
+  /// Two different payments that spend the same output.
+  pub(crate) fn signed_offline_twice() -> [BuiltTx; 2] {
+    let keys = keys();
+    let out = owned(&keys, 5_000_000_000, 4_000_000);
+    [1_000_000_000, 2_000_000_000].map(|amount| {
+      let owd = output_with_decoys(&out, &placeholder_ring(&out).unwrap()).unwrap();
+      let build = input(&keys, vec![out.clone()], amount, false);
+      let stx =
+        signable(vec![owd], &build, build.destinations.clone(), fresh_outgoing_view_key()).unwrap();
+      let tx = stx.sign(&mut OsRng, &build.spend).unwrap();
+      BuiltTx {
+        hash: tx.hash(),
+        tx,
+        amount,
+        fee: 1,
+        change: 0,
+        destinations: vec![("RECIPIENT".to_owned(), amount)],
+        key_images: vec![out.key_image.clone()],
+        tx_key: Zeroizing::new("ab".repeat(32)),
+      }
+    })
   }
 
   /// Sign offline over placeholder rings (never published) and check the

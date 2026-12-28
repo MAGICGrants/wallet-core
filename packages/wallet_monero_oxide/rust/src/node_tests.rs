@@ -20,7 +20,7 @@ use crate::{
   keys::{hash_to_dscalar, mpoint, mscalar, AccountKeys},
   state::{Mode, SeedRecord, SentTx, WalletData},
   test_support::{json, random_keys, random_scalar, serve, serve_counting, temp_path, Handler},
-  wallet::{Wallet, WalletCell},
+  wallet::{Outcome, Wallet, WalletCell},
 };
 
 // ----- Just enough epee for `get_blocks.bin` -----
@@ -218,7 +218,12 @@ struct Chain {
   served: std::collections::BTreeMap<u64, [u8; 32]>,
   /// `send_raw_transaction`: `None` loses the reply, `Some(reason)` refuses.
   broadcast_refusal: Option<Option<String>>,
+  /// What the next broadcasts get instead, in turn: `None` loses the reply,
+  /// `Some("")` takes it, `Some(reason)` refuses.
+  broadcast_replies: std::collections::VecDeque<Option<String>>,
   broadcasts: usize,
+  /// What each broadcast asked for.
+  broadcast_bodies: Vec<Vec<u8>>,
   /// Called once, while the first broadcast is with the node (it has the
   /// transaction; its answer has not gone back): the app locking or closing
   /// the wallet meanwhile.
@@ -305,6 +310,7 @@ fn daemon(chain: Arc<Mutex<Chain>>) -> Handler {
       }
       "send_raw_transaction" => {
         c.broadcasts += 1;
+        c.broadcast_bodies.push(body.to_vec());
         if let Some(hook) = c.on_broadcast.take() {
           hook();
         }
@@ -317,10 +323,14 @@ fn daemon(chain: Arc<Mutex<Chain>>) -> Handler {
             "too_few_outputs": false,
           }))
         };
-        match &c.broadcast_refusal {
-          Some(None) => (0, vec![]),
-          Some(Some(reason)) => answer("Failed", reason, true),
-          None => answer("OK", "", false),
+        let reply = match c.broadcast_replies.pop_front() {
+          Some(reply) => reply,
+          None => c.broadcast_refusal.clone().unwrap_or_else(|| Some(String::new())),
+        };
+        match reply.as_deref() {
+          None => (0, vec![]),
+          Some("") => answer("OK", "", false),
+          Some(reason) => answer("Failed", reason, true),
         }
       }
       "get_transaction_pool_hashes" => {
@@ -656,13 +666,10 @@ async fn a_lost_broadcast_reply_is_unknown_and_the_send_is_kept() {
   let (w, path) = saving_wallet(port);
   let cell = WalletCell::new(Ok(w));
 
-  let error = cell.commit(&built()).await.unwrap_err().message;
+  let outcome = cell.commit(&built()).await;
   crate::test_support::remove_wallet(&path);
 
-  assert_eq!(chain.lock().unwrap().broadcasts, 1);
-  // MoneroWallet reads "rejected" (and the like) as "nothing moved".
-  assert!(!error.to_lowercase().contains("rejected"), "{error}");
-  assert!(error.contains("may or may not be in the network"), "{error}");
+  assert_eq!(outcome, Outcome::Unknown);
   let (sent, pending) =
     cell.with(|w| Ok((w.data.sent.len(), w.data.pending_key_images().len()))).unwrap();
   assert_eq!((sent, pending), (1, 1), "recorded: its key kept, its inputs reserved");
@@ -678,10 +685,11 @@ async fn a_refused_broadcast_is_a_rejection_and_nothing_is_kept() {
   let (w, path) = saving_wallet(port);
   let cell = WalletCell::new(Ok(w));
 
-  let error = cell.commit(&built()).await.unwrap_err().message;
+  let outcome = cell.commit(&built()).await;
   crate::test_support::remove_wallet(&path);
 
-  assert!(error.starts_with("transaction rejected"), "{error}");
+  assert_eq!(outcome, Outcome::Refused("double spend".to_owned()));
+  assert_eq!(chain.lock().unwrap().broadcasts, 1, "an answer: there is no trying again");
   assert_eq!(cell.with(|w| Ok(w.data.sent.len())).unwrap(), 0);
 }
 
@@ -701,21 +709,22 @@ async fn a_built_transaction_commits_once_and_goes_with_its_wallet() {
   };
 
   // Refused: an error, and the transaction stays built for a retry.
-  assert_eq!(call("tx.commit").await.unwrap().unwrap(), serde_json::json!(false));
-  let error = call("tx.error").await.unwrap().unwrap();
-  assert!(error.as_str().unwrap().starts_with("transaction rejected"), "{error}");
-  assert_eq!(call("tx.status").await.unwrap().unwrap(), serde_json::json!(1));
+  assert_eq!(call("tx.commit").await.unwrap().unwrap(), serde_json::json!("refused"));
+  assert_eq!(
+    call("tx.error").await.unwrap().unwrap(),
+    serde_json::json!("transaction rejected: fee too low")
+  );
 
   // Accepted on the retry, which clears the error; a second commit sends nothing.
   chain.lock().unwrap().broadcast_refusal = None;
-  assert_eq!(call("tx.commit").await.unwrap().unwrap(), serde_json::json!(true));
-  assert_eq!(call("tx.status").await.unwrap().unwrap(), serde_json::json!(0));
-  assert_eq!(call("tx.commit").await.unwrap().unwrap(), serde_json::json!(true));
+  assert_eq!(call("tx.commit").await.unwrap().unwrap(), serde_json::json!("taken"));
+  assert_eq!(call("tx.error").await.unwrap().unwrap(), serde_json::json!(""));
+  assert_eq!(call("tx.commit").await.unwrap().unwrap(), serde_json::json!("taken"));
   assert_eq!(chain.lock().unwrap().broadcasts, 2);
 
   // Closing the wallet drops what was built from it.
   assert_eq!(call("wallet.close").await.unwrap().unwrap(), serde_json::json!(true));
-  let gone = call("tx.status").await.unwrap().unwrap_err().message;
+  let gone = call("tx.error").await.unwrap().unwrap_err().message;
   crate::test_support::remove_wallet(&path);
   assert_eq!(gone, "unknown transaction handle");
 }
@@ -733,11 +742,12 @@ fn only_a_connection_never_made_counts_as_never_sent() {
     kind("error sending request: connection closed before message completed"),
     ErrorKind::Other
   );
-  assert_eq!(
-    crate::wallet::unconfirmed_detail("proxy said: rejected"),
-    "no answer from the server"
-  );
-  assert_eq!(crate::wallet::unconfirmed_detail("operation timed out"), "operation timed out");
+  // Whatever words the system has for it: these end a connection that was made
+  // too, with the request long gone.
+  for lost in ["No route to host", "Network is unreachable", "Connection refused"] {
+    let message = format!("error sending request: client error (SendRequest): {lost} (os error 1)");
+    assert_eq!(kind(&message), ErrorKind::Other, "{message}");
+  }
 }
 
 /// A wallet synced to 1999 with one unmined send, sent long enough ago.
@@ -1946,7 +1956,7 @@ async fn a_send_is_published_over_the_settings_in_force() {
   let sent = cell.commit(&built()).await;
   crate::test_support::remove_wallet(&path);
 
-  sent.unwrap();
+  assert_eq!(sent, Outcome::Taken);
   assert_eq!((old.lock().unwrap().broadcasts, new.lock().unwrap().broadcasts), (0, 1));
   // Nothing more of the handshake went to the old node after the change:
   // only the request it was answering then.
@@ -2141,7 +2151,7 @@ async fn a_send_published_while_the_wallet_locks_stays_the_main_wallets() {
     .unwrap();
   remove_with_copy(&path);
 
-  sent.unwrap();
+  assert_eq!(sent, Outcome::Taken);
   assert_eq!(chain.lock().unwrap().broadcasts, 1);
   let expected = Some(("ab".repeat(32), vec![("RECIPIENT".to_owned(), 1)]));
   assert_eq!(in_main_file, expected, "saved in the main file before it went out");
@@ -2167,20 +2177,19 @@ async fn a_send_refused_while_the_wallet_locks_is_forgotten_at_unlock() {
   let tx = built_with_secrets();
   let hash = hex::encode(tx.hash);
 
-  let error = cell.commit(&tx).await.unwrap_err().message;
+  let outcome = cell.commit(&tx).await;
   let in_background = cell.with(|w| Ok(w.data.sent.contains_key(&hash))).unwrap();
   cell.with(|w| w.stop_background_mode("test password")).unwrap();
   let after_unlock = cell.with(|w| Ok(w.data.sent.contains_key(&hash))).unwrap();
   let in_main_file = sent_in_file(&path, &hash);
   remove_with_copy(&path);
 
-  assert!(error.starts_with("transaction rejected"), "{error}");
+  assert_eq!(outcome, Outcome::Refused("double spend".to_owned()));
   assert!(!in_background && !after_unlock);
   assert_eq!(in_main_file, None, "and saved without it");
 }
 
-/// A wallet already locked sends nothing, and says so in the words for
-/// "nothing was sent".
+/// A wallet already locked sends nothing, and says so.
 #[tokio::test]
 async fn a_send_on_a_locked_wallet_never_goes_out() {
   let chain = Arc::new(Mutex::new(Chain::default()));
@@ -2190,12 +2199,11 @@ async fn a_send_on_a_locked_wallet_never_goes_out() {
   let cell = WalletCell::new(Ok(w));
   cell.with(|w| w.start_background_mode()).unwrap();
 
-  let error = cell.commit(&built_with_secrets()).await.unwrap_err();
+  let outcome = cell.commit(&built_with_secrets()).await;
   let in_copy = copy_contents(&path, &key);
   remove_with_copy(&path);
 
-  assert_eq!(error.kind, crate::error::ErrorKind::NotConnected);
-  assert!(error.message.starts_with(crate::http::NOT_CONNECTED), "{}", error.message);
+  assert_eq!(outcome, Outcome::NotSent("the wallet is locked".to_owned()));
   assert_eq!(chain.lock().unwrap().broadcasts, 0);
   assert!(!tells_of_the_send(&in_copy));
 }
@@ -2224,7 +2232,6 @@ async fn a_send_published_while_the_wallet_closes_is_saved_and_reported() {
   let params = serde_json::json!({"tx": handle});
   let committed =
     tokio::task::spawn_blocking(move || dispatch("tx.commit", &params)).await.unwrap();
-  let status = dispatch("tx.status", &serde_json::json!({"tx": handle}));
   let error = dispatch("tx.error", &serde_json::json!({"tx": handle}));
   let gone = dispatch("wallet.height", &serde_json::json!({"wallet": wallet}));
   let in_file = sent_in_file(&path, &hash);
@@ -2232,8 +2239,10 @@ async fn a_send_published_while_the_wallet_closes_is_saved_and_reported() {
 
   assert_eq!(chain.lock().unwrap().broadcasts, 1);
   assert!(gone.is_err(), "the wallet did close");
-  assert_eq!(committed.unwrap(), serde_json::json!(true));
-  assert_eq!(status.unwrap(), serde_json::json!(0));
+  assert_eq!(committed.unwrap(), serde_json::json!("taken"));
   assert_eq!(error.unwrap(), serde_json::json!(""));
   assert_eq!(in_file, Some(("ab".repeat(32), vec![("RECIPIENT".to_owned(), 1)])));
 }
+
+#[path = "send_again_tests.rs"]
+mod send_again;

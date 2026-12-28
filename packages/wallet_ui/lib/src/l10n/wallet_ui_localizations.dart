@@ -1367,6 +1367,24 @@ abstract class WalletUiLocalizations {
   /// **'This transaction was not confirmed as sent. Check before sending again.'**
   String get txDetailsUnknownStatus;
 
+  /// Button in the details of a transaction that was sent but that the server does not have. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry Sending'**
+  String get txResend;
+
+  /// Above the Retry Sending button. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your server does not have this transaction. Retrying sends the exact same one, so you cannot pay twice.'**
+  String get txResendNote;
+
+  /// Toast after Retry Sending did not work. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Still not confirmed as sent. You can try again.'**
+  String get txResendFailed;
+
   /// No description provided for @lwsKeysTitle.
   ///
   /// In en, this message translates to:

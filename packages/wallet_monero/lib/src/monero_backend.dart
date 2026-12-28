@@ -48,6 +48,21 @@ class NativeHandle {
   String toString() => 'NativeHandle($id)';
 }
 
+/// How handing a transaction to the server ended.
+enum CommitOutcome {
+  /// The server has it, by its word.
+  taken,
+
+  /// The server refused it: nothing moved.
+  refused,
+
+  /// Nothing went out: there was no connection, or the wallet was locked.
+  notSent,
+
+  /// It went out and no answer came back: it may be in the network or not.
+  unknown,
+}
+
 /// One transaction as the backend reports it, before it becomes a `TxDetails`.
 class NativeTxInfo {
   const NativeTxInfo({
@@ -65,6 +80,7 @@ class NativeTxInfo {
     required this.paymentId,
     required this.txKey,
     this.destinations = const [],
+    this.isUnanswered = false,
   });
 
   final int direction;
@@ -90,6 +106,10 @@ class NativeTxInfo {
   final List<({String address, BigInt amount})> destinations;
   final bool isPending;
   final bool isFailed;
+
+  /// A send of this wallet's that no server is known to have: the answer was
+  /// lost, or the app was closed before there was one.
+  final bool isUnanswered;
   final String paymentId;
 
   /// Monero transaction secret key, for the sender to prove the payment to a
@@ -525,14 +545,30 @@ abstract class MoneroBackend {
 
   Future<BigInt> pendingTxAmount(NativeHandle tx);
   Future<BigInt> pendingTxFee(NativeHandle tx);
-  Future<int> pendingTxStatus(NativeHandle tx);
+
+  /// Why a build or a commit failed: a refused one's holds the server's reason.
+  /// For people and the log. How a commit ended is its [CommitOutcome], and is
+  /// not to be read out of this.
   Future<String> pendingTxErrorString(NativeHandle tx);
 
   /// The pending transaction's ids, available before it is committed. More
   /// than one when the backend split the payment into several transactions.
   Future<List<String>> pendingTxIds(NativeHandle tx);
 
-  Future<bool> commitPendingTx(NativeHandle tx);
+  /// Hands the transaction to the server, and once more, the same one, if that
+  /// did not work.
+  Future<CommitOutcome> commitPendingTx(NativeHandle tx);
+
+  /// Whether the server says it does not have the send [txid], neither waiting
+  /// nor mined, and the wallet has the signed transaction to hand it over again.
+  /// False when it cannot tell.
+  Future<bool> serverLacksTx(NativeHandle wallet, String txid);
+
+  /// Hands over the send [txid] again: the transaction signed then, and no
+  /// other, so it cannot be paid twice. [CommitOutcome.taken], or
+  /// [CommitOutcome.unknown] whatever the server says: the first attempt may
+  /// have arrived.
+  Future<CommitOutcome> resendTx(NativeHandle wallet, String txid);
 
   /// The secret key of a transaction this wallet built (`r` then any additional
   /// keys, hex), or empty. Ask only about a committed outgoing transaction: a

@@ -37,7 +37,7 @@ use crate::{
   seed,
   send::BuiltTx,
   state::Mode,
-  wallet::{NewWallet, Wallet, WalletCell},
+  wallet::{NewWallet, Outcome, Wallet, WalletCell},
 };
 
 const MANAGER_LWS: u64 = 1;
@@ -60,7 +60,7 @@ struct Pending {
   committed: bool,
   /// A commit is under way: the transaction may be going out. Closing the
   /// wallet leaves the handle registered until it ends, so the app can still
-  /// read how it ended (`tx.status`, `tx.error`); the commit drops the
+  /// read why (`tx.error`); the commit drops the
   /// transaction itself, with its key, once it is over.
   committing: bool,
 }
@@ -646,6 +646,8 @@ fn wallet_method(method: &str, name: &str, params: &Value) -> Result<Value> {
       let with_keys = p_bool(params, "with_tx_keys")?;
       w()?.with(|w| Ok(w.history(with_keys)))
     }
+    "lacks" => Ok(json!(RUNTIME.block_on(w()?.lacks(p_str(params, "txid")?))?)),
+    "resend" => Ok(json!(RUNTIME.block_on(w()?.resend(p_str(params, "txid")?))?.word())),
     "tx_key" => {
       let txid = p_str(params, "txid")?;
       w()?.with(|w| {
@@ -692,7 +694,6 @@ fn tx_call(method: &str, name: &str, params: &Value) -> Result<Value> {
       with_pending(params, |p| json!(p.built.as_ref().map_or(0, |b| b.amount).to_string()))
     }
     "fee" => with_pending(params, |p| json!(p.built.as_ref().map_or(0, |b| b.fee).to_string())),
-    "status" => with_pending(params, |p| json!(if p.error.is_empty() { 0 } else { 1 })),
     "error" => with_pending(params, |p| json!(p.error)),
     "ids" => with_pending(params, |p| {
       json!(p.built.as_ref().map(|b| vec![hex::encode(b.hash)]).unwrap_or_default())
@@ -702,9 +703,10 @@ fn tx_call(method: &str, name: &str, params: &Value) -> Result<Value> {
   }
 }
 
-/// Publish a built transaction once. A second commit after a success is a
-/// no-op; after a failure the transaction stays built, for a retry, and its
-/// error stays until one succeeds.
+/// Publish a built transaction, and answer how it ended (the word of an
+/// [`Outcome`]). A second commit after a success is a no-op; after a failure
+/// the transaction stays built, for a retry, and its error stays until one
+/// succeeds.
 ///
 /// The handle is marked as committing in the same step that finds it (under
 /// the registry's lock, which `close` holds while it drops transactions), so
@@ -717,36 +719,33 @@ fn commit(params: &Value) -> Result<Value> {
       registry.pending.get(&id).cloned().ok_or_else(|| Error::msg("unknown transaction handle"))?;
     let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
     if guard.committed {
-      return Ok(json!(true));
+      return Ok(json!(Outcome::Taken.word()));
     }
+    // This call sends nothing; what became of the transaction is not known
+    // here. Already going out from another call:
     if guard.committing {
-      // Already going out from another call; this one sends nothing.
-      return Ok(json!(false));
+      return Ok(json!(Outcome::Unknown.word()));
     }
-    let Some(built) = guard.built.take() else { return Ok(json!(false)) };
+    // Dropped with its wallet, after an earlier commit:
+    let Some(built) = guard.built.take() else { return Ok(json!(Outcome::Unknown.word())) };
     guard.committing = true;
     let cell = guard.wallet.clone();
     drop(guard);
     (pending, cell, built)
   };
-  let result = RUNTIME.block_on(cell.commit(&built));
+  let outcome = RUNTIME.block_on(cell.commit(&built));
   // A wallet closed meanwhile: the handle stays, so the app can still read
   // how this ended, but the transaction, with its key, goes now.
   let closed = !registry().wallets.values().any(|w| Arc::ptr_eq(w, &cell));
   let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
   guard.committing = false;
   guard.built = if closed { None } else { Some(built) };
-  match result {
-    Ok(()) => {
-      guard.committed = true;
-      guard.error.clear();
-      Ok(json!(true))
-    }
-    Err(e) => {
-      guard.error = e.message;
-      Ok(json!(false))
-    }
-  }
+  guard.committed = outcome == Outcome::Taken;
+  guard.error = match &outcome {
+    Outcome::Refused(reason) => format!("transaction rejected: {reason}"),
+    outcome => outcome.message().to_owned(),
+  };
+  Ok(json!(outcome.word()))
 }
 
 /// The methods that handle the spend key, a seed, a password or a file key,

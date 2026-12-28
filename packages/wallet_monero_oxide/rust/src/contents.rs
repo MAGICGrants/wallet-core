@@ -35,9 +35,11 @@
 //!             6 [* [transaction, height]] of that total}
 //! send     0 [0, [+ key]] r and any additional keys, or [1, [+ key]] one per destination
 //!          1 [* [address, amount]]   2 fee   3 change   4 [* key image]   5 when
-//!          6 chain height or null   ? 9 payment ID   ? 10 when it was given up on
+//!          6 chain height or null   ? 8 the signed transaction, until it is settled
+//!          ? 9 payment ID   ? 10 when it was given up on
 //!          ? 11 amount, where the destinations do not add up to it
 //!          ? 12 height it was seen mined at, 0 if not known
+//!          ? 13 when a server last said it had it (with 8 and without 13: none has)
 //!
 //! scan     0 mode: 0 node, 1 light-wallet server   1 network
 //!          2 private view key   3 public spend key
@@ -56,7 +58,7 @@
 //!          3 [* global index of ours in its ring]   ? 4 time   ? 5 fee
 //! ```
 //!
-//! Numbers left out (5, 7 and 8 of the records, 7 and 8 of a send) are kept for
+//! Numbers left out (5, 7 and 8 of the records, 7 of a send) are kept for
 //! later. Numbers are never used again for something else. An entry this
 //! version does not know is kept when the keys or the records are saved
 //! ([`Unknown`]); a scan file may drop it. Contents that do not parse are a
@@ -232,7 +234,9 @@ fn put_send(e: &mut Enc, sent: &SentTx) -> Result<()> {
   let optional = usize::from(!sent.payment_id.is_empty())
     + usize::from(sent.given_up_at.is_some())
     + usize::from(sent.mined_at.is_some())
-    + usize::from(paid != sent.amount);
+    + usize::from(paid != sent.amount)
+    + usize::from(!sent.signed.is_empty())
+    + usize::from(sent.taken_at.is_some());
   map(e, 7 + optional + sent.unknown.len());
   key(e, 0);
   array(e, 2);
@@ -262,6 +266,9 @@ fn put_send(e: &mut Enc, sent: &SentTx) -> Result<()> {
   key(e, 5).u64(sent.sent_at).expect(WRITES);
   key(e, 6);
   put_or_null(e, (sent.sent_height > 0).then_some(sent.sent_height));
+  if !sent.signed.is_empty() {
+    key(e, 8).bytes(&sent.signed).expect(WRITES);
+  }
   if !sent.payment_id.is_empty() {
     key(e, 9);
     put_hex(e, &sent.payment_id)?;
@@ -274,6 +281,9 @@ fn put_send(e: &mut Enc, sent: &SentTx) -> Result<()> {
   }
   if let Some(height) = sent.mined_at {
     key(e, 12).u64(height).expect(WRITES);
+  }
+  if let Some(at) = sent.taken_at {
+    key(e, 13).u64(at).expect(WRITES);
   }
   put_unknown(e, &sent.unknown);
   Ok(())
@@ -771,10 +781,12 @@ fn decode_send(d: &mut Dec, hash_: String) -> Read<SentTx> {
       })?,
       5 => sent.sent_at = n(d)?,
       6 => sent.sent_height = or_null(d)?.unwrap_or(0),
+      8 => sent.signed = d.bytes().map_err(bad)?.to_vec(),
       9 => sent.payment_id = short_hex(d)?,
       10 => sent.given_up_at = Some(n(d)?),
       11 => amount = Some(n(d)?),
       12 => sent.mined_at = Some(n(d)?),
+      13 => sent.taken_at = Some(n(d)?),
       _ => return Ok(false),
     }
     Ok(true)

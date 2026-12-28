@@ -43,7 +43,8 @@ class DesktopModalCard extends StatelessWidget {
               right: 10,
               child: IconCircleButton(
                 icon: Icons.close,
-                onPressed: () => Navigator.pop(context),
+                // Asks, as Back does: a sheet with work under way stays.
+                onPressed: () => Navigator.maybePop(context),
                 semanticLabel: uiStringsOf(context)?.close,
               ),
             ),
