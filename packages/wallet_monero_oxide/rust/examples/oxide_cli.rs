@@ -4,6 +4,7 @@
 //! ```text
 //! oxide_cli new     <wallet path> <password> <network 0|1|2> <node|lws> <server url> [proxy]
 //! oxide_cli status  <wallet path> <password> <network> <node|lws> <server url> [proxy]
+//! oxide_cli migrate <wallet path> <password> <network> <node|lws> -
 //! oxide_cli send    <wallet path> <password> <network> <node|lws> <server url> <address> <piconero|all>
 //! oxide_cli build   <wallet path> <password> <network> <node|lws> <server url> <address> <piconero|all>
 //! oxide_cli address <wallet path> <password> <network> <node|lws> <server url> <subaddress index>
@@ -45,6 +46,27 @@ fn main() {
     (&args[1], &args[2], &args[3], args[4].parse::<i64>().unwrap());
   let light = args[5] == "lws";
   let manager = call("manager.get", json!({"kind": if light { "lws" } else { "node" }}));
+  if cmd == "migrate" {
+    // Take over what an earlier app left at the path, then show it.
+    println!("found: {}", call("manager.wallet_probe", json!({"path": path})));
+    let report = call(
+      "wallet.migrate",
+      json!({
+        "manager": manager, "path": path, "password": password, "network": network,
+        "seed": null, "known": {"app_version": "oxide_cli"},
+      }),
+    );
+    println!("migrated: {report}");
+    let wallet = call(
+      "wallet.open",
+      json!({"manager": manager, "path": path, "password": password, "network": network}),
+    );
+    for method in ["error_kind", "open_notes", "migration", "stats", "height", "restore_height"] {
+      println!("{method}: {}", call(&format!("wallet.{method}"), json!({"wallet": wallet})));
+    }
+    call("wallet.close", json!({"wallet": wallet, "store": true}));
+    return;
+  }
   let server = &args[6];
 
   let wallet = if cmd == "new" {
@@ -54,7 +76,7 @@ fn main() {
       "wallet.restore_polyseed",
       json!({
         "manager": manager, "mnemonic": phrase.as_str(), "offset": "", "restore_height": 0,
-        "path": path, "password": password, "new_wallet": true, "network": network,
+        "path": path, "password": password, "new_wallet": true, "network": network, "replace": false,
       }),
     )
   } else {
@@ -198,18 +220,22 @@ fn watch(wallet: &Value, seconds: u64) {
 /// Background-sync drivers, used when the first argument starts with `bg-`:
 ///
 /// ```text
-/// oxide_cli bg-setup  <wallet> <password> <network> <server> <cache password>
-/// oxide_cli bg-run    <wallet>.background <cache password> <network> <server>
+/// oxide_cli bg-setup  <wallet> <password> <network> <server>   (prints the copy's key)
+/// oxide_cli bg-run    <wallet> <the copy's key> <network> <server>
 /// oxide_cli bg-inproc <wallet> <password> <network> <server>
 /// ```
 fn background_main(args: &[String]) {
   let (cmd, path, password, network, server) =
     (&args[1], &args[2], &args[3], args[4].parse::<i64>().unwrap(), &args[5]);
   let manager = call("manager.get", json!({"kind": "node"}));
-  let wallet = call(
-    "wallet.open",
-    json!({"manager": manager, "path": path, "password": password, "network": network}),
-  );
+  let wallet = if cmd == "bg-run" {
+    call("wallet.open_background", json!({"path": path, "key": password, "network": network}))
+  } else {
+    call(
+      "wallet.open",
+      json!({"manager": manager, "path": path, "password": password, "network": network}),
+    )
+  };
   let error = call("wallet.error", json!({"wallet": wallet}));
   assert_eq!(error, json!(""), "open: {error}");
   println!(
@@ -235,14 +261,12 @@ fn background_main(args: &[String]) {
   };
   match cmd.as_str() {
     "bg-setup" => {
-      let ok = call(
+      let key = call(
         "wallet.setup_background_sync",
-        json!({
-          "wallet": wallet, "type": 2, "wallet_password": password, "cache_password": &args[6],
-        }),
+        json!({"wallet": wallet, "type": 2, "wallet_password": password}),
       );
       println!(
-        "setup: {ok} {} -> type {}",
+        "setup: key {key} {} -> type {}",
         call("wallet.error", json!({"wallet": wallet})),
         call("wallet.background_sync_type", json!({"wallet": wallet}))
       );

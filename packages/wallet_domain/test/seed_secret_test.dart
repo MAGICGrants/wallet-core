@@ -77,6 +77,15 @@ void main() {
     );
   });
 
+  test('BIP39: the root of the Monero wallet files for account 0', () {
+    // Every wallet file made from a BIP39 phrase is encrypted under this value:
+    // another one here would leave them unreadable.
+    expect(
+      bip39(SeedPurpose.walletFiles),
+      '07164f6b01d8517e44b760152876d2ce39a3db160ea536b1685570854f14eded',
+    );
+  });
+
   test('every purpose has its own domain string', () {
     final domains = SeedPurpose.values.map((p) => p.domain).toSet();
     expect(domains, hasLength(SeedPurpose.values.length));

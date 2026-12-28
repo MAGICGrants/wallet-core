@@ -604,4 +604,8 @@ class FhseLocalizationsPt extends FhseLocalizations {
 
   @override
   String get hidePin => 'Ocultar PIN';
+
+  @override
+  String get securityKeysOldFiles =>
+      'Uma atualização acabou de mover sua carteira para novos arquivos. Antes de ativar as chaves de segurança, deixe a carteira sincronizar e responda ao aviso sobre seu saldo, se houver.';
 }

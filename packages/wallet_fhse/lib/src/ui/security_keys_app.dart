@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
-import 'package:wallet_domain/wallet_domain.dart' show AppSession, SeedSource, WalletManager;
+import 'package:wallet_domain/wallet_domain.dart'
+    show AppSession, SeedSource, WalletFileException, WalletManager;
 import 'package:wallet_infra/wallet_infra.dart'
     show
         BiometricAuth,
@@ -325,8 +326,13 @@ Future<void> _awaitFullLock() async {
 }
 
 /// Starts setting keys up from nothing (first time, or again to remove one).
-Future<FhseSetup> beginSecurityKeySetup(BuildContext context) {
-  final password = _manager(context).passwordForGuard;
+///
+/// Throws [OldWalletFilesException] while files of an earlier version that the
+/// typed password may open by itself are not settled.
+Future<FhseSetup> beginSecurityKeySetup(BuildContext context) async {
+  final manager = _manager(context);
+  if (!manager.oldFilesAllowSecurityKeys) throw const OldWalletFilesException();
+  final password = manager.passwordForGuard;
   if (password == null) throw StateError('The wallet must be unlocked to set up security keys');
   return FhseVault.beginSetup(walletPassword: password);
 }
@@ -383,20 +389,48 @@ final bool isDesktopAutoLockPlatform = Platform.isMacOS || Platform.isLinux || P
 /// memory (an App Lock relock drops it) and takes the spend wallet back: the
 /// wallets App Lock left view-only get their keys again, and closed ones open
 /// ([WalletManager.unlockSpend]). Not awaited: the home screen shows the cached
-/// balance meanwhile, and a send waits for the keys. Does nothing when
-/// security keys hold the password; a key comes next ([walletNeedsSecurityKey]).
+/// balance meanwhile, and a send waits for the keys. Except where the open has
+/// something to say before the home may show ([_openBeforeHome]). Does nothing
+/// when security keys hold the password; a key comes next
+/// ([walletNeedsSecurityKey]).
 ///
-/// False when no password could be put back (the keystore has no copy, or a
-/// full lock took it meanwhile): the wallet is not open, and App Lock stays.
+/// False when the wallet is not open and App Lock stays: no password could be
+/// put back (the keystore has no copy, or a full lock took it meanwhile), or
+/// the files do not open ([walletOpenProblem]).
 Future<bool> reopenAfterAppLock(BuildContext context) => _reopenAfterAppLock(_manager(context));
 
 Future<bool> _reopenAfterAppLock(WalletManager manager) async {
   await _awaitLocks();
   if (!manager.hasPassword) await manager.loadStoredPassword();
   if (!manager.hasPassword) return false;
-  if (manager.isSpendLocked) unawaited(manager.unlockSpend());
-  return true;
+  if (!manager.isSpendLocked) return true;
+  if (!await _openBeforeHome(manager)) {
+    unawaited(manager.unlockSpend());
+    return true;
+  }
+  await manager.unlockSpend();
+  return manager.openProblem == null;
 }
+
+/// Whether the unlock screen waits for the wallets to open: when one is moved
+/// over from an earlier version's files, which takes a while and has to be seen
+/// to finish, and when the last try opened none.
+Future<bool> _openBeforeHome(WalletManager manager) async =>
+    manager.openProblem != null || await manager.migrationDue();
+
+/// Why the wallet cannot be opened, for the unlock screen after
+/// [AppLockUnlock.cannotOpen]; null when the app has no password for it.
+WalletFileException? walletOpenProblem(BuildContext context) => _manager(context).openProblem;
+
+/// Whether the unlock screen shows [walletOpenProblem] as it appears, rather
+/// than ask for the owner first: they were let in, and the wallet behind did
+/// not open ([AppLockLifecycle] put the screen up).
+bool walletCannotOpen(BuildContext context) => _manager(context).openProblem != null;
+
+/// Whether the unlock screen offers to restore the wallet from its recovery
+/// phrase: with no password for it, or where [walletOpenProblem] calls for it.
+bool walletOffersRestore(BuildContext context) =>
+    _manager(context).openProblem?.problem.offersRestore ?? !_manager(context).hasPassword;
 
 /// Where App Lock's unlock screen goes next ([unlockAppLockWithDevice],
 /// [unlockAppLockWithPassword]). The screen only shows it: what each outcome
@@ -414,11 +448,16 @@ enum AppLockUnlock {
   /// asks again.
   declined,
 
-  /// The device could not confirm its owner (a lockout), or did but the wallet
-  /// password could not be put back (no keystore copy): offer the recovery
+  /// The device could not confirm its owner (a lockout): offer the recovery
   /// phrase ([showAppLockRecoveryPhrase]). With the typed password, the unlock
   /// failed for a reason other than the password.
   failed,
+
+  /// The owner is right, and the wallet cannot be opened: its files are damaged
+  /// or from a newer version, or there is no password for them. The screen says
+  /// which ([walletOpenProblem]) and, where that helps, offers to restore from
+  /// the recovery phrase ([walletOffersRestore]).
+  cannotOpen,
 
   /// The typed password is not the wallet's.
   wrongPassword,
@@ -445,8 +484,14 @@ Future<AppLockUnlock> unlockAppLockWithDevice(
   await _awaitLocks();
   // With security keys on and the wallet closed, a key comes next.
   if (!manager.hasPassword && await manager.isPasswordGuarded()) return AppLockUnlock.needsKey;
-  if (!await _reopenAfterAppLock(manager)) {
-    unawaited(log(LogLevel.error, 'App Lock passed but no wallet password came back'));
+  try {
+    if (!await _reopenAfterAppLock(manager)) {
+      unawaited(log(LogLevel.error, 'App Lock passed but the wallet cannot be opened'));
+      return AppLockUnlock.cannotOpen;
+    }
+  } catch (e) {
+    // The keystore did not answer: not the same as having no password.
+    unawaited(log(LogLevel.error, 'App Lock passed but the keystore failed: ${e.runtimeType}'));
     return AppLockUnlock.failed;
   }
   AppSession.markUnlocked();
@@ -472,6 +517,9 @@ Future<AppLockUnlock> unlockAppLockWithPassword(BuildContext context, String pas
     if (!right) return AppLockUnlock.wrongPassword;
   } on BoundToAnotherPcException {
     return AppLockUnlock.boundToAnotherPc;
+  } on WalletFileException {
+    // Nothing but the files could prove the password, and they did not say.
+    return AppLockUnlock.cannotOpen;
   } catch (e) {
     unawaited(log(LogLevel.error, 'Unlocking with the typed password failed: ${e.runtimeType}'));
     return AppLockUnlock.failed;
@@ -486,7 +534,14 @@ Future<AppLockUnlock> unlockAppLockWithPassword(BuildContext context, String pas
     } catch (e) {
       unawaited(log(LogLevel.warn, 'Cached balances not loaded: ${e.runtimeType}'));
     }
-    unawaited(manager.unlockSpend());
+  }
+  if (!stayedOpen || manager.openProblem != null) {
+    if (await _openBeforeHome(manager)) {
+      await manager.unlockSpend();
+      if (manager.openProblem != null) return AppLockUnlock.cannotOpen;
+    } else {
+      unawaited(manager.unlockSpend());
+    }
   }
   AppSession.markUnlocked();
   return AppLockUnlock.unlocked;

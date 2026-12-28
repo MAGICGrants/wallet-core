@@ -49,17 +49,37 @@ abstract class WalletPasswordStore {
   /// copy was left behind.
   Future<void> deleteCopy();
 
+  // A new wallet's password is kept before any of its files is written, so
+  // nothing is ever encrypted under a password no one holds. The copy it takes
+  // the place of may be all that opens a wallet still there, so that one moves
+  // to a second place first, until the new wallet is complete
+  // ([WalletManager.restoreAll]).
+
+  /// Moves the copy there is to the second place, or notes there that there was
+  /// none. What was in the second place goes.
+  Future<void> keepPrevious();
+
+  /// Whether the second place holds anything, a note included.
+  Future<bool> hasPrevious();
+
+  /// The copy in the second place is the one again; a note that there was none
+  /// deletes the copy made since. Cut short, it is run again.
+  Future<void> putBackPrevious();
+
+  /// Empties the second place: the new wallet is complete.
+  Future<void> forgetPrevious();
+
   /// Opens the wallet with a password the user typed. With [guard] engaged it
   /// only checks the password, and the guard releases the wallet password
   /// later. Without a kept copy, the typed password is the wallet password,
-  /// checked against the stored seed when there is one. Throws
+  /// checked against the stored seed when there is one; with none, nothing here
+  /// can tell, and the answer says so ([TypedUnlock.proven]). Throws
   /// [BoundToAnotherPcException] when the kept copy is bound to a PC
   /// ([PcBinding]) whose secret this one cannot produce.
   Future<TypedUnlock> unlockTyped(String typed, {WalletPasswordGuard? guard}) async {
-    if (await SeedStore.exists() && !await _opensSeed(typed)) {
-      return const TypedUnlock.wrongPassword();
-    }
-    return TypedUnlock.unlocked(typed, walletPasswordIsTyped: true);
+    final stored = await SeedStore.exists();
+    if (stored && !await _opensSeed(typed)) return const TypedUnlock.wrongPassword();
+    return TypedUnlock.unlocked(typed, walletPasswordIsTyped: true, proven: stored);
   }
 
   /// Whether [typed] is the password the user unlocks with, checked as
@@ -99,7 +119,39 @@ class KeystorePasswordStore extends WalletPasswordStore {
   Future<String?> readCopy() => readKeystoreWalletPassword();
 
   @override
-  Future<void> deleteCopy() => deleteKeystoreWalletPassword();
+  Future<void> deleteCopy() async {
+    await deleteKeystoreWalletPassword();
+    await forgetPrevious();
+  }
+
+  /// The second place's keystore entry: a password after [_kept], or [_none].
+  static const previousStorageKey = '${walletPasswordStorageKey}_previous';
+  static const _none = 'none';
+  static const _kept = 'kept:';
+
+  @override
+  Future<void> keepPrevious() async {
+    final copy = await readCopy();
+    await WalletSecrets.store.write(previousStorageKey, copy == null ? _none : '$_kept$copy');
+  }
+
+  @override
+  Future<bool> hasPrevious() async => await WalletSecrets.store.read(previousStorageKey) != null;
+
+  @override
+  Future<void> putBackPrevious() async {
+    final previous = await WalletSecrets.store.read(previousStorageKey);
+    if (previous == null) return;
+    if (previous.startsWith(_kept)) {
+      await storeKeystoreWalletPassword(previous.substring(_kept.length));
+    } else {
+      await deleteKeystoreWalletPassword();
+    }
+    await forgetPrevious();
+  }
+
+  @override
+  Future<void> forgetPrevious() => WalletSecrets.store.delete(previousStorageKey);
 }
 
 /// Linux and Windows: the user types a password, and no keystore is trusted
@@ -129,13 +181,14 @@ class TypedPasswordStore extends WalletPasswordStore {
 
   /// Writes `wallet.key` when the wallet password is not the typed one,
   /// bound to this PC where it can be. When it is (a wallet made without a
-  /// guard), nothing is kept: the user types it.
+  /// guard), nothing is kept: the user types it. A `wallet.key` still there is
+  /// then another wallet's, and would refuse the typed password, so it goes.
   @override
   Future<void> saveCopy(String walletPassword, {String? typed}) async {
     final key = typed ?? _typed;
     if (key == null) throw StateError('The typed password is not in memory');
     _typed = key;
-    if (walletPassword == key) return;
+    if (walletPassword == key) return _deleteWrap();
     await _writeWrap(walletPassword, await PcBinding.forWrite(key));
   }
 
@@ -188,12 +241,52 @@ class TypedPasswordStore extends WalletPasswordStore {
   /// opens alone may be left.
   @override
   Future<void> deleteCopy() async {
+    await _deleteWrap();
+    await forgetPrevious();
     final wrap = await wrapFile();
-    if (await wrap.exists()) await wrap.delete();
     final leftovers = await deleteAtomicWriteLeftovers(wrap);
     if (leftovers > 0) {
       log(LogLevel.info, '[WalletPasswordStore] Deleted $leftovers older copies of wallet.key');
     }
+  }
+
+  static Future<void> _deleteWrap() async {
+    final wrap = await wrapFile();
+    if (await wrap.exists()) await wrap.delete();
+  }
+
+  /// The second place: `wallet.key` as it was, or an empty file for none.
+  static Future<File> _previousFile() async => File('${(await wrapFile()).path}.previous');
+
+  @override
+  Future<void> keepPrevious() async {
+    final wrap = await wrapFile();
+    await writeFileAtomic(
+      await _previousFile(),
+      await wrap.exists() ? await wrap.readAsBytes() : const [],
+    );
+  }
+
+  @override
+  Future<bool> hasPrevious() async => (await _previousFile()).exists();
+
+  @override
+  Future<void> putBackPrevious() async {
+    final previous = await _previousFile();
+    if (!await previous.exists()) return;
+    final blob = await previous.readAsBytes();
+    if (blob.isEmpty) {
+      await _deleteWrap();
+    } else {
+      await writeFileAtomic(await wrapFile(), blob);
+    }
+    await previous.delete();
+  }
+
+  @override
+  Future<void> forgetPrevious() async {
+    final previous = await _previousFile();
+    if (await previous.exists()) await previous.delete();
   }
 
   @override
@@ -230,6 +323,10 @@ class TypedPasswordStore extends WalletPasswordStore {
     if (guard != null && await guard.isEngaged()) return guard.acceptsTypedPassword(typed);
     final wrap = await wrapFile();
     if (await wrap.exists()) return await _openWrap(wrap, typed) != null;
+    // Nothing stored can prove it. The password that opened the wallet files
+    // this session can ([WalletManager.unlockWithTypedPassword] kept it only
+    // because it did).
+    if (!await SeedStore.exists()) return _typed != null && _typed == typed;
     return super.checkTyped(typed);
   }
 
@@ -252,12 +349,16 @@ class TypedUnlock {
   const TypedUnlock.wrongPassword()
     : kind = TypedUnlockKind.wrongPassword,
       walletPassword = null,
-      walletPasswordIsTyped = false;
+      walletPasswordIsTyped = false,
+      proven = true;
 
   /// The typed password opened [walletPassword]: the copy in `wallet.key`, or
   /// the typed password itself for an older wallet ([walletPasswordIsTyped]).
-  const TypedUnlock.unlocked(String this.walletPassword, {this.walletPasswordIsTyped = false})
-    : kind = TypedUnlockKind.unlocked;
+  const TypedUnlock.unlocked(
+    String this.walletPassword, {
+    this.walletPasswordIsTyped = false,
+    this.proven = true,
+  }) : kind = TypedUnlockKind.unlocked;
 
   /// The typed password is right, and a guard is engaged: it releases the
   /// wallet password only once it is also unlocked its own way (for
@@ -265,7 +366,8 @@ class TypedUnlock {
   const TypedUnlock.engaged()
     : kind = TypedUnlockKind.engaged,
       walletPassword = null,
-      walletPasswordIsTyped = false;
+      walletPasswordIsTyped = false,
+      proven = true;
 
   final TypedUnlockKind kind;
   final String? walletPassword;
@@ -273,6 +375,11 @@ class TypedUnlock {
   /// The wallet password is the one the user typed, so files under it need
   /// the typed-password cost.
   final bool walletPasswordIsTyped;
+
+  /// Something stored opened with it. False for a wallet with neither
+  /// `wallet.key` nor a stored seed: any password gets this far there, and only
+  /// opening the wallet's own files tells ([WalletManager]).
+  final bool proven;
 }
 
 enum TypedUnlockKind { wrongPassword, unlocked, engaged }

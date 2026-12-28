@@ -9,8 +9,10 @@ import 'package:wallet_infra/wallet_infra.dart';
 /// copy, or `<file>.upgrade-new` (empty) says it did not exist and is to be
 /// deleted. `guard_upgrade` marks a complete set: written after the last copy,
 /// deleted after the copies once the upgrade is kept or put back, and before
-/// them when a lock cancels the upgrade ([cancel]). All of them live in the
-/// app's folder, beside the wallet's files.
+/// them when a lock cancels the upgrade ([cancel]). The mark is in the app's
+/// folder; a copy is beside its file, there or in a folder of its own inside it
+/// (Monero keeps its files in one). A folder that is renamed or deleted takes
+/// the copies in it along, as they belong to the files in it.
 class GuardUpgradeFiles {
   GuardUpgradeFiles._();
 
@@ -25,7 +27,8 @@ class GuardUpgradeFiles {
   static Future<bool> inProgress() async => (await _marker()).exists();
 
   /// Copies each of [paths], or notes that it does not exist, then marks the
-  /// set complete. Leftovers of a set never marked go first. Only for files
+  /// set complete. A file whose folder does not exist either needs no note: the
+  /// upgrade re-keys files and makes none. Leftovers of a set never marked go first. Only for files
   /// nothing holds open: on Windows an open Monero wallet locks its keys file.
   static Future<void> backUp(Iterable<String> paths) async {
     await discard();
@@ -33,7 +36,7 @@ class GuardUpgradeFiles {
       final file = File(path);
       if (await file.exists()) {
         await writeFileAtomic(File('$path$_copySuffix'), await file.readAsBytes());
-      } else {
+      } else if (await file.parent.exists()) {
         await writeFileAtomic(File('$path$_absentSuffix'), const []);
       }
     }
@@ -80,12 +83,18 @@ class GuardUpgradeFiles {
   static String _original(File file, String suffix) =>
       file.path.substring(0, file.path.length - suffix.length);
 
+  /// The copies in the app's folder and in the folders right inside it.
   static Future<List<File>> _files(String suffix) async {
     final dir = await getAppDir();
     if (!await dir.exists()) return const [];
-    return [
-      await for (final entry in dir.list(followLinks: false))
-        if (entry is File && entry.path.endsWith(suffix)) entry,
-    ];
+    final found = <File>[];
+    await for (final entry in dir.list(followLinks: false)) {
+      if (entry is File && entry.path.endsWith(suffix)) found.add(entry);
+      if (entry is! Directory) continue;
+      await for (final inner in entry.list(followLinks: false)) {
+        if (inner is File && inner.path.endsWith(suffix)) found.add(inner);
+      }
+    }
+    return found;
   }
 }

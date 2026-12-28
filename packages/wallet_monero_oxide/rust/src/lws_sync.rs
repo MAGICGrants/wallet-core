@@ -19,8 +19,9 @@
 //!   `Hs(8vR || i) G + B_sub` for the reported transaction key, index and
 //!   subaddress, and its commitment must equal `mask G + amount H` after
 //!   decrypting the mask. An output that fails either check is dropped.
-//! - Outputs with an additional timelock are ignored except in miner
-//!   transactions, as in node mode.
+//! - Outputs with an additional timelock (but for a miner's usual one), and
+//!   those of version 1 transactions, which have no commitment, are kept apart
+//!   and not sent, as in node mode.
 //! - The server cannot compute key images, so it reports every transaction
 //!   whose rings include one of our outputs as a *possible* spend. A spend is
 //!   counted only when the key image we compute ourselves matches.
@@ -49,7 +50,7 @@ use crate::{
   feed::{self, unlock_height, Opened},
   http::Http,
   keys::{decompress, dpoint, hash_to_dscalar, mscalar, AccountKeys},
-  state::{count_outputs, worth_by_key, ChainTx, OwnedOutput, SpentBy},
+  state::{count_outputs, worth_by_key, ChainTx, OutputKind, OwnedOutput, SpentBy},
   wallet::{Session, Wallet},
 };
 
@@ -189,7 +190,7 @@ pub async fn sync(cell: &Session<'_>, client: &LwsClient) -> Result<()> {
       w.lws_logged_in,
       w.data.restore_height.is_none(),
       w.data.max_subaddress.saturating_add(SUBADDRESS_LOOKAHEAD),
-      w.lws_feed.as_ref().is_some_and(|feed| feed.is_current(&w.data)),
+      w.lws_feed.as_ref().filter(|feed| feed.is_current(&w.data)).map(|feed| feed.awaiting_rescan),
     ))
   })?;
 
@@ -206,31 +207,53 @@ pub async fn sync(cell: &Session<'_>, client: &LwsClient) -> Result<()> {
   if client.no_feed.load(Ordering::Relaxed) {
     return poll(cell, client, &address, &view_key, lookahead).await;
   }
-  if current {
+  match current {
+    Some(false) => return Ok(()),
+    Some(true) => {}
+    None => match feed::start(cell, &client.api).await {
+      Ok(Opened::Whole) => return Ok(()),
+      Ok(Opened::StartsLate) => {}
+      // Any answer but the upgrade: an older server (monero-lws's releases up
+      // to v1.0.5 have no feed), a disabled one, or a proxy without
+      // websockets. Poll for as long as this connection lasts.
+      Err(e) if matches!(e.kind, ErrorKind::Status(_)) => {
+        client.no_feed.store(true, Ordering::Relaxed);
+        return poll(cell, client, &address, &view_key, lookahead).await;
+      }
+      Err(e) => return Err(e),
+    },
+  }
+  // The history starts after the wallet does. What there is of it shows
+  // meanwhile, as in lwsf; the server may leave the request to its operator,
+  // for days or for good.
+  let approved = rescan(cell, client, &address, &view_key, lookahead).await;
+  cell.with(|w| {
+    if let Some(feed) = &mut w.lws_feed {
+      feed.awaiting_rescan = approved.is_err();
+    }
+    Ok(())
+  })?;
+  approved?;
+  // Once for each connection: the server may still answer with its old start.
+  feed::start(cell, &client.api).await.map(|_| ())
+}
+
+/// Ask for the history from before the account's start on this server, which
+/// a wallet restored from an earlier height needs. A server that approves
+/// these by hand leaves it pending; lwsf words that "awaiting approval", which
+/// MoneroWallet matches on.
+async fn rescan(
+  cell: &Session<'_>,
+  client: &LwsClient,
+  address: &str,
+  view_key: &str,
+  lookahead: u32,
+) -> Result<()> {
+  let restore = cell.with(|w| Ok(w.data.restore_height.unwrap_or(0)))?;
+  if client.api.import_from(address, view_key, restore, lookahead).await? {
     return Ok(());
   }
-  match feed::start(cell, &client.api, false).await {
-    Ok(Opened::Streaming) => Ok(()),
-    // A restore from before the account's start on this server needs a
-    // rescan request (the history carries the start). A server that
-    // approves them by hand leaves it pending; lwsf words that "awaiting
-    // approval", which MoneroWallet matches on.
-    Ok(Opened::NeedsRescan) => {
-      let restore = cell.with(|w| Ok(w.data.restore_height.unwrap_or(0)))?;
-      if !client.api.import_from(&address, &view_key, restore, lookahead).await? {
-        return Err(Error::msg("Import request awaiting approval"));
-      }
-      feed::start(cell, &client.api, true).await.map(|_| ())
-    }
-    // Any answer but the upgrade: an older server (monero-lws's releases up
-    // to v1.0.5 have no feed), a disabled one, or a proxy without
-    // websockets. Poll for as long as this connection lasts.
-    Err(e) if matches!(e.kind, ErrorKind::Status(_)) => {
-      client.no_feed.store(true, Ordering::Relaxed);
-      poll(cell, client, &address, &view_key, lookahead).await
-    }
-    Err(e) => Err(e),
-  }
+  Err(Error::new(ErrorKind::AwaitingApproval, "Import request awaiting approval"))
 }
 
 /// One refresh without the feed: rebuild outputs and history from the
@@ -243,20 +266,20 @@ async fn poll(
   lookahead: u32,
 ) -> Result<()> {
   let restore = cell.with(|w| Ok(w.data.restore_height))?;
-  let mut txs = client.api.address_txs(address, view_key).await?;
-  // A restore from before the account's start on this server needs a rescan
-  // request (monero-lws's login answer carries no start height, so it is read
-  // here), as with the feed.
-  if let Some(restore) = restore {
-    if restore < txs.start_height {
-      if !client.api.import_from(address, view_key, restore, lookahead).await? {
-        return Err(Error::msg("Import request awaiting approval"));
-      }
-      txs = client.api.address_txs(address, view_key).await?;
-    }
+  let fetch = || async {
+    let txs = client.api.address_txs(address, view_key).await?;
+    let outs = client.api.unspent_outs(address, view_key).await?;
+    let start = txs.start_height;
+    cell.with(|w| apply(w, txs, outs)).map(|()| start)
+  };
+  let start = fetch().await?;
+  // monero-lws's login answer carries no start height, so it is read here, as
+  // with the feed.
+  if restore.is_some_and(|restore| restore < start) {
+    rescan(cell, client, address, view_key, lookahead).await?;
+    fetch().await?;
   }
-  let outs = client.api.unspent_outs(address, view_key).await?;
-  cell.with(|w| apply(w, txs, outs))
+  Ok(())
 }
 
 /// What a transaction spent of ours, as the wallet shows it. A view-only wallet
@@ -291,9 +314,8 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
     txs.transactions.iter().filter(|t| t.coinbase).map(|t| t.hash.as_str()).collect();
   let unlock_times: BTreeMap<&str, u64> =
     txs.transactions.iter().map(|t| (t.hash.as_str(), t.unlock_time.unwrap_or(0))).collect();
-  // As node mode does (monero-oxide's `Timelocked` advises it): outputs with
-  // an additional timelock are ignored, except a miner transaction's, whose
-  // `unlock_time` is the usual coinbase lock.
+  // As in node mode, an additional timelock makes an output one that is not
+  // sent. A miner transaction's `unlock_time` is the usual coinbase lock.
   let timelocked =
     |hash: &str| !coinbase.contains(hash) && unlock_times.get(hash).copied().unwrap_or(0) != 0;
 
@@ -318,15 +340,17 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
 
   let mut outputs = Vec::with_capacity(outs.outputs.len());
   for out in &outs.outputs {
-    if timelocked(&out.tx_hash) {
-      continue;
-    }
     let meta = out.recipient.unwrap_or_default();
     let is_coinbase = coinbase.contains(out.tx_hash.as_str());
+    // With no commitment it is a version 1 output, its amount in the open.
+    let old = out.rct.as_deref().is_none_or(str::is_empty);
     let opened = open_output(keys, &out.tx_pub_key, out.index, meta, Some(&out.public_key))
       .and_then(|(shared, offset, key, image)| {
+        if old {
+          return Ok((offset, key, image, Zeroizing::default()));
+        }
         open_commitment(out.rct.as_deref(), &shared, out.amount, is_coinbase)
-          .map(|mask| (offset, key, image, mask))
+          .map(|mask| (offset, key, image, Zeroizing::new(hex::encode(mask.to_bytes()))))
       });
     let Ok((offset, key, image, mask)) = opened else { continue };
 
@@ -349,9 +373,14 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
       subaddress: meta.min_i,
       output_key: hex::encode(key),
       key_offset: Zeroizing::new(hex::encode(offset.to_bytes())),
-      mask: Zeroizing::new(hex::encode(mask.to_bytes())),
+      mask,
       key_image: image.map(hex::encode).unwrap_or_default(),
-      wallet_output: None,
+      kind: match (old, timelocked(&out.tx_hash)) {
+        (true, _) => OutputKind::Old,
+        (false, true) => OutputKind::TimeLocked,
+        (false, false) => OutputKind::RingCt,
+      },
+      time_lock: if timelocked(&out.tx_hash) { unlock_time } else { 0 },
       spent,
       burnt: false,
       spend_candidates: vec![],
@@ -362,6 +391,9 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
   let credits = count_outputs(&mut outputs, &wallet.data.sent);
   let mut received: BTreeMap<String, (u64, BTreeSet<u32>, u32)> = BTreeMap::new();
   for (i, output) in outputs.iter().enumerate() {
+    if !output.kind.is_sendable() {
+      continue;
+    }
     let credit = credits.get(&i).copied().unwrap_or(output.amount);
     if credit > 0 || !output.burnt {
       let entry = received.entry(output.tx.clone()).or_insert((0, BTreeSet::new(), output.account));
@@ -472,8 +504,9 @@ mod tests {
       path: std::path::PathBuf::new(),
       keys,
       data,
-      file_key: None,
-      background_key: None,
+      files: None,
+      copy_key: None,
+      notes: vec![],
       background_mode: false,
       daemon_height: 0,
       lws_logged_in: true,
@@ -483,6 +516,7 @@ mod tests {
       endpoint: None,
       conn: None,
       connected: false,
+      paused: false,
       pool: Default::default(),
       scanner: None,
       _lock: crate::file::Lock::none(),
@@ -631,7 +665,7 @@ mod tests {
         sent_at: 0,
         key_images: vec![],
         sent_height: 0,
-        failed: false,
+        ..Default::default()
       },
     );
     let listed = |height| ChainTx { hash: hash.clone(), height, ..Default::default() };
@@ -652,10 +686,14 @@ mod tests {
   }
 
   #[test]
-  fn a_timelocked_payment_is_ignored_as_in_node_mode() {
+  fn outputs_that_are_not_sent_are_kept_apart_as_in_node_mode() {
     let mut w = wallet();
-    let (locked, plain) = ("aa".repeat(32), "bb".repeat(32));
+    let (locked, plain, old) = ("aa".repeat(32), "bb".repeat(32), "dd".repeat(32));
+    // Of a version 1 transaction: no commitment.
+    let mut old_output = output_to(&w.keys, 9_000, 0);
+    old_output.as_object_mut().unwrap().remove("rct");
     let txs = address_txs(json!([
+      {"hash": old, "height": 800, "unlock_time": 0, "mempool": false},
       {"hash": locked, "height": 900, "unlock_time": 3_000_000, "mempool": false},
       {"hash": plain, "height": 900, "unlock_time": 0, "mempool": false},
       {"hash": "cc".repeat(32), "mempool": true, "unlock_time": 2_000,
@@ -664,14 +702,17 @@ mod tests {
     let outs = unspent(json!([
       unspent_output(&output_to(&w.keys, 1_000_000, 0), &locked, 900),
       unspent_output(&output_to(&w.keys, 70_000, 0), &plain, 900),
+      unspent_output(&old_output, &old, 800),
     ]));
 
     apply(&mut w, txs, outs).unwrap();
 
-    assert_eq!(w.data.outputs.len(), 1);
-    assert_eq!(w.data.outputs[0].tx, plain);
+    let kinds: Vec<_> = w.data.outputs.iter().map(|o| (o.kind, o.time_lock)).collect();
+    use OutputKind::{Old, RingCt, TimeLocked};
+    assert_eq!(kinds, [(TimeLocked, 3_000_000), (RingCt, 0), (Old, 0)]);
     assert_eq!(w.data.txs.keys().cloned().collect::<Vec<_>>(), vec![plain]);
-    assert_eq!(w.data.balance(), 70_000);
+    assert_eq!((w.data.balance(), w.data.not_sent()), (70_000, 1_009_000));
+    assert_eq!(w.data.unlocked(u64::MAX).len(), 1);
   }
 
   #[test]
@@ -754,7 +795,7 @@ mod tests {
         sent_at: 0,
         key_images: vec![hex::encode(image.unwrap())],
         sent_height: 0,
-        failed: false,
+        ..Default::default()
       },
     );
     let listed = |with_send: bool| {

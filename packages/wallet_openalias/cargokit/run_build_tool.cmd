@@ -5,6 +5,10 @@ setlocal ENABLEDELAYEDEXPANSION
 
 SET BASEDIR=%~dp0
 
+REM wallet-core change: where this script is, for linking Android's Rust code
+REM through it. See run_build_tool.sh.
+SET CARGOKIT_RUN_BUILD_TOOL=%~f0
+
 if not exist "%CARGOKIT_TOOL_TEMP_DIR%" (
     mkdir "%CARGOKIT_TOOL_TEMP_DIR%"
 )

@@ -26,6 +26,13 @@ class RecordedSeedCodec extends MoneroSeedCodec {
     return (phrase: row.phrase, birthday: DateTime.fromMillisecondsSinceEpoch(row.birthday * 1000));
   }
 
+  /// Any 25 words but [refused]: it cannot check them.
+  @override
+  bool isLegacyPhrase(String phrase) => phrase != refused && phrase.split(' ').length == 25;
+
+  /// A 25-word phrase [isLegacyPhrase] says no to.
+  static final refused = List.filled(25, 'typo').join(' ');
+
   @override
   Uint8List polyseedKey(String phrase) {
     final row = _row(phrase);

@@ -122,7 +122,7 @@ void main() {
 
   Future<void> openWallet({String type = 'lws'}) async {
     connect(type: type);
-    backend.existingWalletPaths.add(await wallet.walletPathForType(type));
+    backend.existingWalletPaths.add(await wallet.resolveWalletPath());
     await wallet.openExisting(password: 'pw');
   }
 
@@ -170,7 +170,7 @@ void main() {
     test('a routable host derives https', () async {
       // No SSL toggle: a routable host forces https on its own.
       wallet.setConnection(address: 'lws.example.com:18090', proxyPort: '', useTor: false);
-      backend.existingWalletPaths.add(await wallet.walletPathForType('lws'));
+      backend.existingWalletPaths.add(await wallet.resolveWalletPath());
       await wallet.openExisting(password: 'pw');
       await wallet.loadSubaddressSupport();
 
@@ -776,7 +776,7 @@ void main() {
       final first = MoneroWallet(backend: indexed);
       addTearDown(first.dispose);
       first.setConnection(address: '127.0.0.1:18090', proxyPort: '', useTor: false);
-      indexed.existingWalletPaths.add(await first.walletPathForType('lws'));
+      indexed.existingWalletPaths.add(await first.resolveWalletPath());
       await first.openExisting(password: 'pw');
       await first.setServerSupportsSubaddresses(true);
       await first.setUnusedSubaddressIndex(3, isSupported: true);

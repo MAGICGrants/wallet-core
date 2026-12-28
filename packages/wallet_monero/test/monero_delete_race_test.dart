@@ -61,7 +61,7 @@ void main() {
       from: RestorePoint.height(2_800_000),
       password: _password,
     );
-    final path = await wallet.walletPathForType(mode);
+    final path = await wallet.resolveWalletPath();
     await File(path).writeAsString('wallet');
     backend.existingWalletPaths.add(path);
     backend.reset();

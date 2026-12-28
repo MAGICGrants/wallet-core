@@ -360,5 +360,9 @@
   "hidePin": "Hide PIN",
   "@hidePin": {
     "description": "Name of the eye button on a security-key PIN field while the PIN shows; read by screen readers. Title Case."
+  },
+  "securityKeysOldFiles": "An update just moved your wallet to new files. Before you turn security keys on, let the wallet sync, and answer the notice about your balance if there is one.",
+  "@securityKeysOldFiles": {
+    "description": "Linux/Windows: security keys cannot be turned on until the wallet files of an earlier version are settled. Sentence case."
   }
 }

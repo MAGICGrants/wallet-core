@@ -56,7 +56,7 @@ void main() {
 
   Future<void> openAndConnect({String type = 'lws'}) async {
     connect(type: type);
-    backend.existingWalletPaths.add(await wallet.walletPathForType(type));
+    backend.existingWalletPaths.add(await wallet.resolveWalletPath());
     await wallet.openExisting(password: 'pw');
     await wallet.connectToDaemonImpl(address: 'x:1');
   }
@@ -181,34 +181,6 @@ void main() {
     test('no open wallet needs no rebuild', () async {
       connect();
       expect(await wallet.needsRebuildForCurrentConnection(), isFalse);
-    });
-  });
-
-  group('destructive file removal is traceable (row: _deleteWalletFilesForCurrentMode)', () {
-    test('each removed file is logged by basename, not by full path', () async {
-      connect();
-      final path = await wallet.walletPathForType('lws');
-      for (final p in [path, '$path.keys', '$path.address.txt']) {
-        File(p).writeAsStringSync('leftover');
-      }
-      // The backend refuses to restore onto an existing file. That failure is
-      // what sends the restore down the delete-and-retry path.
-      backend.queuedRestoreErrors.add('file already exists');
-
-      await wallet.restoreFromSeed(
-        seed: const Bip39Seed(
-          'abandon abandon abandon abandon abandon abandon abandon abandon '
-          'abandon abandon abandon abandon abandon abandon address',
-        ),
-        from: const RestorePoint.height(3000000),
-        password: 'pw',
-      );
-
-      final written = await logged();
-      expect(written, contains('Removing wallet file before restore: mywallet'));
-      expect(written, contains('mywallet.keys'));
-      // The full path carries the OS user's home directory.
-      expect(written, isNot(contains(tmp.path)));
     });
   });
 

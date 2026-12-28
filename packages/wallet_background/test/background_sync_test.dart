@@ -908,6 +908,24 @@ void main() {
       expect(await loadSyncFrequency(), SyncFrequency.periodic);
       expect(r.opens('XMR'), 0, reason: 'it reads the files, it opens none');
     });
+
+    test('files that cannot be read leave it for the next launch, and the app starts', () async {
+      BackgroundSync.coins = () => [_Unreadable()];
+      await migrateSyncSettings();
+      expect(
+        await SharedPreferencesService.get<String>(SettingsKeys.syncFrequency),
+        isNull,
+        reason: 'not taken for an install with no wallet',
+      );
+    });
+  });
+
+  test('a wallet whose delete has begun is no work for a background run', () async {
+    install([const WalletSpec('BTC')]);
+    expect(await syncableCoins(), {'BTC'});
+    await WalletDeletion.begin();
+    expect(await syncableCoins(), isEmpty);
+    expect(await WalletDeletion.isPending(), isTrue, reason: 'finishing it is the app\'s');
   });
 
   group('stopSyncAndDeleteWallets', () {
@@ -958,4 +976,12 @@ class _CountingSecretStore extends MemorySecretStore {
     reads.add(key);
     return super.read(key);
   }
+}
+
+/// A wallet whose files the system will not read just now.
+class _Unreadable extends FakeBackgroundWallet {
+  _Unreadable() : super('XMR');
+
+  @override
+  Future<bool> hasExistingWallet() async => throw const WalletFileException(WalletFileProblem.io);
 }

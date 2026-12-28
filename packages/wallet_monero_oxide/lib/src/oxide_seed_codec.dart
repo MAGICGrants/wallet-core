@@ -28,6 +28,10 @@ class OxideSeedCodec extends MoneroSeedCodec {
   }
 
   @override
+  bool isLegacyPhrase(String phrase) =>
+      OxideFfi.callSync('seed.is_legacy', {'phrase': phrase})! as bool;
+
+  @override
   Uint8List polyseedKey(String phrase) {
     const keyLength = 64;
     // One block for both, wiped whole: the key, then the phrase.

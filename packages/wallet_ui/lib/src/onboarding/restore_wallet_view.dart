@@ -14,6 +14,16 @@ import '../design/step_dots.dart';
 import '../l10n/ui_strings.dart';
 import 'seed_word_slot.dart';
 
+/// The route argument that opens an app's restore screen from its unlock screen,
+/// for a wallet that does not open: what is there is set aside, and the wallet
+/// typed in takes its place (`WalletManager.restoreAll`'s `startOver`).
+class StartOver {
+  const StartOver();
+
+  /// Whether the screen [context] is in was opened so.
+  static bool of(BuildContext context) => ModalRoute.of(context)?.settings.arguments is StartOver;
+}
+
 /// One selectable seed format in the restore screen. Drives how many word slots
 /// the grid shows and (optionally) per-word validation.
 ///

@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 use monero_wallet::address::Network;
 
-use crate::keys::AccountKeys;
+use crate::{files, keys::AccountKeys, state::Mode, wallet::NewWallet};
 
 /// Answers a request (route, body) with (status, body).
 pub type Handler = Arc<dyn Fn(&str, &[u8]) -> (u16, Vec<u8>) + Send + Sync>;
@@ -124,10 +124,25 @@ pub fn temp_path(prefix: &str) -> PathBuf {
   std::env::temp_dir().join(format!("{prefix}-{}", hex::encode(name)))
 }
 
-/// Delete a test wallet's file and the lock file opening or creating it left.
+/// Delete a test wallet's files, and the lock files opening it left.
 pub fn remove_wallet(path: &std::path::Path) {
-  let mut lock = path.as_os_str().to_owned();
-  lock.push(".lock");
-  let _ = std::fs::remove_file(path);
-  let _ = std::fs::remove_file(lock);
+  let _ = files::delete(path);
+  let _ = std::fs::remove_file(files::lock_path(path));
+  let _ = std::fs::remove_file(files::background_lock_path(path));
+}
+
+/// Where and how to make a test wallet.
+pub fn new_wallet(
+  path: &std::path::Path,
+  password: &str,
+  network: Network,
+  mode: Mode,
+) -> NewWallet {
+  NewWallet {
+    path: path.to_path_buf(),
+    password: Zeroizing::new(password.to_owned()),
+    network,
+    mode,
+    replace: false,
+  }
 }

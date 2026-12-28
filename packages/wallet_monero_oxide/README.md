@@ -22,8 +22,12 @@ MoneroWallet(backend: const OxideMoneroBackend());
 | `rust/src/feed.rs` | Light-wallet mode's push channel, monero-lws's `/feed` websocket, applied to the wallet: the view, checks, and the background stream. |
 | `rust/monero-patina/` | monero-patina, a crate of its own: the light-wallet server client (monero-lws), over REST and the `/feed` websocket. Protocol only: no keys, no monero-oxide, and the transport (`Http`, with its websocket) is the caller's. |
 | `rust/src/send.rs` | Coin selection and `SignableTransaction` for both modes. |
-| `rust/src/state.rs` | What a wallet persists; balances. |
-| `rust/src/file.rs` | The encrypted wallet file (Argon2id + XChaCha20-Poly1305), and the lock an open wallet holds on it. |
+| `rust/src/state.rs` | What a wallet knows; which outputs count; balances. |
+| `rust/src/files.rs` | A wallet's files: finding, making, opening, saving and deleting them. |
+| `rust/src/contents.rs` | What each of them holds, as CBOR. |
+| `rust/src/file.rs` | One sealed file (XChaCha20-Poly1305, a checksum, Argon2id for the password), and the lock an open wallet holds. |
+| `rust/src/legacy/` | Reading the files of wallet2 and LWSF, which earlier versions of the apps used. Never writes to them. |
+| `rust/src/migrate.rs` | Taking a wallet over from those files. |
 | `rust/src/kdf.rs` | PBKDF2-HMAC-SHA256 for wallet_infra's `WalletFileCrypto` (the seed store, the per-coin caches), which is not this crate's wallet file. |
 | `rust/src/background.rs` | Background sync: the view-only copy, and merging it back. |
 | `rust/src/notify.rs` | Change notices to the app: a wallet whose visible state changed posts its handle to a Dart `ReceivePort` (`moxw_set_notify_port`). |
@@ -77,7 +81,7 @@ to keep monero-oxide's own rules wherever they apply:
   node's height, since a node cannot take a spend of outputs above its tip.
 - **A new wallet's start.** A new wallet has no restore height until its
   first sync. That sync starts where the chain was when the wallet was made,
-  not at the tip it finds: the time is kept in the wallet file, and the start
+  not at the tip it finds: the time is kept in the keys file, and the start
   is counted back from the tip (one block per two minutes since, half as many
   again, and ten). An address handed out and paid before the node could first
   be reached (no connection, Tor still starting, a wallet made offline) is
@@ -121,8 +125,15 @@ to keep monero-oxide's own rules wherever they apply:
 - **Reorganizations.** Outputs are bound to their blocks; the last 128 block
   hashes are kept, and everything above a fork point is discarded and
   rescanned.
-- **Timelocks.** Additionally-timelocked outputs are ignored except in miner
-  transactions, as `Timelocked` recommends.
+- **Outputs that are not sent.** Two kinds are found, and kept apart from the
+  balance and the history: those a sender put a time lock on, which
+  `Timelocked` recommends ignoring, and those of version 1 transactions
+  (before RingCT, and miners' until November 2019), which `Scanner` passes over
+  and monero-oxide cannot spend. wallet2 shows both, so a wallet taken over
+  from it, or restored from an old seed, would otherwise hold less than it did
+  without a word. `not_sent` in the wallet's figures says how much. In a wallet
+  without the spend key a version 1 output stops the scan before its block, as
+  its spends could not be recognised.
 - **Transactions shaped as wallet2's.** CLSAG + Bulletproofs+, ring 16, change
   through `Change::new` to the wallet's own address, payments shuffled by
   monero-wallet. A fresh random `outgoing_view_key` for every transaction,
@@ -140,11 +151,13 @@ to keep monero-oxide's own rules wherever they apply:
   since it was sent (or at once when one of its inputs is spent by another
   transaction): its inputs are spendable again, its change is no longer
   counted, and the history marks it failed. It is pending again if it
-  reappears. Node mode asks for the pool's transaction hashes (all of them)
+  reappears. One seen mined before is not given up on, or shown as waiting,
+  while a scan that started again (or a light-wallet server's) has yet to reach
+  its block. Node mode asks for the pool's transaction hashes (all of them)
   while a send is unmined, and at every sync at the tip (pool payments,
   below); a light-wallet server lists pool transactions itself.
 - **A send is saved before it goes out.** Its record (transaction key,
-  destinations, the inputs it spends) is written to the main wallet file
+  destinations, the inputs it spends) is written to the wallet's records
   before the transaction is broadcast, so a lock (background mode) or a close
   that arrives while the broadcast is in flight neither loses it nor waits for
   it. A broadcast whose answer was lost stays recorded as sent, so its key
@@ -158,18 +171,17 @@ to keep monero-oxide's own rules wherever they apply:
   closed is not kept.
 - **Bounded responses.** The transport enforces monero-daemon-rpc's response
   size limits (and its own for the light-wallet server) before buffering.
-- **One holder per wallet file.** An open wallet holds a lock on
-  `<file>.lock`, as wallet2 locks its keys file, and a second copy of the app
-  is refused the wallet ("already open in another copy of the app") instead
-  of each saving its whole state over the other's. The lock is on a file of
-  its own because every save replaces the wallet file. Inside one process a
-  second open takes the wallet over, closing the earlier handle unsaved:
-  Android can destroy the app's isolate with its wallet open while the
-  process lives on. The background copy has its own lock, for the unattended
-  run that opens it, and the main wallet beside it saves the copy through a
-  temporary file of its own name (`.oxide-tmp-main`), so the copy's two
-  writers never share one. Where a file system has no locks, the wallet opens
-  without one.
+- **One holder per wallet.** An open wallet holds a lock on `<name>.mox.lock`,
+  as wallet2 locks its keys file, and a second copy of the app is refused the
+  wallet ("already open in another copy of the app") instead of each saving
+  its whole state over the other's. The lock is a file of its own beside the
+  wallet's directory, so that it covers making, replacing and deleting that
+  too. Inside one process a second open takes the wallet over, closing the
+  earlier handle unsaved: Android can destroy the app's isolate with its wallet
+  open while the process lives on. The background copy has a lock of its own,
+  for the unattended run that opens it, and the main wallet saves the copy
+  through a temporary file of its own name, so the copy's two writers never
+  share one. Where a file system has no locks, the wallet opens without one.
 - **Downloads side by side (node mode).** Released monerod (up to v0.18.5.4)
   sends no prunable hashes in pruned `get_blocks.bin` answers, so
   monero-interface cannot check those transactions. It fetches each block again
@@ -282,8 +294,9 @@ the transport (Tor, the CA bundle, size caps, timeouts) in `rust/src/http.rs`.
   and amount. The feed sends the mask in the clear, so there is nothing to
   compare it with; a coinbase output's mask is 1 whatever is sent. Failures
   are dropped.
-- Outputs with an additional timelock (`unlock_time`) are ignored, except a
-  miner transaction's, as node mode does.
+- Outputs with an additional timelock (`unlock_time`), except a miner
+  transaction's, and version 1 outputs, which the server lists with no
+  commitment, are kept apart and not sent, as in node mode.
 - The server cannot compute key images, so it reports every possible spend. A
   spend is counted only when the key image we compute matches.
 - Login and rescan requests carry a subaddress lookahead (account 0, the
@@ -365,7 +378,9 @@ connection lasts.
   open still opens a new one when a pool transaction has been listed for 10
   blocks, when a send of ours is due to be given up on (only a fresh history
   can say it is not in the pool), or when the restore height is below the
-  account's start (the rescan request is made then).
+  account's start. That asks the server for a rescan. One that leaves those to
+  its operator may take days, so what it has is applied first and shows
+  meanwhile, as in lwsf, and each refresh only asks again until it is approved.
 - **Reorganizations.** The warning carries the last block both chains
   share. Everything mined above it is dropped from the view (a payment there
   is back in the pool or gone) and the stream goes on: the server sends the
@@ -428,13 +443,14 @@ Sync Frequency, App Lock and unattended-run code drives it unchanged (node
 mode only, as with wallet2; a light-wallet server already scans on its own,
 see *Light-wallet unattended runs* below):
 
-- `setupBackgroundSync` writes `<wallet>.background`: the view key and the
-  public spend key, outputs and history, and no spend key, seed, transaction
-  keys, recipients or app attributes. It is encrypted under its own (cache) password. The
-  main wallet keeps the copy's file key, so every save refreshes the copy and
-  the next open reads it back without the copy's password.
+- `setupBackgroundSync` writes `scan-background`: the view key and the public
+  spend key, outputs and history, and no spend key, seed, transaction keys,
+  recipients or app attributes. It is sealed with a key of its own, which the
+  app gets back and keeps in the keystore; that key opens no other file. The
+  main wallet works it out again from the seed, so every save of its scan
+  refreshes the copy, and the next open reads it back.
 - An unattended run (iOS background task, Android WorkManager) opens the copy
-  with the cache password, scans with the view key, and saves it.
+  with that key, scans with the view key, and saves it.
 - App Lock's in-process background mode (`startBackgroundSync`) saves the
   wallet, then turns it into that copy in memory: spend key, seed and the main
   file's key are dropped, and scanning carries on into the copy. It does not
@@ -457,8 +473,9 @@ see *Light-wallet unattended runs* below):
   reorganization reached the main wallet's blocks (those may be gone from the
   chain, and only the main wallet's own reorganization handling removes them,
   however far the copy scanned on), one that is not ahead, one that belongs to
-  another wallet (its view key, public spend key or network), one claiming
-  more than 100,000 subaddresses, and one that disagrees with the main
+  another wallet (its view key, public spend key or network), one that looked
+  for fewer subaddresses than the main wallet has handed out, or claims more
+  than 100,000, and one that disagrees with the main
   wallet's recent block hashes are not merged; the main wallet then scans
   those blocks itself. Key images are always computed from the spend key,
   never taken from the copy, and a merge that fails partway changes nothing.
@@ -488,12 +505,65 @@ payment whose ring happened to pick one of this wallet's outputs. Balances in
 such a session are approximate and never shown; the next open with the
 password syncs the real wallet.
 
+## The wallet's files
+
+`<name>.mox/`, one directory for both modes. `files.rs` and `contents.rs` say
+exactly what is in it; the ideas behind it:
+
+| File | Holds | If it is damaged |
+|---|---|---|
+| `keys` | spend key, view key, seed | made again from the seed the app keeps, or typed |
+| `records` | transaction keys, recipients, rings, app attributes, notes | the one before the last save (`records.prev`) is used |
+| `scan-node`, `scan-lws` | outputs, spends, history, position | scanned again; nothing else is lost |
+
+- **What a scan finds again is apart from what it cannot find**, so no trouble
+  with a scan ever touches a transaction key.
+- **Facts are stored, not conclusions.** Which output of a key counts, balances
+  and what a transaction received are worked out again on every open. A rule
+  corrected later also corrects the wallets there are.
+- **Each way of failing has one meaning.** A checksum tells damage from a wrong
+  password, and both from a newer version of the app and a file that cannot be
+  read just now. The app acts on that word (`wallet.error_kind`), never on an
+  error's text, and nothing but a scan is ever deleted for not opening.
+- **The seed alone opens the records.** Only `keys` is sealed with the
+  password. The others' keys come from a Polyseed's own secret, from what the
+  app derives from a BIP39 phrase, or for 25 words from the spend key. A new
+  password rewrites one small file.
+- **Saves are atomic**: a temporary file, synced, renamed. `records` is saved
+  before a node or server is asked for decoys and before a transaction goes
+  out. A scan that only got further is saved every 5 minutes (60 seconds while
+  catching up), and when the app pauses.
+- **A wallet is made whole or not at all**, under another name, read back, then
+  renamed, whether it is new, restored, or taken over. One made again from its
+  seed takes the records of the one it replaces, which that seed opens, and the
+  replaced directory is kept as `<name>.mox.aside-<time>` until the wallet is
+  deleted.
+
+### Taking over an earlier app's wallet
+
+Earlier versions kept a wallet2 wallet for node mode and an LWSF one for
+light-wallet mode. `wallet.migrate` reads both, once, and never writes to them:
+
+- The wallet is the one of the mode the app was in, if its file opens, else the
+  other's. The other file adds its transaction keys, recipients and rings if it
+  holds the same wallet. One that does not, or does not open, is left alone and
+  named (`unused_files`).
+- The seed the app stores must be that wallet's, or nothing is done
+  (`mismatch`). If no file opens, the wallet is made from that seed, with what
+  the app's own cache knows of its payments.
+- wallet2's cache shows no damage by itself. Its scan is taken over only if
+  every output is proven to be the wallet's, its key images are the ones the
+  spend key gives, and the total is what the app last showed. Otherwise the
+  scan starts again, at the lowest restore height recorded anywhere.
+- The old files go when the user deletes the wallet; or 30 days on, once the
+  totals agree or the user accepted the difference, a later version of the app
+  is running, and the files are as they were when read.
+
 ## Not done in this proof of concept
 
 - **Seed passphrases** (wallet2's seed offset): wallet2 applies them with
-  CryptoNight, which nothing here implements yet. Refused, not ignored.
-- **Opening existing wallet2/LWSF files.** The file format is new; an existing
-  install would be restored from its stored seed.
+  CryptoNight, which is here only to read wallet2's files. Refused, not
+  ignored.
 - **Payments that need more than 60 inputs.** wallet2 splits them into
   several transactions; here they are refused with "too many inputs", and so
   is sending everything from a wallet with more than 60 unlocked outputs.

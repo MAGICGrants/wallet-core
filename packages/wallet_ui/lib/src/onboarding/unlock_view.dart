@@ -53,8 +53,9 @@ class UnlockView extends StatelessWidget {
   /// hides the bottom status bar.
   final String? version;
 
-  /// A second way past the device prompt (mobile layout), for when the device
-  /// cannot confirm its owner: "Use recovery phrase". Null hides it.
+  /// A second way on: past the device prompt when the device cannot confirm its
+  /// owner ("Use recovery phrase"), or to the restore screen when the wallet
+  /// cannot be opened ("Restore Wallet", under the [error] that says so). Null hides it.
   final String? recoveryLabel;
   final VoidCallback? onUseRecoveryPhrase;
 
@@ -152,18 +153,7 @@ class UnlockView extends StatelessWidget {
                     onPressed: onToggleObscure,
                   ),
                 ),
-                if (error != null) ...[
-                  const SizedBox(height: BrandSpacing.sm),
-                  // Spoken as it appears or changes.
-                  Semantics(
-                    container: true,
-                    liveRegion: true,
-                    child: Text(
-                      error!,
-                      style: BrandText.caption.copyWith(color: BrandColors.error),
-                    ),
-                  ),
-                ],
+                if (error != null) ...[const SizedBox(height: BrandSpacing.sm), _error()],
                 const SizedBox(height: BrandSpacing.lg),
                 ValueListenableBuilder(
                   valueListenable: passwordController,
@@ -173,6 +163,7 @@ class UnlockView extends StatelessWidget {
                     onPressed: value.text.isEmpty ? null : onUnlockPassword,
                   ),
                 ),
+                ..._recovery(),
               ],
             ),
           ),
@@ -180,6 +171,20 @@ class UnlockView extends StatelessWidget {
       ),
     );
   }
+
+  /// Spoken as it appears or changes.
+  Widget _error() => Semantics(
+    container: true,
+    liveRegion: true,
+    child: Text(error!, style: BrandText.caption.copyWith(color: BrandColors.error)),
+  );
+
+  List<Widget> _recovery() => [
+    if (recoveryLabel != null && onUseRecoveryPhrase != null) ...[
+      const SizedBox(height: BrandSpacing.sm),
+      BrandButton.ghost(label: recoveryLabel!, onPressed: onUseRecoveryPhrase),
+    ],
+  ];
 
   // Mobile: logo/title in the upper third, biometric button lower.
   Widget _mobileContent() {
@@ -196,16 +201,15 @@ class UnlockView extends StatelessWidget {
                 Center(child: logo),
                 const SizedBox(height: BrandSpacing.xl),
                 _title(),
+                if (error != null) ...[const SizedBox(height: BrandSpacing.lg), _error()],
                 const Spacer(flex: 4),
                 BrandButton(
                   label: biometricLabel ?? labels.unlockButton,
                   icon: biometricIcon,
+                  loading: loading,
                   onPressed: onUnlockBiometric,
                 ),
-                if (recoveryLabel != null && onUseRecoveryPhrase != null) ...[
-                  const SizedBox(height: BrandSpacing.sm),
-                  BrandButton.ghost(label: recoveryLabel!, onPressed: onUseRecoveryPhrase),
-                ],
+                ..._recovery(),
                 const SizedBox(height: BrandSpacing.sm),
               ],
             ),

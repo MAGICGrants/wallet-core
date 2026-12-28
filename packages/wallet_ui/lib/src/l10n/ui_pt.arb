@@ -372,5 +372,22 @@
   "trimDecimalsWaiting": "Começa quando os preços carregarem",
   "trimDecimalsPreviewSection": "Nesta Configuração",
   "trimDecimalsEachCoinNote": "Cada moeda é reduzida conforme seu próprio preço.",
-  "trimDecimalsLoadingNote": "Os preços ainda estão carregando. Até lá, os valores usam os dígitos salvos do último preço, ou mostram todos os dígitos."
+  "trimDecimalsLoadingNote": "Os preços ainda estão carregando. Até lá, os valores usam os dígitos salvos do último preço, ou mostram todos os dígitos.",
+  "tryAgain": "Tentar Novamente",
+  "startupErrorTitle": "Não Foi Possível Ler os Arquivos da Sua Carteira",
+  "walletFilesUnreadable": "Os arquivos da sua carteira não podem ser lidos agora, ou este dispositivo está sem espaço. Nada foi alterado. Libere espaço e tente novamente.",
+  "walletFilesNewer": "Esta carteira foi salva por uma versão mais recente do {appName}. Atualize o {appName} para abri-la.",
+  "walletFilesAlreadyOpen": "Esta carteira está aberta em outra cópia do {appName}. Feche a outra cópia e tente novamente.",
+  "walletFilesWontOpen": "Os arquivos da sua carteira não podem ser abertos. Você pode restaurar a carteira a partir da frase de recuperação dela. Os arquivos que não podem ser abertos permanecem neste dispositivo.",
+  "walletFilesMismatch": "A frase de recuperação salva neste dispositivo é de uma carteira diferente da dos arquivos da sua versão anterior do {appName}. Nada foi alterado.",
+  "walletFilesOther": "Sua carteira não pode ser aberta. Nada foi alterado. O motivo informado: {reason}",
+  "unsendableCoins": "{amount} não podem ser enviados por este app. Não estão no seu saldo.",
+  "walletMoveTitle": "Confira Seu Saldo",
+  "walletMoveTotals": "Esta versão do {appName} guarda sua carteira em novos arquivos. Seu saldo antes da atualização era {before}. Agora é {now}.",
+  "walletMoveLeftOut": "Esta versão do {appName} guarda sua carteira em novos arquivos, e nem tudo foi levado para eles.",
+  "walletMoveNotSent": "{amount} não podem ser enviados por este app, então não estão no seu saldo.",
+  "walletMoveOtherAccounts": "{amount} estão em outras contas da mesma frase de recuperação, que o {appName} não mostra. A carteira oficial do Monero pode mostrá-los e enviá-los.",
+  "walletMoveUnusedFiles": "Estes arquivos da versão anterior não foram usados e permanecem neste dispositivo: {names}",
+  "walletMoveAccept": "Está Certo",
+  "walletMoveLater": "Agora Não"
 }

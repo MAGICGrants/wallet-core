@@ -25,8 +25,12 @@
 //!   fork point is discarded and rescanned. Each batch must build on the
 //!   wallet's last block. A node behind the wallet is waited for, not followed
 //!   down, and a node on another network (its genesis block) is refused.
-//! - Additionally timelocked outputs are ignored except in miner transactions,
-//!   as `Timelocked`'s documentation recommends.
+//! - Outputs this wallet does not send are found as well ([`OutputKind`]):
+//!   those a sender put a time lock on, which `Timelocked`'s documentation
+//!   recommends ignoring, and those of version 1 transactions, which `Scanner`
+//!   passes over ([`SubaddressScanner::find_old`]). wallet2 shows both, so a
+//!   wallet taken over from it would otherwise hold less than it did, without
+//!   a word. They are in neither the balance nor the history.
 //! - A batch's blocks are scanned on several threads, each with its own copy
 //!   of the `Scanner`, and the result is what scanning them one by one gives
 //!   ([`scan_blocks`]).
@@ -44,24 +48,26 @@ use std::{
   },
 };
 
+use curve25519_dalek::{constants::ED25519_BASEPOINT_TABLE, scalar::Scalar as DScalar};
 use monero_daemon_rpc::MoneroDaemon;
 use monero_wallet::{
   address::{Network, SubaddressIndex},
   block::{Block, BlockHeader},
-  extra::PaymentId,
+  ed25519::Point,
+  extra::{Extra, PaymentId},
   interface::prelude::*,
   transaction::{Input, PotentiallyPruned, Pruned, Timelock, Transaction, TransactionPrefix},
-  Scanner, ViewPair, WalletOutput, DEFAULT_LOCK_WINDOW,
+  Scanner, WalletOutput, DEFAULT_LOCK_WINDOW,
 };
 use zeroize::Zeroizing;
 
 use crate::{
   error::{Error, Result},
   http::Http,
-  keys::dscalar,
+  keys::{decompress, dpoint, dscalar, AccountKeys},
   state::{
-    worth_by_key, ChainTx, OwnedOutput, SpendCandidate, SpentBy, WalletData, MAX_SUBADDRESS,
-    RECENT_BLOCKS,
+    worth_by_key, ChainTx, OutputKind, OwnedOutput, SpendCandidate, SpentBy, WalletData,
+    MAX_SUBADDRESS, RECENT_BLOCKS,
   },
   wallet::Wallet,
 };
@@ -158,6 +164,7 @@ pub struct BlockScan {
   ringct_after: Option<u64>,
   miner_tx: [u8; 32],
   outputs: Vec<WalletOutput>,
+  old: Vec<OldOutput>,
   /// Every non-miner transaction's hash, fee, and each input's key image and
   /// ring (absolute output indexes). Matched against our key images when
   /// applied, under the lock, so outputs found earlier in the same batch
@@ -179,17 +186,38 @@ fn fee(tx: &Transaction<Pruned>) -> u64 {
   }
 }
 
-/// Each input's key image and ring (absolute output indexes).
+/// An output of ours in a version 1 transaction.
+#[derive(Clone)]
+pub struct OldOutput {
+  tx: [u8; 32],
+  index: u64,
+  amount: u64,
+  key: [u8; 32],
+  key_offset: Zeroizing<DScalar>,
+  subaddress: u32,
+}
+
+/// What one block holds for this wallet.
+#[derive(Default)]
+struct Found {
+  outputs: Vec<WalletOutput>,
+  old: Vec<OldOutput>,
+}
+
+/// Each input's key image and ring (absolute output indexes). Empty for an
+/// input spending a version 1 output, whose ring counts among the outputs of
+/// its amount: those numbers name nothing of ours.
 fn key_images_and_rings(tx: &Transaction<Pruned>) -> Vec<([u8; 32], Vec<u64>)> {
   tx.prefix()
     .inputs
     .iter()
     .filter_map(|input| match input {
-      Input::ToKey { key_image, key_offsets, .. } => {
+      Input::ToKey { key_image, key_offsets, amount } => {
         // Offsets are relative; the ring is their running sum.
         let mut at = 0u64;
         let ring = key_offsets
           .iter()
+          .filter(|_| amount.unwrap_or(0) == 0)
           .map(|offset| {
             at = at.saturating_add(*offset);
             at
@@ -208,11 +236,82 @@ fn key_images_and_rings(tx: &Transaction<Pruned>) -> Vec<([u8; 32], Vec<u64>)> {
 pub struct SubaddressScanner {
   scanner: Scanner,
   window: u32,
+  /// The view key and the public spend key.
+  keys: AccountKeys,
+  /// The public spend keys of the addresses up to `old_window`, to know a
+  /// version 1 output by: `Scanner` has its own, and does not give them out.
+  /// Filled only once such a transaction is met, as the last ordinary ones
+  /// are from 2019.
+  addresses: HashMap<[u8; 32], u32>,
+  old_window: Option<u32>,
 }
 
 impl SubaddressScanner {
-  pub fn new(view_pair: ViewPair) -> Self {
-    Self { scanner: Scanner::new(view_pair), window: 0 }
+  pub fn new(keys: &AccountKeys) -> Result<Self> {
+    Ok(Self {
+      scanner: Scanner::new(keys.view_pair()?),
+      window: 0,
+      keys: keys.without_spend()?,
+      addresses: HashMap::new(),
+      old_window: None,
+    })
+  }
+
+  /// Have [`Self::addresses`] ready if any of `blocks` needs them.
+  fn prepare_for(&mut self, blocks: &[ScannableBlock]) {
+    let is_old = |b: &ScannableBlock| {
+      matches!(b.block.miner_transaction(), Transaction::V1 { .. })
+        || b.transactions.iter().any(|tx| matches!(tx, Transaction::V1 { .. }))
+    };
+    if self.old_window != Some(self.window) && blocks.iter().any(is_old) {
+      for index in self.old_window.map_or(0, |w| w + 1)..=self.window {
+        let spend = self.keys.subaddress_spend_public(0, index).compress().to_bytes();
+        self.addresses.insert(spend, index);
+      }
+      self.old_window = Some(self.window);
+    }
+  }
+
+  /// The outputs of ours in a block's version 1 transactions, the miner's
+  /// included. As `Scanner` does for the others, but there is no view tag to
+  /// look at first, and the amount is in the open.
+  fn find_old(&self, block: &ScannableBlock) -> Vec<OldOutput> {
+    let mut found = vec![];
+    let mut look = |hash: [u8; 32], prefix: &TransactionPrefix| {
+      let Ok(extra) = Extra::read(&mut prefix.extra.as_slice()) else { return };
+      let Some((keys, additional)) = extra.keys() else { return };
+      let derive = |key: &Point| self.keys.derivation(&dpoint(key));
+      let shared: Vec<_> = keys.iter().map(derive).collect();
+      for (i, output) in prefix.outputs.iter().enumerate() {
+        let Some(amount) = output.amount.filter(|amount| *amount > 0) else { continue };
+        let Some(key) = output.key.decompress() else { continue };
+        let own = additional.as_ref().and_then(|keys| keys.get(i)).map(derive);
+        for derivation in shared.iter().chain(&own) {
+          let shared = AccountKeys::shared_scalar(derivation, i as u64);
+          let spend = dpoint(&key) - (&shared * ED25519_BASEPOINT_TABLE);
+          let Some(index) = self.addresses.get(&spend.compress().to_bytes()) else { continue };
+          found.push(OldOutput {
+            tx: hash,
+            index: i as u64,
+            amount,
+            key: output.key.to_bytes(),
+            key_offset: Zeroizing::new(shared + self.keys.subaddress_offset(0, *index)),
+            subaddress: *index,
+          });
+          break;
+        }
+      }
+    };
+    let miner = block.block.miner_transaction();
+    if let Transaction::V1 { prefix, .. } = miner {
+      look(miner.hash(), prefix);
+    }
+    for (hash, tx) in block.block.transactions.iter().zip(&block.transactions) {
+      if let Transaction::V1 { prefix, .. } = tx {
+        look(*hash, prefix);
+      }
+    }
+    found
   }
 
   /// Register subaddresses up to [`SUBADDRESS_LOOKAHEAD`] beyond `highest`,
@@ -382,29 +481,23 @@ impl Drop for StopOnDrop {
 /// are handed out one at a time, so a thread that drew small blocks takes
 /// more.
 fn scan_outputs(
-  scanner: &Scanner,
+  with: &SubaddressScanner,
   blocks: &[ScannableBlock],
   first: u64,
   control: &ScanControl,
-) -> Result<Vec<Vec<WalletOutput>>> {
-  let scan = |scanner: &mut Scanner, i: usize| -> Result<Vec<WalletOutput>> {
-    let block = &blocks[i];
-    let miner_tx = block.block.miner_transaction().hash();
+) -> Result<Vec<Found>> {
+  let scan = |scanner: &mut Scanner, i: usize| -> Result<Found> {
     let height = first + i as u64;
-    Ok(
-      scanner
-        .scan(block.clone())
-        .map_err(|e| Error::msg(format!("scan failed at block {height}: {e}")))?
-        .ignore_additional_timelock()
-        .into_iter()
-        .filter(|o| o.additional_timelock() == Timelock::None || o.transaction() == miner_tx)
-        .collect(),
-    )
+    let outputs = scanner
+      .scan(blocks[i].clone())
+      .map_err(|e| Error::msg(format!("scan failed at block {height}: {e}")))?
+      .ignore_additional_timelock();
+    Ok(Found { outputs, old: with.find_old(&blocks[i]) })
   };
 
   let next = AtomicUsize::new(0);
   let work = || {
-    let mut scanner = scanner.clone();
+    let mut scanner = with.scanner.clone();
     let mut mine = Vec::new();
     while !control.stop.load(Ordering::Relaxed) {
       let i = next.fetch_add(1, Ordering::Relaxed);
@@ -438,7 +531,7 @@ fn scan_outputs(
   if control.stop.load(Ordering::Relaxed) {
     return Err(Error::msg("the sync stopped"));
   }
-  let mut found: Vec<Option<Result<Vec<WalletOutput>>>> = (0..blocks.len()).map(|_| None).collect();
+  let mut found: Vec<Option<Result<Found>>> = (0..blocks.len()).map(|_| None).collect();
   for (i, result) in done.into_iter().flatten() {
     found[i] = Some(result);
   }
@@ -529,32 +622,35 @@ fn scan_blocks(
       ringct_after: next_ringct,
       miner_tx,
       outputs: Vec::new(),
+      old: Vec::new(),
       spends,
     });
   }
 
   // The expensive part, side by side.
-  let mut found = scan_outputs(&scanner.scanner, &blocks, start, control)?;
+  scanner.prepare_for(&blocks);
+  let mut found = scan_outputs(scanner, &blocks, start, control)?;
   for i in 0..blocks.len() {
     // A payment to a subaddress near the window's edge moves the window on,
     // for the blocks after this one.
-    let highest = found[i]
-      .iter()
-      .filter_map(|o| o.subaddress())
+    let subaddresses = found[i].outputs.iter().filter_map(|o| o.subaddress());
+    let highest = subaddresses
       .filter(|s| s.account() == 0)
       .map(|s| s.address())
+      .chain(found[i].old.iter().map(|o| o.subaddress))
       .max()
       .unwrap_or(0);
     let window = scanner.window;
     scanner.cover(highest);
     if scanner.window > window && i + 1 < blocks.len() {
-      let rest = scan_outputs(&scanner.scanner, &blocks[i + 1..], start + i as u64 + 1, control)?;
+      scanner.prepare_for(&blocks[i + 1..]);
+      let rest = scan_outputs(scanner, &blocks[i + 1..], start + i as u64 + 1, control)?;
       found.truncate(i + 1);
       found.extend(rest);
     }
   }
-  for (scan, outputs) in out.iter_mut().zip(found) {
-    scan.outputs = outputs;
+  for (scan, found) in out.iter_mut().zip(found) {
+    (scan.outputs, scan.old) = (found.outputs, found.old);
   }
   Ok(out)
 }
@@ -606,6 +702,22 @@ impl ScanIndex {
     index
   }
 
+  /// Add `output`, whose one-time key is `key`, to the wallet. If it is not
+  /// the first with that key, which of them counts is decided again.
+  fn keep(&mut self, data: &mut WalletData, key: [u8; 32], output: OwnedOutput) {
+    let i = data.outputs.len();
+    data.outputs.push(output);
+    if self.seen_keys.insert(key) {
+      self.add(i, &data.outputs[i]);
+      return;
+    }
+    data.settle_burnt();
+    let key = data.outputs[i].output_key.clone();
+    for (i, twin) in data.outputs.iter().enumerate().filter(|(_, o)| o.output_key == key) {
+      self.add(i, twin);
+    }
+  }
+
   fn add(&mut self, i: usize, output: &OwnedOutput) {
     if output.key_image.is_empty() {
       if output.spent.is_none() {
@@ -631,11 +743,44 @@ pub fn apply_block(wallet: &mut Wallet, index: &mut ScanIndex, block: BlockScan)
 
   let tip_index = block.height;
 
+  if !block.old.is_empty() && !wallet.keys.has_spend() {
+    // Whose spend a ring is cannot be told for these, not even as possible
+    // ones (`key_images_and_rings`), so a copy without the spend key would
+    // pass over it. It stops here, and the wallet itself goes on.
+    return Err(Error::msg("a block with an old output is left for the wallet itself to scan"));
+  }
+  for output in block.old {
+    let key = decompress(output.key)?;
+    if output.subaddress > wallet.data.max_subaddress {
+      wallet.data.max_subaddress = output.subaddress.min(MAX_SUBADDRESS);
+    }
+    let owned = OwnedOutput {
+      tx: hex::encode(output.tx),
+      index_in_tx: output.index,
+      global_index: 0,
+      amount: output.amount,
+      height: Some(block.height),
+      unlock_height: tip_index + DEFAULT_LOCK_WINDOW as u64,
+      account: 0,
+      subaddress: output.subaddress,
+      output_key: hex::encode(output.key),
+      key_offset: Zeroizing::new(hex::encode(output.key_offset.to_bytes())),
+      mask: Zeroizing::default(),
+      key_image: hex::encode(wallet.keys.key_image(&key, &output.key_offset)?),
+      kind: OutputKind::Old,
+      time_lock: 0,
+      spent: None,
+      burnt: false,
+      spend_candidates: vec![],
+    };
+    index.keep(&mut wallet.data, output.key, owned);
+  }
+
   for output in block.outputs {
     let tx_hex = hex::encode(output.transaction());
     let key_bytes = output.key().compress().to_bytes();
     let key_hex = hex::encode(key_bytes);
-    let repeat = !index.seen_keys.insert(key_bytes);
+    let repeat = index.seen_keys.contains(&key_bytes);
     let key_offset = dscalar(<[u8; 32]>::from(output.key_offset()))?;
     // Without the spend key (the background copy) there is no key image;
     // possible spends are recorded below instead.
@@ -651,10 +796,14 @@ pub fn apply_block(wallet: &mut Wallet, index: &mut ScanIndex, block: BlockScan)
     let commitment = output.commitment().clone();
     let amount = commitment.amount;
 
-    let additional = match output.additional_timelock() {
-      Timelock::None => 0,
-      Timelock::Block(b) => b as u64,
-      Timelock::Time(_) => u64::MAX,
+    // A miner's lock is the usual one, and a block. Any other is the sender's.
+    let from_miner = output.transaction() == block.miner_tx;
+    let (kind, time_lock, additional) = match output.additional_timelock() {
+      Timelock::None => (OutputKind::RingCt, 0, 0),
+      Timelock::Block(b) if from_miner => (OutputKind::RingCt, 0, b as u64),
+      Timelock::Time(_) if from_miner => (OutputKind::RingCt, 0, u64::MAX),
+      Timelock::Block(b) => (OutputKind::TimeLocked, b as u64, b as u64),
+      Timelock::Time(t) => (OutputKind::TimeLocked, t, u64::MAX),
     };
     let unlock_height = (tip_index + DEFAULT_LOCK_WINDOW as u64).max(additional);
     let (account, subaddress) =
@@ -663,18 +812,20 @@ pub fn apply_block(wallet: &mut Wallet, index: &mut ScanIndex, block: BlockScan)
       wallet.data.max_subaddress = subaddress.min(MAX_SUBADDRESS);
     }
 
-    let tx = wallet.data.txs.entry(tx_hex.clone()).or_insert_with(|| ChainTx {
-      hash: tx_hex.clone(),
-      height: Some(block.height),
-      timestamp: block.timestamp,
-      coinbase: output.transaction() == block.miner_tx,
-      ..Default::default()
-    });
-    tx.received = tx.received.saturating_add(amount);
-    tx.account = account;
-    tx.subaddresses.insert(subaddress);
-    if tx.payment_id.is_empty() {
-      tx.payment_id = payment_id_hex(output.payment_id());
+    if kind.is_sendable() {
+      let tx = wallet.data.txs.entry(tx_hex.clone()).or_insert_with(|| ChainTx {
+        hash: tx_hex.clone(),
+        height: Some(block.height),
+        timestamp: block.timestamp,
+        coinbase: from_miner,
+        ..Default::default()
+      });
+      tx.received = tx.received.saturating_add(amount);
+      tx.account = account;
+      tx.subaddresses.insert(subaddress);
+      if tx.payment_id.is_empty() {
+        tx.payment_id = payment_id_hex(output.payment_id());
+      }
     }
 
     let owned = OwnedOutput {
@@ -690,22 +841,13 @@ pub fn apply_block(wallet: &mut Wallet, index: &mut ScanIndex, block: BlockScan)
       key_offset: Zeroizing::new(hex::encode(<[u8; 32]>::from(output.key_offset()))),
       mask: Zeroizing::new(hex::encode(<[u8; 32]>::from(commitment.mask))),
       key_image,
-      wallet_output: Some(Zeroizing::new(hex::encode(output.serialize()))),
+      kind,
+      time_lock,
       spent: None,
       burnt: false,
       spend_candidates: vec![],
     };
-    let first = wallet.data.outputs.len();
-    wallet.data.outputs.push(owned);
-    if repeat {
-      wallet.data.settle_burnt();
-      let key = wallet.data.outputs[first].output_key.clone();
-      for (i, twin) in wallet.data.outputs.iter().enumerate().filter(|(_, o)| o.output_key == key) {
-        index.add(i, twin);
-      }
-    } else {
-      index.add(first, &wallet.data.outputs[first]);
-    }
+    index.keep(&mut wallet.data, key_bytes, owned);
   }
 
   // Spends: our key images among this block's inputs, or, for outputs whose
@@ -716,7 +858,7 @@ pub fn apply_block(wallet: &mut Wallet, index: &mut ScanIndex, block: BlockScan)
     for (image, ring) in images {
       if let Some(&i) = index.ours.get(&image) {
         let output = &mut wallet.data.outputs[i];
-        if output.spent.is_none() {
+        if output.spent.is_none() && output.kind.is_sendable() {
           spent = spent.saturating_add(output.amount);
         }
         output.spent = Some(SpentBy { tx: tx_hex.clone(), height: Some(block.height) });
@@ -864,7 +1006,7 @@ fn stand_in_block(txs: Vec<([u8; 32], Transaction<Pruned>)>) -> ScannableBlock {
 /// Scan pool transactions as stand-in blocks, on up to `control.threads`
 /// threads.
 fn scan_pool(
-  scanner: &Scanner,
+  scanner: &SubaddressScanner,
   txs: Vec<([u8; 32], Transaction<Pruned>)>,
   control: &ScanControl,
 ) -> Result<Vec<PoolScan>> {
@@ -884,7 +1026,12 @@ fn scan_pool(
   while txs.peek().is_some() {
     blocks.push(stand_in_block(txs.by_ref().take(POOL_TXS_PER_BLOCK).collect()));
   }
-  for output in scan_outputs(scanner, &blocks, 0, control)?.into_iter().flatten() {
+  for output in scan_outputs(scanner, &blocks, 0, control)?.into_iter().flat_map(|f| f.outputs) {
+    // Nodes do not pass on a transaction with a time lock; one that lists it
+    // all the same is not followed.
+    if output.additional_timelock() != Timelock::None {
+      continue;
+    }
     if let Some(&i) = position.get(&output.transaction()) {
       scans[i].outputs.push(output);
     }
@@ -910,7 +1057,7 @@ fn apply_pool(wallet: &mut Wallet, listed: &BTreeSet<String>, scans: Vec<PoolSca
   let ours: HashMap<[u8; 32], u64> = data
     .outputs
     .iter()
-    .filter(|o| o.spent.is_none() && !o.burnt)
+    .filter(|o| o.spent.is_none() && !o.burnt && o.kind.is_sendable())
     .filter_map(|o| Some((bytes32(&o.key_image)?, o.amount)))
     .collect();
 
@@ -990,7 +1137,7 @@ async fn update_pool(
   let control = control.clone();
   let (scanner, scans) = tokio::task::spawn_blocking(move || {
     scanner.cover(max_subaddress);
-    let scans = scan_pool(&scanner.scanner, fetched, &control);
+    let scans = scan_pool(&scanner, fetched, &control);
     (scanner, scans)
   })
   .await

@@ -9,6 +9,7 @@ import '../fhse_vault.dart'
     show
         FhseVaultException,
         FhseVaultFailure,
+        OldWalletFilesException,
         KeyVerification,
         SecurityKeyAuthenticator,
         SecurityKeyRecord;
@@ -20,6 +21,7 @@ import 'platform_copy.dart';
 /// there is nothing to say (the user cancelled).
 String? securityKeyErrorMessage(FhseLocalizations i18n, Object error) {
   if (error is BoundToAnotherPcException) return i18n.unlockBoundToAnotherPc;
+  if (error is OldWalletFilesException) return i18n.securityKeysOldFiles;
   if (error is SecurityKeyException) {
     return switch (error.failure) {
       SecurityKeyFailure.cancelled => null,

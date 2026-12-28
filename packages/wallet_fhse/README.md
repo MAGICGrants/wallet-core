@@ -72,10 +72,14 @@ interrupted write of it left beside it (`wallet.key.<pid>-<n>.tmp`), and a key
 unlock finishes the job if a setup was cut short; any setup, on every platform,
 also deletes older FHSE files left the same way (`wallet.fhse.<pid>-<n>.tmp`),
 which a removed key could still open. Copies outside the app's folder (a backup
-of it) are out of reach.
+of it) are out of reach. Files of an earlier version that an update moved the
+wallet from may open with the typed password alone too, so keys cannot be turned
+on until that move is settled, and turning them on deletes those files
+(`WalletManager.dropOldFilesForSecurityKeys`).
 
 **Wallets made before security keys are upgraded** at their first unlock after
-the update (`WalletManager`, "Security-key upgrade"), automatically: the
+the update (`WalletManager`, "Security-key upgrade"), automatically, or at the
+next launch when that unlock moves the wallet to new files: the
 wallet password becomes `k_p` for the wallet's seed, as a wallet created now
 gets, every file under it is re-encrypted, and `fhse_seed` is written. The
 seed is the app's stored copy (`master_seed`), or for a wallet older than that
@@ -170,7 +174,7 @@ How each part fits:
   (`WalletManager.applyViewOnlySetting`). A coin without it is skipped, never
   opened with its keys:
   - Monero, in LWS mode: the address and view key, to query the light-wallet
-    server. In node mode it opens wallet2's view-only background cache.
+    server. In node mode it opens the view-only background copy, by that copy's own key.
   - Bitcoin: the account xpub, from which the addresses are derived again. It
     spends nothing but reveals the account's whole history.
   - Ethereum and its ERC-20 tokens: the address, which is public anyway.

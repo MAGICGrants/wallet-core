@@ -54,7 +54,14 @@ enum SeedPurpose {
   metadata('Monero metadata secret'),
 
   /// The security-key (FHSE) seed `s_f`, behind the wallet password.
-  fhse('Monero FHSE seed');
+  fhse('Monero FHSE seed'),
+
+  /// The root of a BIP39 wallet's Monero files, under which what no scan can
+  /// find again (transaction keys, who was paid) is encrypted. The library that
+  /// keeps the files sees only the 25 words made from a BIP39 phrase, which are
+  /// the spend key, so the app derives the root and hands it over. A polyseed
+  /// has a root of its own there, and a 25-word seed can have none.
+  walletFiles('Monero wallet files secret');
 
   const SeedPurpose(this.domain);
 
@@ -85,7 +92,7 @@ enum SeedPurpose {
 ///
 /// **The domain strings and the SLIP-21 label are fixed.** The values here match
 /// the test vectors in `test/seed_secret_test.dart`; changing any of them would
-/// move that purpose's backups or security-key setups to a new key.
+/// move that purpose's backups, security-key setups or wallet files to a new key.
 class SeedSecret {
   SeedSecret._();
 

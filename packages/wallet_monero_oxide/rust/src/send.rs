@@ -347,6 +347,36 @@ async fn stored_ring(
   Ok(Some(output_with_decoys(output, &decoys_from(ring, output.global_index)?)?))
 }
 
+/// `output` as monero-oxide's own type, which its decoy selection takes. Made
+/// from the wallet's record each time: the library's encoding of it is private
+/// to the library, so none of it is kept in the wallet's files.
+///
+/// Its metadata (time lock, subaddress, payment ID, extra data) plays no part
+/// in spending it and is left empty.
+fn wallet_output(output: &OwnedOutput) -> Result<WalletOutput> {
+  let field = |hex: &str| -> Result<Zeroizing<[u8; 32]>> {
+    let mut part = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(hex, part.as_mut()).map_err(|_| Error::msg("corrupt output"))?;
+    Ok(part)
+  };
+  let mut bytes = Zeroizing::new(Vec::with_capacity(160));
+  bytes.extend_from_slice(field(&output.tx)?.as_ref());
+  bytes.extend_from_slice(&output.index_in_tx.to_le_bytes());
+  bytes.extend_from_slice(&output.global_index.to_le_bytes());
+  for hex in [&output.output_key, &*output.key_offset, &*output.mask] {
+    bytes.extend_from_slice(field(hex)?.as_ref());
+  }
+  bytes.extend_from_slice(&output.amount.to_le_bytes());
+  // No time lock, subaddress, payment ID or extra data.
+  bytes.extend_from_slice(&[0, 0, 0, 0]);
+  let mut left = bytes.as_slice();
+  let read = WalletOutput::read(&mut left).map_err(|e| Error::msg(e.to_string()))?;
+  if !left.is_empty() {
+    return Err(Error::msg("monero-oxide reads an output differently than this wallet writes one"));
+  }
+  Ok(read)
+}
+
 /// A ring of random points, for weighing a transaction before decoys exist.
 /// Only its size matters; the offsets are typical of today's chain so the
 /// varints weigh what real ones would.
@@ -544,16 +574,9 @@ pub async fn build(
               continue;
             }
           }
-          let hex_bytes = output
-            .wallet_output
-            .as_ref()
-            .ok_or_else(|| Error::msg("output was not found by a local scan"))?;
-          let bytes = Zeroizing::new(
-            hex::decode(hex_bytes.as_str()).map_err(|_| Error::msg("corrupt output"))?,
-          );
-          let wallet_output =
-            WalletOutput::read(&mut bytes.as_slice()).map_err(|e| Error::msg(e.to_string()))?;
-          let owd = OutputWithDecoys::new(&mut OsRng, daemon, RING_LEN, tip, wallet_output).await?;
+          let owd =
+            OutputWithDecoys::new(&mut OsRng, daemon, RING_LEN, tip, wallet_output(output)?)
+              .await?;
           let members = owd.decoys().positions();
           rings.insert(output.key_image.clone(), members.clone());
           new_rings.retain(|(ki, _)| *ki != output.key_image);
@@ -648,7 +671,8 @@ mod tests {
       key_offset: Zeroizing::new(hex::encode(offset.to_bytes())),
       mask: Zeroizing::new(hex::encode(mask.to_bytes())),
       key_image: hex::encode(image),
-      wallet_output: None,
+      kind: Default::default(),
+      time_lock: 0,
       spent: None,
       burnt: false,
       spend_candidates: vec![],

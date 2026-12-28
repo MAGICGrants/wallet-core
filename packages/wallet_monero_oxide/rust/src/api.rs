@@ -1,7 +1,7 @@
 //! The request dispatcher behind the C entry point.
 //!
 //! Requests are `{"method": ..., "params": {...}}` and answers `{"ok": value}`
-//! or `{"err": message}`. Methods mirror the `MoneroBackend` seam in
+//! or `{"err": message, "kind": word}` ([`ErrorKind::word`]). Methods mirror the `MoneroBackend` seam in
 //! wallet_monero one to one, so `MoneroWallet` runs unchanged on top; `seed.*`
 //! is wallet_domain's `MoneroSeedCodec`, which needs no wallet. Handles
 //! are plain integers: 1 and 2 for the light-wallet and node "managers"
@@ -14,7 +14,7 @@
 use std::{
   collections::HashMap,
   ffi::CString,
-  path::PathBuf,
+  path::{Path, PathBuf},
   sync::{
     atomic::{AtomicU64, Ordering},
     Arc, LazyLock, Mutex,
@@ -28,13 +28,16 @@ use monero_wallet::address::MoneroAddress;
 
 use crate::{
   error::{Error, ErrorKind, Result},
-  file, http,
+  file::Lock,
+  files::{self, Found},
+  http,
   keys::network_from,
+  migrate,
   secret::{self, Wiped},
   seed,
   send::BuiltTx,
   state::Mode,
-  wallet::{Wallet, WalletCell},
+  wallet::{NewWallet, Wallet, WalletCell},
 };
 
 const MANAGER_LWS: u64 = 1;
@@ -164,29 +167,31 @@ fn register(result: Result<Box<Wallet>>) -> Value {
   json!(id)
 }
 
-/// Open or create the wallet at `path` with `make`, which takes the file's
-/// lock ([`crate::file::Lock`]). Another process holding it is refused. A
+/// Open or create the wallet at `path` with `make`, which takes its lock
+/// ([`Lock`]). Another process holding it is refused. A
 /// wallet this process itself still has open at `path` is closed first, not
 /// saved, and `make` tried once more: on Android the app's isolate can be
 /// destroyed with its wallet open while the process lives on, and what it
 /// left would otherwise keep the app out of its own wallet until the process
 /// ended. `MoneroWallet` closes those it knows of the same way
 /// (`closeOrphanedMoneroWallets`); this covers the ones its list missed.
-fn holding(path: &std::path::Path, make: impl Fn() -> Result<Box<Wallet>>) -> Result<Box<Wallet>> {
+fn holding<T>(path: &Path, unattended: bool, make: impl Fn() -> Result<T>) -> Result<T> {
   match make() {
-    Err(e) if e.kind == ErrorKind::AlreadyOpen && close_open_at(path) => make(),
+    Err(e) if e.kind == ErrorKind::AlreadyOpen && close_open_at(path, unattended) => make(),
     result => result,
   }
 }
 
-/// Close, without saving, every wallet this process has open at `path`;
+/// Close, without saving, every wallet this process has open at `path`, the
+/// wallet itself or (`unattended`) its background copy opened on its own;
 /// whether there was one.
-fn close_open_at(path: &std::path::Path) -> bool {
+fn close_open_at(path: &Path, unattended: bool) -> bool {
   let open: Vec<(u64, Arc<WalletCell>)> =
     registry().wallets.iter().map(|(id, cell)| (*id, cell.clone())).collect();
   let mut closed = false;
   for (id, cell) in open {
-    if cell.with(|w| Ok(w.path == path)).unwrap_or(false) {
+    let same = |w: &mut Wallet| Ok(w.path == path && w.is_unattended_copy() == unattended);
+    if cell.with(same).unwrap_or(false) {
       closed |= close(id, false);
     }
   }
@@ -260,7 +265,7 @@ fn unknown_method(method: &str) -> Error {
   Error::msg(format!("unknown method {method}"))
 }
 
-/// A phrase as an answer: moved in, to be wiped with it.
+/// A phrase or a key as an answer: moved in, to be wiped with it.
 fn phrase(mut phrase: Zeroizing<String>) -> Value {
   Value::String(core::mem::take(&mut *phrase))
 }
@@ -275,6 +280,8 @@ fn seed_call(method: &str, params: &Value) -> Result<Value> {
       }
       Err(_) => Value::Null,
     }),
+    // For the app to ask before it changes anything on the disk.
+    "seed.is_legacy" => Ok(json!(seed::decode_legacy(p_str(params, "phrase")?, "").is_ok())),
     "seed.legacy_phrase" => {
       let mut spend = Zeroizing::new([0; 32]);
       hex::decode_to_slice(p_str(params, "spend_key")?, spend.as_mut_slice())
@@ -292,7 +299,13 @@ fn manager_call(method: &str, params: &Value) -> Result<Value> {
       "lws" => Ok(json!(MANAGER_LWS)),
       kind => Err(Error::msg(format!("unknown manager kind {kind}"))),
     },
-    "manager.wallet_exists" => Ok(json!(file::exists(&p_path(params)?))),
+    "manager.wallet_probe" => Ok(json!(match files::probe(&p_path(params)?)? {
+      Found::Nothing => "none",
+      Found::Current => "current",
+      Found::Legacy => "legacy",
+    })),
+    "manager.delete_wallet" => held(&p_path(params)?, files::delete),
+    "manager.set_aside" => held(&p_path(params)?, files::set_aside),
     // Errors belong to wallet handles (`wallet.error`); a manager has none.
     "manager.error" => Ok(json!("")),
     "manager.height" => {
@@ -308,11 +321,123 @@ fn manager_call(method: &str, params: &Value) -> Result<Value> {
   }
 }
 
+/// Do `work` to the files of the wallet at `path`, holding it: a wallet this
+/// process has open there is closed first, not saved, and one another process
+/// has open is refused.
+fn held(path: &Path, work: impl Fn(&Path) -> Result<()>) -> Result<Value> {
+  close_open_at(path, false);
+  close_open_at(path, true);
+  let _copy = Lock::acquire(&files::background_lock_path(path))?;
+  let _lock = Lock::acquire(&files::lock_path(path))?;
+  work(path).map(|()| Value::Null)
+}
+
+/// An amount as the Dart side reads them, or null.
+fn amount(value: Option<u64>) -> Value {
+  value.map_or(Value::Null, |n| json!(n.to_string()))
+}
+
+/// What `key` holds, read with `read`; `None` for null or nothing.
+fn optional<'a, T>(
+  params: &'a Value,
+  key: &str,
+  read: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<Option<T>> {
+  match params.get(key).filter(|value| !value.is_null()) {
+    Some(value) => read(value).map(Some).ok_or_else(|| invalid(key)),
+    None => Ok(None),
+  }
+}
+
+/// The list `key` holds; an empty one for null or nothing.
+fn rows<'a>(params: &'a Value, key: &str) -> Result<&'a [Value]> {
+  match params.get(key) {
+    None | Some(Value::Null) => Ok(&[]),
+    Some(Value::Array(items)) => Ok(items),
+    Some(_) => Err(invalid(key)),
+  }
+}
+
+/// `wallet.migrate`'s parameters.
+fn migration_request(params: &Value) -> Result<migrate::Request> {
+  let seed = match params.get("seed").filter(|seed| !seed.is_null()) {
+    None => None,
+    Some(seed) => Some(migrate::StoredSeed {
+      kind: match p_str(seed, "kind")? {
+        "polyseed" => migrate::StoredKind::Polyseed,
+        "legacy" => migrate::StoredKind::Legacy,
+        "bip39" => migrate::StoredKind::Bip39,
+        _ => return Err(invalid("kind")),
+      },
+      phrase: p_secret(seed, "phrase")?,
+      bip39_root: p_bytes32(seed, "bip39_root")?,
+      restore_height: optional(seed, "restore_height", json_u64)?,
+    }),
+  };
+  let known = params.get("known").ok_or_else(|| invalid("known"))?;
+  // The app's cache, written by any earlier version: an aid, of which a row or
+  // a figure that makes no sense is passed over rather than keep the wallet
+  // from moving.
+  let old_txs = rows(known, "old_txs")?.iter().filter_map(|row| {
+    let hash = row.get(0).and_then(Value::as_str)?;
+    // A pending one has no height, or a negative one.
+    Some((hash.to_owned(), row.get(1).and_then(json_u64).unwrap_or(0)))
+  });
+  let sends = rows(known, "sends")?.iter().filter_map(|send| {
+    let number = |key: &str| send.get(key).and_then(json_u64).unwrap_or(0);
+    let destinations = rows(send, "destinations").ok()?.iter().filter_map(|row| {
+      let address = row.get(0).and_then(Value::as_str)?;
+      Some((address.to_owned(), row.get(1).and_then(json_u64)?))
+    });
+    Some(migrate::KnownSend {
+      hash: p_str(send, "hash").ok()?.to_owned(),
+      tx_key: p_secret(send, "tx_key").unwrap_or_default(),
+      destinations: destinations.collect(),
+      fee: number("fee"),
+      timestamp: number("timestamp"),
+    })
+  });
+  Ok(migrate::Request {
+    path: p_path(params)?,
+    password: p_secret(params, "password")?,
+    network: p_i64(params, "network")?,
+    mode: mode_of(params)?,
+    seed,
+    known: migrate::Known {
+      restore_height: known.get("restore_height").and_then(json_u64),
+      highest_subaddress: known.get("highest_subaddress").and_then(json_u64),
+      old_total: known.get("old_total").and_then(json_u64),
+      old_txs: old_txs.collect(),
+      sends: sends.collect(),
+      app_version: p_str(known, "app_version")?.to_owned(),
+    },
+  })
+}
+
+fn new_wallet(params: &Value) -> Result<NewWallet> {
+  Ok(NewWallet {
+    path: p_path(params)?,
+    password: p_secret(params, "password")?,
+    network: network_from(p_i64(params, "network")?)?,
+    mode: mode_of(params)?,
+    replace: p_bool(params, "replace")?,
+  })
+}
+
+/// 32 bytes in hex, or `None` for null or nothing.
+fn p_bytes32(params: &Value, key: &str) -> Result<Option<Zeroizing<[u8; 32]>>> {
+  let Some(text) = params.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+  let mut out = Zeroizing::new([0u8; 32]);
+  hex::decode_to_slice(text.as_str().ok_or_else(|| invalid(key))?, out.as_mut())
+    .map_err(|_| invalid(key))?;
+  Ok(Some(out))
+}
+
 fn wallet_call(method: &str, name: &str, params: &Value) -> Result<Value> {
   match name {
     "open" => {
       let (path, mode) = (p_path(params)?, mode_of(params)?);
-      Ok(register(holding(&path, || {
+      Ok(register(holding(&path, false, || {
         Wallet::open(path.clone(), &p_secret(params, "password")?, p_i64(params, "network")?, mode)
       })))
     }
@@ -321,41 +446,53 @@ fn wallet_call(method: &str, name: &str, params: &Value) -> Result<Value> {
       &p_secret(params, "view_key")?,
       p_i64(params, "network")?,
     ))),
-    "restore_legacy" => {
-      let mode = mode_of(params)?;
+    "open_background" => {
       let path = p_path(params)?;
-      Ok(register(holding(&path, || {
-        Wallet::restore_legacy(
-          path.clone(),
-          &p_secret(params, "password")?,
-          &p_secret(params, "mnemonic")?,
-          &p_secret(params, "offset")?,
-          p_i64(params, "network")?,
-          mode,
-          p_u64(params, "restore_height")?,
-        )
+      Ok(register(holding(&path, true, || {
+        let key = p_secret(params, "key")?;
+        Wallet::open_background(path.clone(), &key, p_i64(params, "network")?)
       })))
     }
-    "restore_polyseed" => {
-      let mode = mode_of(params)?;
-      let path = p_path(params)?;
-      Ok(register(holding(&path, || {
-        let restore =
-          if p_bool(params, "new_wallet")? { None } else { Some(p_u64(params, "restore_height")?) };
-        Wallet::restore_polyseed(
-          path.clone(),
-          &p_secret(params, "password")?,
-          &p_secret(params, "mnemonic")?,
-          &p_secret(params, "offset")?,
-          p_i64(params, "network")?,
-          mode,
-          restore,
-        )
-      })))
-    }
+    "restore_legacy" => Ok(register(holding(&p_path(params)?, false, || {
+      Wallet::restore_legacy(
+        new_wallet(params)?,
+        &p_secret(params, "mnemonic")?,
+        &p_secret(params, "offset")?,
+        p_u64(params, "restore_height")?,
+        p_bytes32(params, "bip39_root")?,
+      )
+    }))),
+    "restore_polyseed" => Ok(register(holding(&p_path(params)?, false, || {
+      let restore =
+        if p_bool(params, "new_wallet")? { None } else { Some(p_u64(params, "restore_height")?) };
+      Wallet::restore_polyseed(
+        new_wallet(params)?,
+        &p_secret(params, "mnemonic")?,
+        &p_secret(params, "offset")?,
+        restore,
+      )
+    }))),
     "close" => Ok(json!(close(p_u64(params, "wallet")?, p_bool(params, "store")?))),
+    "migrate" => {
+      let request = migration_request(params)?;
+      close_open_at(&request.path, false);
+      close_open_at(&request.path, true);
+      let report = migrate::migrate(&request)?;
+      Ok(json!({
+        // Dart takes a report without it for a wallet that has not moved.
+        "done": true,
+        "old_total": amount(report.old_total),
+        "new_total": amount(report.new_total),
+        "matched": report.matched,
+        "scan_used": report.scan_used,
+        "not_sent": report.not_sent.to_string(),
+        "other_accounts": report.other_accounts.to_string(),
+        "unused_files": report.unused_files,
+      }))
+    }
     "setup_background_sync"
     | "background_sync_type"
+    | "background_key"
     | "is_background_wallet"
     | "start_background_sync"
     | "stop_background_sync" => background_call(method, name, params),
@@ -377,6 +514,30 @@ fn wallet_method(method: &str, name: &str, params: &Value) -> Result<Value> {
   let w = || wallet(params);
   match name {
     "error" => Ok(json!(w()?.error())),
+    "error_kind" => Ok(json!(w()?.error_kind())),
+    "migration" => w()?.with(|w| {
+      let Some(m) = &w.data.migration else { return Ok(Value::Null) };
+      Ok(json!({
+        "old_total": amount(m.old_total),
+        "matched": w.data.matches_old_total(),
+        "accepted": m.accepted,
+        "time": m.time,
+        "unused_files": m.unused_files,
+        "not_sent": w.data.not_sent().to_string(),
+        "other_accounts": m.other_accounts.to_string(),
+      }))
+    }),
+    "accept_migration" => {
+      let w = w()?;
+      w.track(w.with(|w| w.accept_migration())).map(|()| Value::Null)
+    }
+    "tidy_legacy" => {
+      let (version, at_once) = (p_str(params, "app_version")?, p_bool(params, "now")?);
+      w()?.with(|w| Ok(json!(w.tidy_legacy(version, crate::state::now(), at_once)?)))
+    }
+    "open_notes" => {
+      w()?.with(|w| Ok(json!(w.notes.iter().map(|note| note.word()).collect::<Vec<_>>())))
+    }
     "status" => Ok(json!(if w()?.error().is_empty() { 0 } else { 1 })),
     "init" => {
       let w = w()?;
@@ -390,7 +551,7 @@ fn wallet_method(method: &str, name: &str, params: &Value) -> Result<Value> {
     "connect" => {
       let w = w()?;
       let r = RUNTIME.block_on(w.connect());
-      Ok(json!(w.track(r).is_ok()))
+      Ok(json!(crate::wallet::up(&w.track(r))))
     }
     "connected" => w()?.with(|w| Ok(json!(if w.connected { 1 } else { 0 }))),
     "synchronized" => w()?.with(|w| Ok(json!(w.synchronized()))),
@@ -402,11 +563,12 @@ fn wallet_method(method: &str, name: &str, params: &Value) -> Result<Value> {
         "height": w.data.synced_height,
         "balance": w.data.balance().to_string(),
         "unlocked": w.unlocked_balance().to_string(),
+        "not_sent": w.data.not_sent().to_string(),
       }))
     }),
     "balance" => w()?.with(|w| Ok(json!(w.data.balance().to_string()))),
     "unlocked_balance" => w()?.with(|w| Ok(json!(w.unlocked_balance().to_string()))),
-    "refresh" => Ok(json!(RUNTIME.block_on(w()?.sync_once()).is_ok())),
+    "refresh" => Ok(json!(crate::wallet::up(&RUNTIME.block_on(w()?.sync_once())))),
     "start_refresh" => {
       w()?.start_refresh(&RUNTIME);
       Ok(json!(null))
@@ -421,7 +583,7 @@ fn wallet_method(method: &str, name: &str, params: &Value) -> Result<Value> {
     }
     "store" => {
       let w = w()?;
-      Ok(json!(w.track(w.with(|w| w.store())).is_ok()))
+      Ok(json!(w.track(w.checkpoint()).is_ok()))
     }
     "set_password" => {
       let (w, password) = (w()?, p_secret(params, "password")?);
@@ -504,11 +666,11 @@ fn background_call(method: &str, name: &str, params: &Value) -> Result<Value> {
       let kind = u8::try_from(p_u64(params, "type")?)
         .map_err(|_| Error::msg("invalid background sync type"))?;
       let wallet_password = p_secret(params, "wallet_password")?;
-      let cache_password = p_secret(params, "cache_password")?;
       let w = w()?;
-      let r = w.with(|w| w.setup_background_sync(kind, &wallet_password, &cache_password));
-      Ok(json!(w.track(r).is_ok()))
+      let key = w.track(w.with(|w| w.setup_background_sync(kind, &wallet_password)))?;
+      Ok(key.map_or(Value::Null, phrase))
     }
+    "background_key" => w()?.with(|w| Ok(w.background_key().map_or(Value::Null, phrase))),
     "background_sync_type" => w()?.with(|w| Ok(json!(w.background_sync_type()))),
     "is_background_wallet" => w()?.with(|w| Ok(json!(w.data.is_background))),
     "start_background_sync" => {
@@ -596,9 +758,13 @@ fn handles_secrets(method: &str) -> bool {
     method,
     "seed.new_polyseed"
       | "seed.decode_polyseed"
+      | "seed.is_legacy"
       | "seed.legacy_phrase"
       | "wallet.open"
+      | "wallet.open_background"
+      | "wallet.migrate"
       | "wallet.open_lws_view_only"
+      | "wallet.background_key"
       | "wallet.restore_legacy"
       | "wallet.restore_polyseed"
       | "wallet.set_password"
@@ -644,7 +810,10 @@ fn answer(result: Result<Value>) -> CString {
   let mut map = serde_json::Map::new();
   match result {
     Ok(value) => map.insert("ok".to_owned(), value),
-    Err(e) => map.insert("err".to_owned(), Value::String(e.message)),
+    Err(e) => {
+      map.insert("kind".to_owned(), json!(e.kind.word()));
+      map.insert("err".to_owned(), Value::String(e.message))
+    }
   };
   let answer = Wiped(Value::Object(map));
   // A `Value` always serializes; the JSON encoder escapes NUL, so the only
@@ -719,6 +888,11 @@ mod tests {
       .is_err_and(|e| e.message.starts_with("unknown method")));
   }
 
+  fn node_wallet(path: &Path) -> NewWallet {
+    use monero_wallet::address::Network;
+    crate::test_support::new_wallet(path, "pw", Network::Testnet, Mode::Node)
+  }
+
   fn call(method: &str, params: Value) -> Value {
     let answer: Value =
       serde_json::from_str(&handle(&json!({"method": method, "params": params}).to_string()))
@@ -738,7 +912,7 @@ mod tests {
       "wallet.restore_legacy",
       json!({
         "manager": manager, "mnemonic": phrase.as_str(), "offset": "", "restore_height": 1000,
-        "password": "pw", "path": path.to_str().unwrap(), "network": 1,
+        "password": "pw", "path": path.to_str().unwrap(), "network": 1, "replace": false,
       }),
     );
     assert_eq!(call("wallet.error", json!({"wallet": wallet})), json!(""));
@@ -756,6 +930,74 @@ mod tests {
     crate::test_support::remove_wallet(&path);
   }
 
+  /// The names the Dart backend reads out of `variable`, from its source.
+  fn dart_reads(variable: &str) -> Vec<&'static str> {
+    let source = include_str!("../../lib/src/oxide_monero_backend.dart");
+    let start = format!("{variable}['");
+    source
+      .match_indices(&start)
+      .map(|(at, _)| source[at + start.len()..].split_once("']").unwrap().0)
+      .collect()
+  }
+
+  /// An earlier version's wallet moved over the way the Dart side asks. Dart
+  /// takes a report that lacks a word for a wallet that has not moved, so all
+  /// it reads must be there.
+  #[test]
+  fn a_wallet_moves_over_as_the_dart_side_asks() {
+    use crate::legacy::tests::{wallet2_wallet, PASSWORD};
+    let path = crate::test_support::temp_path("oxide-api-test");
+    let (old, keys_file, cache_file) = wallet2_wallet(2);
+    std::fs::write(crate::file::beside(&path, "_node.keys"), keys_file.file(&old)).unwrap();
+    std::fs::write(crate::file::beside(&path, "_node"), cache_file.file(&old)).unwrap();
+    let path_text = path.to_str().unwrap();
+    let probe = || call("manager.wallet_probe", json!({"path": path_text}));
+    assert_eq!(probe(), json!("legacy"));
+
+    let manager = call("manager.get", json!({"kind": "node"}));
+    let request = |password: &str| {
+      json!({
+        "manager": manager, "path": path_text, "password": password, "network": 0, "seed": null,
+        "known": {
+          "restore_height": 5, "highest_subaddress": null, "old_total": "7",
+          "old_txs": [["ab".repeat(32), 9], ["cd".repeat(32), null]],
+          "sends": [{
+            "hash": "cd".repeat(32), "tx_key": "", "destinations": [["4", "3"]], "fee": "1",
+            "timestamp": 1_700_000_000,
+          }],
+          "app_version": "2.4.0",
+        },
+      })
+    };
+    let wrong = json!({"method": "wallet.migrate", "params": request("not it")});
+    let wrong: Value = serde_json::from_str(&handle(&wrong.to_string())).unwrap();
+    assert_eq!(wrong["kind"], json!("legacy_unreadable"));
+    assert_eq!(probe(), json!("legacy"));
+
+    let report = call("wallet.migrate", request(PASSWORD));
+    let words = dart_reads("report");
+    assert!(words.len() >= 8, "{words:?}");
+    for word in words.iter().filter(|word| !matches!(**word, "kind" | "error")) {
+      assert!(report.get(word).is_some(), "{word}: {report}");
+    }
+    assert_eq!(report["done"], json!(true));
+    assert_eq!(probe(), json!("current"));
+
+    let wallet = call(
+      "wallet.open",
+      json!({"manager": manager, "password": PASSWORD, "path": path_text, "network": 0}),
+    );
+    assert_eq!(call("wallet.error_kind", json!({"wallet": wallet})), json!(""));
+    let state = call("wallet.migration", json!({"wallet": wallet}));
+    let words = dart_reads("state");
+    assert!(words.len() >= 7, "{words:?}");
+    for word in words {
+      assert!(state.get(word).is_some(), "{word}: {state}");
+    }
+    call("wallet.close", json!({"wallet": wallet, "store": false}));
+    crate::test_support::remove_wallet(&path);
+  }
+
   /// A transaction whose build ends after its wallet closed is not kept: it
   /// is signed and holds its key, and the close has already dropped the
   /// wallet's transactions. It used to be filed anyway and kept until exit.
@@ -765,8 +1007,7 @@ mod tests {
     let keys = crate::test_support::random_keys(monero_wallet::address::Network::Testnet);
     let path = crate::test_support::temp_path("oxide-api-test");
     let w =
-      Wallet::create(path.clone(), "pw", keys, Mode::Node, crate::state::SeedRecord::None, Some(1))
-        .unwrap();
+      Wallet::create(node_wallet(&path), keys, crate::state::SeedRecord::None, Some(1)).unwrap();
     let cell = WalletCell::new(Ok(w));
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     registry().wallets.insert(id, cell.clone());
@@ -819,8 +1060,7 @@ mod tests {
     };
     let keys = crate::test_support::random_keys(monero_wallet::address::Network::Testnet);
     drop(
-      Wallet::create(path.clone(), "pw", keys, Mode::Node, crate::state::SeedRecord::None, Some(1))
-        .unwrap(),
+      Wallet::create(node_wallet(&path), keys, crate::state::SeedRecord::None, Some(1)).unwrap(),
     );
     let left_open = open();
     assert_eq!(call("wallet.error", json!({"wallet": left_open})), json!(""));

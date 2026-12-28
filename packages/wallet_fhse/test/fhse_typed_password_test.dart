@@ -115,6 +115,28 @@ void main() {
     next.dispose();
   }, skip: skip);
 
+  test("keys stay off while an earlier version's files are not settled", () async {
+    final (onboarded, walletPassword) = await onboard(newSeed());
+    onboarded.dispose();
+    final manager = _OldFiles();
+    expect(await manager.unlockWithTypedPassword(typed), isTrue);
+
+    final setup = await FhseVault.beginSetup(walletPassword: walletPassword);
+    await setup.addKey(authenticator: FakeSecurityKey(), verification: pin, name: 'Key');
+    await expectLater(
+      FhseWalletGuard.engage(setup, manager),
+      throwsA(isA<OldWalletFilesException>()),
+    );
+    expect(await FhseVault.isEngaged(), isFalse);
+    expect(wrapFile().existsSync(), isTrue, reason: 'nothing changed');
+
+    manager.settled = true;
+    await FhseWalletGuard.engage(setup, manager);
+    expect(await FhseVault.isEngaged(), isTrue);
+    expect(wrapFile().existsSync(), isFalse);
+    manager.dispose();
+  }, skip: skip);
+
   test('a key alone does not open the FHSE file without the typed password', () async {
     final (manager, walletPassword) = await onboard(newSeed());
     final key = FakeSecurityKey();
@@ -283,4 +305,15 @@ void main() {
       last.dispose();
     }, skip: skip);
   });
+}
+
+/// A manager whose wallet may still need an earlier version's files, which the
+/// typed password may open by itself.
+class _OldFiles extends WalletManager {
+  _OldFiles() : super(coins: () => []);
+
+  bool settled = false;
+
+  @override
+  Future<bool> dropOldFilesForSecurityKeys() async => settled;
 }

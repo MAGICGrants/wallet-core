@@ -44,7 +44,7 @@ void main() {
 
   Future<void> open(String type, String address) async {
     wallet.setConnection(address: address, proxyPort: '', useTor: false, connectionType: type);
-    backend.existingWalletPaths.add(await wallet.walletPathForType(type));
+    backend.existingWalletPaths.add(await wallet.resolveWalletPath());
     await wallet.openExisting(password: 'pw');
     backend.calls.clear();
   }

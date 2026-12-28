@@ -3,31 +3,31 @@
 use monero_wallet::address::Network;
 
 use super::*;
-use crate::test_support::{random_keys, temp_path};
+use crate::test_support::{new_wallet, random_keys, remove_wallet as remove, temp_path};
 
 /// A node-mode wallet saved at a fresh path, with background sync set up.
 fn wallet_with_background_copy(password: &str) -> (Box<Wallet>, PathBuf) {
   let path = temp_path("oxide-wallet-test");
   let keys = random_keys(Network::Testnet);
-  let mut w =
-    Wallet::create(path.clone(), password, keys, Mode::Node, SeedRecord::None, Some(1000)).unwrap();
-  w.setup_background_sync(2, password, "cache password").unwrap();
+  let mut w = Wallet::create(
+    new_wallet(&path, password, Network::Testnet, Mode::Node),
+    keys,
+    SeedRecord::None,
+    Some(1000),
+  )
+  .unwrap();
+  w.setup_background_sync(2, password).unwrap();
   (w, path)
-}
-
-fn remove(path: &std::path::Path) {
-  crate::test_support::remove_wallet(path);
-  crate::test_support::remove_wallet(&background::copy_path(path));
 }
 
 #[test]
 fn a_wrong_password_keeps_the_wallet_in_background_mode() {
   let (mut w, path) = wallet_with_background_copy("wallet password");
   w.start_background_mode().unwrap();
-  assert!(w.background_mode && !w.keys.has_spend() && w.file_key.is_none());
+  assert!(w.background_mode && !w.keys.has_spend() && w.files.is_none());
 
   let refused = w.stop_background_mode("not the password");
-  let still_background = w.background_mode && !w.keys.has_spend() && w.file_key.is_none();
+  let still_background = w.background_mode && !w.keys.has_spend() && w.files.is_none();
   let resumed = w.stop_background_mode("wallet password");
   let spends = w.keys.has_spend();
   remove(&path);
@@ -42,12 +42,18 @@ fn a_wrong_password_keeps_the_wallet_in_background_mode() {
 fn closing_drops_the_wallet_whatever_still_holds_the_cell() {
   let path = temp_path("oxide-wallet-test");
   let keys = random_keys(Network::Testnet);
-  let w = Wallet::create(path.clone(), "pw", keys, Mode::Node, SeedRecord::None, None).unwrap();
+  let w = Wallet::create(
+    new_wallet(&path, "pw", Network::Testnet, Mode::Node),
+    keys,
+    SeedRecord::None,
+    None,
+  )
+  .unwrap();
   let cell = WalletCell::new(Ok(w));
   // As a built transaction holds it.
   let held = cell.clone();
   cell.close();
-  crate::test_support::remove_wallet(&path);
+  remove(&path);
   let error = held.with(|w| Ok(w.keys.has_spend())).unwrap_err().message;
   assert_eq!(error, "wallet is not open");
 }
@@ -55,30 +61,25 @@ fn closing_drops_the_wallet_whatever_still_holds_the_cell() {
 #[test]
 fn turning_background_sync_off_removes_the_copy_and_any_unfinished_save() {
   let (mut w, path) = wallet_with_background_copy("wallet password");
-  let copy = background::copy_path(&path);
+  let copy = files::background_path(&path);
   // A save of the copy cut short, by an unattended run that had it open and
   // by the main wallet beside it: each writes through a file of its own.
-  let mut unfinished = copy.clone().into_os_string();
-  unfinished.push(".oxide-tmp");
-  std::fs::write(&unfinished, b"cut short").unwrap();
-  let mut unfinished_main = copy.clone().into_os_string();
-  unfinished_main.push(".oxide-tmp-main");
-  std::fs::write(&unfinished_main, b"cut short").unwrap();
+  let unfinished = [".tmp", ".tmp-main"].map(|temp| crate::file::beside(&copy, temp));
+  for path in &unfinished {
+    std::fs::write(path, b"cut short").unwrap();
+  }
   assert!(copy.exists());
 
-  let result = w.setup_background_sync(0, "wallet password", "");
-  let (copy_left, unfinished_left) = (
-    copy.exists(),
-    PathBuf::from(&unfinished).exists() || PathBuf::from(&unfinished_main).exists(),
-  );
-  // Closed first: an open wallet holds its file.
+  let result = w.setup_background_sync(0, "wallet password");
+  let left = copy.exists() || unfinished.iter().any(|path| path.exists());
+  // Closed first: an open wallet holds its files.
   drop(w);
   let reopened = Wallet::open(path.clone(), "wallet password", 1, Mode::Node)
-    .map(|w| (w.background_sync_type(), w.background_key.is_none()));
+    .map(|w| (w.background_sync_type(), w.background_key().is_none()));
   remove(&path);
 
-  result.unwrap();
-  assert!(!copy_left && !unfinished_left);
+  assert!(result.unwrap().is_none());
+  assert!(!left);
   assert_eq!(reopened.unwrap(), (0, true));
 }
 
@@ -86,8 +87,14 @@ fn turning_background_sync_off_removes_the_copy_and_any_unfinished_save() {
 fn subaddresses_are_handed_out_up_to_the_limit() {
   let path = temp_path("oxide-wallet-test");
   let keys = random_keys(Network::Testnet);
-  let mut w = Wallet::create(path.clone(), "pw", keys, Mode::Node, SeedRecord::None, None).unwrap();
-  crate::test_support::remove_wallet(&path);
+  let mut w = Wallet::create(
+    new_wallet(&path, "pw", Network::Testnet, Mode::Node),
+    keys,
+    SeedRecord::None,
+    None,
+  )
+  .unwrap();
+  remove(&path);
   assert!(w.address(0, MAX_SUBADDRESS).is_ok());
   assert!(w.address(0, MAX_SUBADDRESS + 1).is_err());
   assert_eq!(w.data.max_subaddress, MAX_SUBADDRESS);
@@ -100,8 +107,13 @@ fn subaddresses_are_handed_out_up_to_the_limit() {
 fn a_wallet_file_is_held_while_it_is_open() {
   let path = temp_path("oxide-wallet-test");
   let keys = random_keys(Network::Testnet);
-  let first =
-    Wallet::create(path.clone(), "pw", keys, Mode::Node, SeedRecord::None, Some(1)).unwrap();
+  let first = Wallet::create(
+    new_wallet(&path, "pw", Network::Testnet, Mode::Node),
+    keys,
+    SeedRecord::None,
+    Some(1),
+  )
+  .unwrap();
   let Err(refused) = Wallet::open(path.clone(), "pw", 1, Mode::Node) else {
     panic!("opened a wallet file that is held")
   };
@@ -116,11 +128,7 @@ fn a_wallet_file_is_held_while_it_is_open() {
 
   for e in [&refused, &refused_wrong] {
     assert_eq!(e.kind, ErrorKind::AlreadyOpen);
-    assert!(e.message.starts_with(file::ALREADY_OPEN), "{}", e.message);
-    // What MoneroWallet takes for an unreadable file, and then deletes.
-    for word in ["decrypt", "msgpack", "schema", "unable to open wallet file", "corrupt"] {
-      assert!(!e.message.to_lowercase().contains(word), "{}", e.message);
-    }
+    assert!(e.message.starts_with(crate::file::ALREADY_OPEN), "{}", e.message);
   }
   reopened.unwrap();
 }
@@ -132,12 +140,13 @@ fn a_wallet_file_is_held_while_it_is_open() {
 /// a file that opened under no key was renamed into place.
 #[test]
 fn the_background_copys_two_writers_never_mix_their_saves() {
-  let (main, path) = wallet_with_background_copy("wallet password");
-  let copy_path = background::copy_path(&path);
-  // Held separately from the main wallet's file, as wallet2's are.
-  let unattended = Wallet::open(copy_path.clone(), "cache password", 1, Mode::Node).unwrap();
+  let (mut main, path) = wallet_with_background_copy("wallet password");
+  let key = main.background_key().unwrap();
+  // Held separately from the main wallet, as wallet2's are.
+  let mut unattended = Wallet::open_background(path.clone(), &key, 1).unwrap();
   assert!(unattended.data.is_background && !unattended.keys.has_spend());
-  let key = main.background_key.as_ref().unwrap();
+  let mut secret = [0; 32];
+  hex::decode_to_slice(key.as_str(), &mut secret).unwrap();
 
   let unreadable = std::sync::atomic::AtomicUsize::new(0);
   let failed = std::sync::atomic::AtomicUsize::new(0);
@@ -145,13 +154,15 @@ fn the_background_copys_two_writers_never_mix_their_saves() {
     n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
   };
   std::thread::scope(|s| {
-    for writer in [&main, &unattended] {
+    for writer in [&mut main, &mut unattended] {
       s.spawn(|| {
-        for _ in 0..150 {
+        for i in 0..100 {
+          // Something to save each time.
+          writer.data.max_subaddress = i;
           if writer.store().is_err() {
             count(&failed);
           }
-          if file::read_with_key(&copy_path, key).is_err() {
+          if files::open_background(&path, &secret).is_err() {
             count(&unreadable);
           }
         }

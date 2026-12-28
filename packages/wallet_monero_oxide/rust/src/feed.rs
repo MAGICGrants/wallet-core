@@ -70,7 +70,7 @@ use crate::{
   http::{FeedSocket, Http},
   keys::AccountKeys,
   lws_sync::{hex32, open_output, MAX_BLOCK_NUMBER},
-  state::{count_outputs, worth_by_key, ChainTx, OwnedOutput, SpentBy, WalletData},
+  state::{count_outputs, worth_by_key, ChainTx, OutputKind, OwnedOutput, SpentBy, WalletData},
   wallet::{Session, Wallet, WalletCell},
 };
 
@@ -117,11 +117,13 @@ fn notice_error(notice: Notice) -> Error {
 struct Received {
   index: u64,
   amount: u64,
-  /// `None` while in the pool.
+  /// `None` while in the pool; of no use (0) for a version 1 output.
   global_index: Option<u64>,
+  old: bool,
   meta: AddressMeta,
   key: [u8; 32],
   key_offset: Zeroizing<String>,
+  /// Empty for a version 1 output, which has no commitment.
   mask: Zeroizing<String>,
   /// `None` in a view-only wallet, which has no spend key to compute it.
   key_image: Option<[u8; 32]>,
@@ -161,23 +163,32 @@ fn mask(rct: Option<&str>, coinbase: bool) -> Result<DScalar> {
 }
 
 fn check(keys: &AccountKeys, out: &FeedReceive, coinbase: bool) -> Result<Received> {
-  let global_index = match out.id {
-    None => None,
-    Some(OutputId::Legacy { amount: 0, index }) | Some(OutputId::Unified(index)) => Some(index),
-    Some(OutputId::Legacy { .. }) => return Err(Error::msg("not a RingCT output")),
+  // One that counts among the outputs of its amount is a version 1 output:
+  // its amount is in the open, and it has no commitment.
+  let (global_index, old) = match out.id {
+    None => (None, false),
+    Some(OutputId::Legacy { amount: 0, index }) | Some(OutputId::Unified(index)) => {
+      (Some(index), false)
+    }
+    Some(OutputId::Legacy { .. }) => (Some(0), true),
   };
   let meta = out.recipient.unwrap_or_default();
   let (_, offset, key, key_image) =
     open_output(keys, &out.tx_pub_key, out.index, meta, Some(&out.public_key))?;
-  let mask = mask(out.rct.as_deref(), coinbase)?;
+  let mask = if old {
+    Zeroizing::default()
+  } else {
+    Zeroizing::new(hex::encode(mask(out.rct.as_deref(), coinbase)?.to_bytes()))
+  };
   Ok(Received {
     index: out.index,
     amount: out.amount,
     global_index,
+    old,
     meta,
     key,
     key_offset: Zeroizing::new(hex::encode(offset.to_bytes())),
-    mask: Zeroizing::new(hex::encode(mask.to_bytes())),
+    mask,
     key_image,
   })
 }
@@ -285,13 +296,17 @@ impl View {
     self.merge(keys, tx);
   }
 
+  /// Whether the history starts after the wallet does.
+  fn starts_late(&self, data: &WalletData) -> bool {
+    data.restore_height.is_some_and(|restore| restore < self.start_height)
+  }
+
   /// Whether something only a fresh `tx_sync` settles is due ([module
   /// docs](self)).
   fn wants_resync(&self, data: &WalletData, now: u64) -> bool {
     self.txs.values().any(|t| {
       t.pool_since.is_some_and(|since| self.chain >= since.saturating_add(STALE_POOL_BLOCKS))
-    }) || data.restore_height.is_some_and(|restore| restore < self.start_height)
-      || data.sends_due_to_settle(now, self.chain.saturating_add(1))
+    }) || data.sends_due_to_settle(now, self.chain.saturating_add(1))
   }
 }
 
@@ -309,8 +324,8 @@ pub(crate) fn unlock_height(height: u64, coinbase: bool, unlock_time: u64) -> u6
 /// `tx_sync`), so a send it does not list may be given up on.
 fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
   let view_only = !wallet.keys.has_spend();
-  // As in node mode and `lws_sync.rs`: an additional timelock hides an output,
-  // except a miner transaction's usual one.
+  // As in node mode and `lws_sync.rs`: an additional timelock, but for a miner
+  // transaction's usual one, makes an output one that is not sent.
   let timelocked = |tx: &ViewTx| !tx.coinbase && tx.unlock_time != 0;
   let chain_height = view.chain.saturating_add(1);
 
@@ -318,7 +333,7 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
   let mut mined: Vec<(&String, &ViewTx, &Received, u64)> = view
     .txs
     .iter()
-    .filter(|(_, tx)| tx.height.is_some() && !timelocked(tx))
+    .filter(|(_, tx)| tx.height.is_some())
     .flat_map(|(hash, tx)| {
       tx.receives.values().filter_map(move |r| r.global_index.map(|g| (hash, tx, r, g)))
     })
@@ -370,7 +385,12 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
       key_offset: r.key_offset.clone(),
       mask: r.mask.clone(),
       key_image: r.key_image.map(hex::encode).unwrap_or_default(),
-      wallet_output: None,
+      kind: match (r.old, timelocked(tx)) {
+        (true, _) => OutputKind::Old,
+        (false, true) => OutputKind::TimeLocked,
+        (false, false) => OutputKind::RingCt,
+      },
+      time_lock: if timelocked(tx) { tx.unlock_time } else { 0 },
       spent: r
         .key_image
         .and_then(|image| spent_by.get(&image))
@@ -385,6 +405,9 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
   let mut received: BTreeMap<&str, (u64, BTreeSet<u32>, u32)> = BTreeMap::new();
   let mut spent_by_tx: BTreeMap<&str, u64> = BTreeMap::new();
   for (i, (output, (hash, _, r, _))) in outputs.iter().zip(&mined).enumerate() {
+    if !output.kind.is_sendable() {
+      continue;
+    }
     let credit = credits.get(&i).copied().unwrap_or(r.amount);
     if credit > 0 || !output.burnt {
       let entry = received.entry(hash.as_str()).or_insert((0, BTreeSet::new(), r.meta.maj_i));
@@ -476,23 +499,28 @@ pub struct Feed {
   view: View,
   generation: u64,
   task: Option<Task>,
+  /// The history is the server's from a later start than the wallet's, and
+  /// the rescan asked for waits for its operator.
+  pub awaiting_rescan: bool,
 }
 
 impl Feed {
-  /// Open and reading, with nothing due that only a fresh history settles.
+  /// Open and reading, with nothing due that only a fresh history settles. One
+  /// that starts late does, but not before its rescan is approved.
   pub fn is_current(&self, data: &WalletData) -> bool {
     self.task.as_ref().is_some_and(|t| !t.0.is_finished())
+      && (self.awaiting_rescan || !self.view.starts_late(data))
       && !self.view.wants_resync(data, crate::state::now())
   }
 }
 
-/// What a fresh connection found before it starts streaming.
+/// What a fresh connection found. Either way the history is applied, and the
+/// stream goes on in the background.
 pub enum Opened {
-  /// The history is applied, and the stream goes on in the background.
-  Streaming,
+  Whole,
   /// The account starts after the restore height: ask for a rescan, then
   /// open again.
-  NeedsRescan,
+  StartsLate,
 }
 
 /// Open the feed, apply the history, and keep reading in the background
@@ -504,11 +532,7 @@ pub enum Opened {
 /// whose opening a pause or a change of server or proxy overtook is not kept
 /// (`cell` refuses it): it would be the old server's, over the old route, and
 /// every later refresh would find it open and ask the new server for nothing.
-pub async fn start(
-  cell: &Session<'_>,
-  api: &monero_patina::Client<Http>,
-  rescan_asked: bool,
-) -> Result<Opened> {
+pub async fn start(cell: &Session<'_>, api: &monero_patina::Client<Http>) -> Result<Opened> {
   let (address, view_key, restore) = cell.with(|w| {
     w.lws_feed = None;
     Ok((
@@ -519,19 +543,17 @@ pub async fn start(
   })?;
   let (stream, sync) = open(api, &address, &view_key).await?;
   let start_height = sync.start_height.unwrap_or(0);
-  // A restore from before the account's start on this server needs a rescan
-  // request, once per connection: the server may still answer with its old
-  // start, and the next refresh asks again.
-  if !rescan_asked && restore.is_some_and(|restore| restore < start_height) {
-    stream.close().await;
-    return Ok(Opened::NeedsRescan);
-  }
+  let opened = if restore.is_some_and(|restore| restore < start_height) {
+    Opened::StartsLate
+  } else {
+    Opened::Whole
+  };
   let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
   cell.with(|w| {
     let view = View::from_sync(&w.keys, sync);
     derive(w, &view, true);
     w.lws_fees = None;
-    w.lws_feed = Some(Feed { view, generation, task: None });
+    w.lws_feed = Some(Feed { view, generation, task: None, awaiting_rescan: false });
     Ok(())
   })?;
   let mut task = Some(tokio::spawn(run(cell.weak(), stream, generation)));
@@ -544,7 +566,7 @@ pub async fn start(
     Ok(())
   });
   match task {
-    None => Ok(Opened::Streaming),
+    None => Ok(opened),
     // Dropped meanwhile (a pause, another server, the wallet closed): so is
     // the stream.
     Some(task) => {

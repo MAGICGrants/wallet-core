@@ -21,16 +21,21 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use monero_patina::Submitted;
-use monero_wallet::{address::MoneroAddress, interface::prelude::*, send::Change};
+use monero_wallet::{
+  address::{MoneroAddress, Network},
+  interface::prelude::*,
+  send::Change,
+};
 
 use crate::{
   background,
   error::{Error, ErrorKind, Result},
-  file::{self, FileKey},
+  file::{Key, Lock},
+  files::{self, Files, Note, Save},
   http::Http,
   keys::{network_from, network_to, AccountKeys},
   lws_sync::{self, LwsClient},
-  secret, seed,
+  seed,
   node::{self, Daemon},
   send::{self, BuildInput, BuiltTx, Source},
   state::{Mode, SeedRecord, SentTx, WalletData, MAX_SUBADDRESS},
@@ -43,15 +48,20 @@ pub enum Connection {
 }
 
 pub struct Wallet {
+  /// The app's directory and name for the wallet, which its files' names are
+  /// made from ([`files`]).
   pub path: PathBuf,
   pub keys: AccountKeys,
   pub data: WalletData,
-  /// The key this wallet's own file is sealed with. `None` while the main
-  /// wallet is in background mode: the cache key leaves memory with the
-  /// spend key, as in wallet2.
-  pub file_key: Option<FileKey>,
-  /// The main wallet's key for its background copy, when set up.
-  pub background_key: Option<FileKey>,
+  /// The main wallet's files. `None` while it is in background mode: their
+  /// keys leave memory with the spend key, as in wallet2. `None` too for a
+  /// background copy opened on its own.
+  pub files: Option<Files>,
+  /// The background copy's key, where that is all there is: in background
+  /// mode, and for the copy opened on its own.
+  pub copy_key: Option<Key>,
+  /// What opening it had to say about its files.
+  pub notes: Vec<Note>,
   /// The main wallet, in background mode: `data` and `keys` are the view-only
   /// copy, and saves go to the copy's file.
   pub background_mode: bool,
@@ -67,6 +77,9 @@ pub struct Wallet {
   pub endpoint: Option<(String, String, bool)>,
   pub conn: Option<Connection>,
   pub connected: bool,
+  /// Refreshing was paused and nothing synced since: the app is about to be
+  /// left alone, or to close the wallet.
+  pub paused: bool,
   /// Node mode: what the pool holds for this wallet, kept in memory only.
   pub pool: node::PoolView,
   /// Node mode: the scanner, with the wallet's subaddresses registered, kept
@@ -79,9 +92,9 @@ pub struct Wallet {
   /// Boxed, so that a `None` has no unused bytes to bring along
   /// ([`Self::assemble`]), and handing it to a scan moves only a pointer.
   pub scanner: Option<Box<node::SubaddressScanner>>,
-  /// This wallet's hold on its file, so that no other copy of the app opens
+  /// This wallet's hold on its files, so that no other copy of the app opens
   /// it meanwhile; released when the wallet is dropped.
-  pub _lock: file::Lock,
+  pub _lock: Lock,
   /// Counts the times what was being asked of the network stopped being
   /// wanted: the server, proxy or CA bundle changed, or refreshing was paused.
   /// Work begun under an earlier count is dropped and leaves nothing behind
@@ -93,6 +106,24 @@ pub struct Wallet {
   /// mode ends ([`Self::stop_background_mode`]). Memory only: never written to
   /// the background copy.
   pub for_main: ForMain,
+}
+
+/// How long the files of an earlier app are kept after they were taken over.
+const LEGACY_KEPT_SECS: u64 = 30 * 24 * 60 * 60;
+
+fn no_files() -> Error {
+  Error::msg("the wallet is locked")
+}
+
+/// Where and how to make a wallet.
+pub struct NewWallet {
+  pub path: PathBuf,
+  pub password: Zeroizing<String>,
+  pub network: Network,
+  pub mode: Mode,
+  /// Replace the wallet that is there: only when the user typed a phrase to
+  /// do that.
+  pub replace: bool,
 }
 
 /// Put a send's transaction key into the history entry just added for it.
@@ -120,37 +151,37 @@ impl Wallet {
   }
 
   /// Restore from a 25-word seed, keeping its language for [`Self::legacy_seed`].
+  /// With `bip39_root`, the words are ones the app made of a BIP39 phrase, and
+  /// that is what it derived for the files ([`SeedRecord::Bip39`]).
   pub fn restore_legacy(
-    path: PathBuf,
-    password: &str,
+    new: NewWallet,
     mnemonic: &str,
     offset: &str,
-    network: i64,
-    mode: Mode,
     restore_height: u64,
+    bip39_root: Option<Zeroizing<[u8; 32]>>,
   ) -> Result<Box<Self>> {
     let (spend, language) = seed::decode_legacy(mnemonic, offset)?;
-    let keys = AccountKeys::from_spend_bytes(spend, network_from(network)?)?;
-    let seed = SeedRecord::Legacy { language: seed::legacy_language_name(language).to_owned() };
-    Self::create(path, password, keys, mode, seed, Some(restore_height))
+    let keys = AccountKeys::from_spend_bytes(spend, new.network)?;
+    let seed = match bip39_root {
+      Some(root) => SeedRecord::Bip39 { root },
+      None => SeedRecord::Legacy { language: seed::legacy_language_name(language).to_owned() },
+    };
+    Self::create(new, keys, seed, Some(restore_height))
   }
 
   /// Restore from (or, with `restore_height` `None`, create from) a Polyseed.
   /// A new wallet has no history before it was made: node mode's first sync
   /// starts where the chain was then ([`node::new_wallet_start`]).
   pub fn restore_polyseed(
-    path: PathBuf,
-    password: &str,
+    new: NewWallet,
     mnemonic: &str,
     offset: &str,
-    network: i64,
-    mode: Mode,
     restore_height: Option<u64>,
   ) -> Result<Box<Self>> {
     let decoded = seed::decode_polyseed(mnemonic, offset)?;
-    let keys = AccountKeys::from_spend_bytes(decoded.key(), network_from(network)?)?;
+    let keys = AccountKeys::from_spend_bytes(decoded.key(), new.network)?;
     let seed = SeedRecord::Polyseed { phrase: seed::polyseed_phrase(&decoded) };
-    Self::create(path, password, keys, mode, seed, restore_height)
+    Self::create(new, keys, seed, restore_height)
   }
 
   /// wallet2's `get_seed`: the 25-word phrase, in the language the wallet was
@@ -197,17 +228,15 @@ impl Wallet {
   pub fn take_scanner(&mut self) -> Result<Box<node::SubaddressScanner>> {
     match self.scanner.take() {
       Some(scanner) => Ok(scanner),
-      None => Ok(Box::new(node::SubaddressScanner::new(self.keys.view_pair()?))),
+      None => Ok(Box::new(node::SubaddressScanner::new(&self.keys)?)),
     }
   }
 
-  /// Seal the wallet file under a new password, and save.
+  /// Seal the keys file under a new password. The other files are not sealed
+  /// with it.
   pub fn set_password(&mut self, password: &str) -> Result<()> {
-    if self.background_mode {
-      return Err(Error::msg("the wallet is in background mode"));
-    }
-    self.file_key = Some(FileKey::new(password)?);
-    self.store()
+    let files = self.files.as_ref().ok_or_else(no_files)?;
+    files.set_password(&self.data, &self.keys.public_spend_hex(), password)
   }
 
   /// Trust only `pem`'s certificates from the next connection on. The same
@@ -257,36 +286,44 @@ impl Wallet {
     *self.network.borrow()
   }
 
-  /// Save. The main wallet also refreshes its background copy, as every
-  /// wallet2 store does with background sync set up; in background mode only
-  /// the copy is written. The plaintext holds the spend key and the seed: it
-  /// is written at its exact size, so no partial copy is left behind
-  /// ([`secret::to_json`]), and wiped once sealed.
-  pub fn store(&self) -> Result<()> {
+  /// Save what changed ([`Files::save`]), the background copy with it when
+  /// that is set up. In background mode only the copy is written.
+  pub fn store(&mut self) -> Result<()> {
+    self.save(Save::Everything)
+  }
+
+  /// [`Self::store`], leaving a scan that only got further for later: for the
+  /// app's timers, which would otherwise write it with every block.
+  pub fn store_routine(&mut self) -> Result<()> {
+    self.save(if self.synchronized() { Save::Routine } else { Save::Behind })
+  }
+
+  fn save(&mut self, how: Save) -> Result<()> {
     // A memory-only view-only session ([`Self::lws_view_only`]) has no file.
     if self.is_memory_only() {
       return Ok(());
     }
-    if self.background_mode {
-      let key = self.background_key.as_ref().ok_or_else(|| Error::msg("no background copy"))?;
-      let plaintext = secret::to_json(&self.data, 0)?;
-      return file::write_from_main(&background::copy_path(&self.path), key, &plaintext);
+    if let Some(key) = &self.copy_key {
+      return if self.background_mode {
+        files::save_from_main(&self.path, key, &self.data)
+      } else {
+        files::save_unattended(&self.path, key, &self.data)
+      };
     }
-    let key = self.file_key.as_ref().ok_or_else(|| Error::msg("wallet key is not in memory"))?;
-    let plaintext = secret::to_json(&self.data, 0)?;
-    file::write(&self.path, key, &plaintext)?;
-    if let Some(background_key) = &self.background_key {
-      let copy = self.data.background_projection(&self.keys.public_spend_hex());
-      let plaintext = secret::to_json(&copy, 0)?;
-      file::write_from_main(&background::copy_path(&self.path), background_key, &plaintext)?;
-    }
-    Ok(())
+    let public = self.keys.public_spend_hex();
+    self.files.as_mut().ok_or_else(no_files)?.save(&self.data, &public, how)
+  }
+
+  /// Whether this is the background copy opened on its own, by an unattended
+  /// run.
+  pub fn is_unattended_copy(&self) -> bool {
+    self.data.is_background && !self.background_mode
   }
 
   /// wallet2's `BackgroundSyncType`: 2 (custom password) when this main
   /// wallet has a background copy, 0 otherwise.
   pub fn background_sync_type(&self) -> u8 {
-    if self.data.background.is_some() || self.background_mode {
+    if self.background_mode || self.files.as_ref().is_some_and(|f| f.background.is_some()) {
       2
     } else {
       0
@@ -294,44 +331,34 @@ impl Wallet {
   }
 
   /// `setupBackgroundSync`. `kind` 0 removes the copy; 2 writes a fresh one
-  /// under `cache_password` (never the wallet password). Like wallet2's, it is
-  /// not idempotent: setting up again replaces the copy. The wallet password
-  /// is checked first.
+  /// and returns its key, which the app keeps where an unattended run can read
+  /// it. Like wallet2's, it is not idempotent: setting up again replaces the
+  /// copy, under another key. The wallet password is checked first.
   pub fn setup_background_sync(
     &mut self,
     kind: u8,
     wallet_password: &str,
-    cache_password: &str,
-  ) -> Result<()> {
+  ) -> Result<Option<Zeroizing<String>>> {
     if self.data.is_background || self.background_mode {
       return Err(Error::msg("background sync cannot be configured from a background wallet"));
     }
-    let key = self.file_key.as_ref().ok_or_else(|| Error::msg("wallet key is not in memory"))?;
-    if !key.verify(wallet_password)? {
+    let on = match kind {
+      0 => false,
+      2 => true,
+      _ => return Err(Error::msg("only a background copy of its own key is supported")),
+    };
+    if !files::password_opens(&self.path, wallet_password)? {
       return Err(Error::msg("invalid password"));
     }
-    match kind {
-      0 => {
-        // The copy goes first, as in wallet2: a crash in between then leaves
-        // a main file naming a copy that is gone (ignored on open, and gone
-        // at the next save), never a copy that nothing will remove.
-        file::remove(&background::copy_path(&self.path))?;
-        self.background_key = None;
-        self.data.background = None;
-        self.store()
-      }
-      2 => {
-        if wallet_password == cache_password {
-          return Err(Error::msg("background sync password is the wallet password"));
-        }
-        let background_key = FileKey::new(cache_password)?;
-        self.data.background = Some(background_key.to_record());
-        self.background_key = Some(background_key);
-        // Writes the main file with the new key and the copy beside it.
-        self.store()
-      }
-      _ => Err(Error::msg("only custom-password background sync is supported")),
-    }
+    let public = self.keys.public_spend_hex();
+    self.files.as_mut().ok_or_else(no_files)?.set_background(&self.data, &public, on)?;
+    Ok(self.background_key())
+  }
+
+  /// The background copy's key, when there is a copy.
+  pub fn background_key(&self) -> Option<Zeroizing<String>> {
+    let key = self.files.as_ref()?.background.as_ref()?;
+    Some(Zeroizing::new(hex::encode(key.secret())))
   }
 
   /// `startBackgroundSync`: save, then keep only the background copy in
@@ -344,19 +371,21 @@ impl Wallet {
     if self.background_mode {
       return Ok(());
     }
-    if self.background_key.is_none() || self.mode() != Mode::Node {
+    let key = self.files.as_ref().and_then(|f| f.background.clone());
+    let Some(key) = key.filter(|_| self.mode() == Mode::Node) else {
       return Err(Error::msg("background sync is not set up"));
-    }
+    };
     self.store()?;
     self.data = self.data.background_projection(&self.keys.public_spend_hex());
     self.keys.forget_spend();
-    self.file_key = None;
+    self.files = None;
+    self.copy_key = Some(key);
     self.pool = node::PoolView::default();
     self.background_mode = true;
     Ok(())
   }
 
-  /// `stopBackgroundSync`: check `password` against the main file, reload it,
+  /// `stopBackgroundSync`: open the main wallet's files again with `password`,
   /// and merge what was scanned meanwhile. A copy that cannot be merged is
   /// left out, as on open: the main wallet scans those blocks itself. A wrong
   /// password or an unreadable main file keeps the wallet in background mode.
@@ -364,9 +393,7 @@ impl Wallet {
     if !self.background_mode {
       return Ok(());
     }
-    let (plaintext, file_key) =
-      file::read(&self.path, password).map_err(|_| Error::msg("invalid password"))?;
-    let mut main: WalletData = serde_json::from_slice(&plaintext)?;
+    let (mut main, files, _) = files::open(&self.path, password, Mode::Node)?;
     let keys = Self::keys_of(&main)?;
     let _ = background::merge(&mut main, &self.data, &keys);
     let held = core::mem::take(&mut self.for_main);
@@ -374,13 +401,43 @@ impl Wallet {
     for hash in &held.unsent {
       main.sent.remove(hash);
     }
-    let background_key = main.background.as_ref().map(FileKey::from_record).transpose()?;
     self.data = main;
     self.keys = keys;
-    self.file_key = Some(file_key);
-    self.background_key = background_key;
+    self.files = Some(files);
+    self.copy_key = None;
     self.background_mode = false;
     self.store()
+  }
+
+  /// The app or the user is content with what was taken over from an earlier
+  /// app's files.
+  pub fn accept_migration(&mut self) -> Result<()> {
+    if let Some(migration) = &mut self.data.migration {
+      migration.accepted = true;
+      migration.old_txs.clear();
+    }
+    self.store()
+  }
+
+  /// Delete the earlier app's files, once there is no more use for them: what
+  /// was taken over is accepted, [`LEGACY_KEPT_SECS`] have passed, and a later
+  /// version of the app than the one that did it is running, so this one is
+  /// not the last that could be gone back from. `at_once` passes over the last
+  /// two, for when the files must not outlast something: the typed password
+  /// that opens them, once security keys guard the wallet. Whether they went.
+  pub fn tidy_legacy(&mut self, app_version: &str, now: u64, at_once: bool) -> Result<bool> {
+    let Some(migration) = &self.data.migration else { return Ok(false) };
+    let too_soon =
+      now < migration.time.saturating_add(LEGACY_KEPT_SECS) || app_version == migration.app_version;
+    if !migration.accepted || (too_soon && !at_once) || self.background_mode {
+      return Ok(false);
+    }
+    if !files::delete_legacy(&self.path, &self.data.legacy_files, &migration.unused_files)? {
+      return Ok(false);
+    }
+    self.data.migration = None;
+    self.store()?;
+    Ok(true)
   }
 
   pub fn synchronized(&self) -> bool {
@@ -427,21 +484,10 @@ impl Wallet {
     }
   }
 
-  fn from_data(
-    path: PathBuf,
-    data: WalletData,
-    file_key: FileKey,
-    lock: file::Lock,
-  ) -> Result<Box<Self>> {
+  fn from_files(path: PathBuf, data: WalletData, files: Files, lock: Lock) -> Result<Box<Self>> {
     let keys = Self::keys_of(&data)?;
-    let background_key = data.background.as_ref().map(FileKey::from_record).transpose()?;
     let mut wallet = Self::assemble(path, keys, data, lock);
-    wallet.file_key = Some(file_key);
-    // Only a key is written in: a `None` brought in from here would bring
-    // the bytes it leaves unused along with it (see `assemble`).
-    if let Some(key) = background_key {
-      wallet.background_key = Some(key);
-    }
+    wallet.files = Some(files);
     Ok(wallet)
   }
 
@@ -456,7 +502,7 @@ impl Wallet {
   /// first, its heap block starts as zeros, and it never moves again: only
   /// the `Box` does. Closing it frees that block, which the allocator wipes
   /// whole ([`secret::ZeroOnFree`]).
-  fn assemble(path: PathBuf, keys: AccountKeys, data: WalletData, lock: file::Lock) -> Box<Self> {
+  fn assemble(path: PathBuf, keys: AccountKeys, data: WalletData, lock: Lock) -> Box<Self> {
     // Below this frame: where the calls that made `keys` and `data` left
     // their copies, and where the wallet is put together next.
     zeroize::zeroize_stack::<{ 64 << 10 }>();
@@ -468,7 +514,7 @@ impl Wallet {
     path: PathBuf,
     keys: AccountKeys,
     data: WalletData,
-    lock: file::Lock,
+    lock: Lock,
   ) -> Box<Self> {
     // `Box::new_zeroed`, from Rust 1.92.
     Box::write(
@@ -477,8 +523,9 @@ impl Wallet {
         path,
         keys,
         data,
-        file_key: None,
-        background_key: None,
+        files: None,
+        copy_key: None,
+        notes: vec![],
         background_mode: false,
         daemon_height: 0,
         lws_logged_in: false,
@@ -488,6 +535,7 @@ impl Wallet {
         endpoint: None,
         conn: None,
         connected: false,
+        paused: false,
         pool: node::PoolView::default(),
         scanner: None,
         _lock: lock,
@@ -530,63 +578,64 @@ impl Wallet {
       None,
     );
     data.spend_public = Some(keys.public_spend_hex());
-    Ok(Self::assemble(PathBuf::new(), keys, data, file::Lock::none()))
+    Ok(Self::assemble(PathBuf::new(), keys, data, Lock::none()))
   }
 
-  /// Held only in memory: no path and no file key ([`Self::lws_view_only`]).
+  /// Held only in memory: no path and no files ([`Self::lws_view_only`]).
   pub fn is_memory_only(&self) -> bool {
-    self.path.as_os_str().is_empty() && self.file_key.is_none() && !self.keys.has_spend()
+    self.path.as_os_str().is_empty() && self.files.is_none() && !self.keys.has_spend()
   }
 
-  /// Create a wallet file from keys. Refuses to overwrite: wallet2's
-  /// "file already exists", which MoneroWallet matches on.
+  /// Make a wallet from keys. One already there is refused
+  /// ([`ErrorKind::Exists`]), unless it is to be replaced.
   pub fn create(
-    path: PathBuf,
-    password: &str,
+    new: NewWallet,
     keys: AccountKeys,
-    mode: Mode,
     seed: SeedRecord,
     restore_height: Option<u64>,
   ) -> Result<Box<Self>> {
-    if path.exists() {
-      return Err(Error::msg(format!("file already exists: {}", path.display())));
-    }
-    let lock = file::Lock::acquire(&path)?;
-    // Again under the lock: another copy of the app may have made the file
-    // and closed it between the check above and the lock, and this one would
-    // otherwise save over it. (The check above stays first, so that a path
-    // this process has open is refused as existing, not taken over.)
-    if path.exists() {
-      return Err(Error::msg(format!("file already exists: {}", path.display())));
-    }
+    let lock = Lock::acquire(&files::lock_path(&new.path))?;
     let spend = keys.secret_spend_bytes().map(|s| Zeroizing::new(hex::encode(*s)));
     let view = Zeroizing::new(hex::encode(*keys.secret_view_bytes()));
-    let data = WalletData::new(network_to(keys.network()), mode, spend, view, seed, restore_height);
-    let wallet = Self::from_data(path, data, FileKey::new(password)?, lock)?;
-    wallet.store()?;
+    let network = network_to(keys.network());
+    let data = WalletData::new(network, new.mode, spend, view, seed, restore_height);
+    let data = files::with_records_there(&new.path, data)?;
+    let files =
+      files::create(&new.path, &new.password, &data, &keys.public_spend_hex(), new.replace)?;
+    Self::from_files(new.path, data, files, lock)
+  }
+
+  /// Open the wallet at `path`, and hold it ([`Lock`]) until it is dropped.
+  /// The lock comes first: a wallet another copy of the app has open is refused
+  /// as that, whatever the password.
+  pub fn open(path: PathBuf, password: &str, network: i64, mode: Mode) -> Result<Box<Self>> {
+    let lock = Lock::acquire(&files::lock_path(&path))?;
+    let (data, files, notes) = files::open(&path, password, mode)?;
+    if i64::from(data.network) != network {
+      return Err(Error::msg("the wallet is for a different network"));
+    }
+    let mut wallet = Self::from_files(path, data, files, lock)?;
+    wallet.notes = notes;
+    if mode == Mode::Lws && wallet.data.lws.blockchain_height == 0 {
+      wallet.notes.push(Note::NeverSynced);
+    }
+    wallet.merge_background_copy();
     Ok(wallet)
   }
 
-  /// Open the wallet file at `path` (the main wallet's, or its background
-  /// copy's for an unattended run), and hold it ([`file::Lock`]) until the
-  /// wallet is dropped. The lock comes first: a file another copy of the app
-  /// has open is refused as that, whatever the password.
-  pub fn open(path: PathBuf, password: &str, network: i64, mode: Mode) -> Result<Box<Self>> {
-    let lock = file::Lock::acquire(&path)?;
-    let (plaintext, file_key) = file::read(&path, password)?;
-    let mut data: WalletData = serde_json::from_slice(&plaintext)?;
+  /// Open the background copy of the wallet at `path`, for an unattended run,
+  /// by the key [`Self::setup_background_sync`] gave the app.
+  pub fn open_background(path: PathBuf, key: &str, network: i64) -> Result<Box<Self>> {
+    let mut secret = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(key, secret.as_mut()).map_err(|_| Error::msg("invalid key"))?;
+    let lock = Lock::acquire(&files::background_lock_path(&path))?;
+    let (data, key) = files::open_background(&path, &secret)?;
     if i64::from(data.network) != network {
-      return Err(Error::msg("wallet file is for a different network"));
+      return Err(Error::msg("the wallet is for a different network"));
     }
-    if data.mode != mode {
-      // The same keys under the other mode: the cache is mode-specific.
-      data.mode = mode;
-      data.reset_scan();
-    }
-    let mut wallet = Self::from_data(path, data, file_key, lock)?;
-    // Files from before the largest output of a key was the one counted.
-    wallet.data.settle_burnt();
-    wallet.merge_background_copy();
+    let keys = Self::keys_of(&data)?;
+    let mut wallet = Self::assemble(path, keys, data, lock);
+    wallet.copy_key = Some(key);
     Ok(wallet)
   }
 
@@ -595,11 +644,7 @@ impl Wallet {
   /// cache in `load`). Best effort: an unreadable or stale copy is ignored
   /// and the wallet scans for itself.
   fn merge_background_copy(&mut self) {
-    let Some(key) = &self.background_key else { return };
-    let Ok(plaintext) = file::read_with_key(&background::copy_path(&self.path), key) else {
-      return;
-    };
-    let Ok(copy) = serde_json::from_slice::<WalletData>(&plaintext) else { return };
+    let Some(copy) = self.files.as_ref().and_then(files::read_background) else { return };
     let _ = background::merge(&mut self.data, &copy, &self.keys);
   }
 
@@ -687,7 +732,9 @@ impl Wallet {
     }
     // Sent, not yet seen by the chain (or the server). A failed one paid no
     // fee.
-    for sent in self.data.sent.values().filter(|s| !self.data.txs.contains_key(&s.hash)) {
+    // One seen mined before is shown once the scan gets there.
+    let unlisted = |s: &&SentTx| s.mined_at.is_none() && !self.data.txs.contains_key(&s.hash);
+    for sent in self.data.sent.values().filter(unlisted) {
       out.push(json!({
         "direction": 1,
         "hash": sent.hash,
@@ -743,7 +790,7 @@ impl Wallet {
         sent_at: crate::state::now(),
         key_images: built.key_images.clone(),
         sent_height: self.daemon_height,
-        failed: false,
+        ..Default::default()
       },
     );
   }
@@ -829,15 +876,23 @@ pub struct WalletCell {
   /// Boxed where it was made, and never moved ([`Wallet::assemble`]).
   state: Mutex<Option<Box<Wallet>>>,
   error: Mutex<String>,
+  /// Why it did not open, as the word the app acts on; empty if it did.
+  kind: &'static str,
   sync_lock: tokio::sync::Mutex<()>,
   refresh: Mutex<RefreshCtl>,
 }
 
+/// Whether a refresh that ended in `result` left the server connected. A rescan
+/// its operator has yet to approve is an answer: the wallet has the rest.
+pub fn up(result: &Result<()>) -> bool {
+  result.as_ref().map_or_else(|e| e.kind == ErrorKind::AwaitingApproval, |()| true)
+}
+
 impl WalletCell {
   pub fn new(wallet: Result<impl Into<Box<Wallet>>>) -> Arc<Self> {
-    let (state, error) = match wallet {
-      Ok(w) => (Some(w.into()), String::new()),
-      Err(e) => (None, e.message),
+    let (state, error, kind) = match wallet {
+      Ok(w) => (Some(w.into()), String::new(), ""),
+      Err(e) => (None, e.message, e.kind.word()),
     };
     Arc::new_cyclic(|me| Self {
       me: me.clone(),
@@ -845,6 +900,7 @@ impl WalletCell {
       shown: Mutex::new(None),
       state: Mutex::new(state),
       error: Mutex::new(error),
+      kind,
       sync_lock: tokio::sync::Mutex::new(()),
       refresh: Mutex::new(RefreshCtl { interval_ms: 10_000, ..Default::default() }),
     })
@@ -914,6 +970,10 @@ impl WalletCell {
 
   pub fn error(&self) -> String {
     self.error.lock().unwrap_or_else(|p| p.into_inner()).clone()
+  }
+
+  pub fn error_kind(&self) -> &'static str {
+    self.kind
   }
 
   pub fn set_error(&self, message: impl Into<String>) {
@@ -1019,9 +1079,19 @@ impl WalletCell {
     }
   }
 
+  /// The app's request to save. While it refreshes, a scan that only got
+  /// further can wait for a later one; after a pause there may be none.
+  pub fn checkpoint(&self) -> Result<()> {
+    self.with(|w| if w.paused { w.store() } else { w.store_routine() })
+  }
+
   pub async fn sync_once(&self) -> Result<()> {
     let _one = self.sync_lock.lock().await;
     let session = self.session()?;
+    session.with(|w| {
+      w.paused = false;
+      Ok(())
+    })?;
     let result = session
       .run(async {
         match self.connection(&session).await? {
@@ -1036,7 +1106,7 @@ impl WalletCell {
     if result.as_ref().is_err_and(|e| e.kind == ErrorKind::Superseded) {
       return result;
     }
-    let ok = result.is_ok();
+    let ok = up(&result);
     let _ = session.with(|w| {
       w.connected = ok;
       if !ok {
@@ -1089,6 +1159,7 @@ impl WalletCell {
     // is still opening, stops here too.
     let _ = self.with(|w| {
       w.stop_network_work();
+      w.paused = true;
       Ok(())
     });
   }

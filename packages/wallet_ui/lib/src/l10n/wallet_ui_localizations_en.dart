@@ -1304,4 +1304,77 @@ class WalletUiLocalizationsEn extends WalletUiLocalizations {
   @override
   String get trimDecimalsLoadingNote =>
       'Prices are still loading. Until they arrive, amounts use the digits saved from the last price, or show every digit.';
+
+  @override
+  String get tryAgain => 'Try Again';
+
+  @override
+  String get startupErrorTitle => 'Can\'t Read Your Wallet\'s Files';
+
+  @override
+  String get walletFilesUnreadable =>
+      'Your wallet\'s files can\'t be read right now, or this device is out of storage. Nothing was changed. Free up some space and try again.';
+
+  @override
+  String walletFilesNewer(String appName) {
+    return 'This wallet was saved by a newer version of $appName. Update $appName to open it.';
+  }
+
+  @override
+  String walletFilesAlreadyOpen(String appName) {
+    return 'This wallet is open in another copy of $appName. Close that one and try again.';
+  }
+
+  @override
+  String get walletFilesWontOpen =>
+      'Your wallet\'s files can\'t be opened. You can restore the wallet from its recovery phrase. The files that can\'t be opened stay on this device.';
+
+  @override
+  String walletFilesMismatch(String appName) {
+    return 'The recovery phrase saved on this device belongs to another wallet than the files of your earlier version of $appName. Nothing was changed.';
+  }
+
+  @override
+  String walletFilesOther(String reason) {
+    return 'Your wallet can\'t be opened. Nothing was changed. The reason given: $reason';
+  }
+
+  @override
+  String unsendableCoins(String amount) {
+    return '$amount can\'t be sent from this app. It isn\'t in your balance.';
+  }
+
+  @override
+  String get walletMoveTitle => 'Check Your Balance';
+
+  @override
+  String walletMoveTotals(String appName, String before, String now) {
+    return 'This version of $appName keeps your wallet in new files. Your balance before the update was $before. Now it is $now.';
+  }
+
+  @override
+  String walletMoveLeftOut(String appName) {
+    return 'This version of $appName keeps your wallet in new files, and not everything came along.';
+  }
+
+  @override
+  String walletMoveNotSent(String amount) {
+    return '$amount can\'t be sent from this app, so it isn\'t in your balance.';
+  }
+
+  @override
+  String walletMoveOtherAccounts(String amount, String appName) {
+    return '$amount is in other accounts of the same recovery phrase, which $appName doesn\'t show. The official Monero wallet can show and send it.';
+  }
+
+  @override
+  String walletMoveUnusedFiles(String names) {
+    return 'These files of the earlier version weren\'t used and stay on this device: $names';
+  }
+
+  @override
+  String get walletMoveAccept => 'This Is Right';
+
+  @override
+  String get walletMoveLater => 'Not Now';
 }

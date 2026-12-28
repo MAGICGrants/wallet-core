@@ -6,15 +6,14 @@
 //! on every refresh, after checking each one against the keys. Balances,
 //! history and coin selection then work the same way for both.
 //!
-//! This is not a Monero protocol structure and not wallet2's file format; it
-//! is serialized as JSON inside the encrypted wallet file (`file.rs`).
+//! This is not a Monero protocol structure and not wallet2's file format. What
+//! of it is written to which file is in `contents.rs`: the files hold what was
+//! found and sent, and the figures here are worked out from that again on every
+//! open.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
-
-pub const FORMAT_VERSION: u32 = 1;
 
 /// How many recent block hashes node mode keeps to find a reorganization's
 /// fork point. A deeper reorganization rescans from the restore height.
@@ -41,15 +40,13 @@ pub fn now() -> u64 {
     .unwrap_or(0)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
   Lws,
   Node,
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[derive(Clone, Default)]
 pub enum SeedRecord {
   #[default]
   None,
@@ -60,8 +57,13 @@ pub enum SeedRecord {
   /// [`crate::seed::legacy_language_name`] names it, so the seed is shown in
   /// the words the user wrote down.
   Legacy {
-    #[serde(default)]
     language: String,
+  },
+  /// Restored from the 25 words an app made of a BIP39 phrase. The backend
+  /// never sees that phrase, which the app keeps. `root` is what the app
+  /// derived from it for the wallet's files (`contents::root`).
+  Bip39 {
+    root: Zeroizing<[u8; 32]>,
   },
 }
 
@@ -74,7 +76,7 @@ impl Drop for SeedRecord {
 }
 
 /// A spend of one of our outputs, as observed on chain (or in the pool).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct SpentBy {
   pub tx: String,
   pub height: Option<u64>,
@@ -85,7 +87,7 @@ pub struct SpentBy {
 /// output exactly when its key image is the output's, which only the spend
 /// key can tell; the main wallet checks when it merges the copy back. The
 /// same idea as a light-wallet server's "possible spends".
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct SpendCandidate {
   pub key_image: String,
   pub tx: String,
@@ -94,8 +96,27 @@ pub struct SpendCandidate {
   pub fee: u64,
 }
 
+/// What kind of output one is, as far as sending it goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OutputKind {
+  #[default]
+  RingCt,
+  /// From a version 1 transaction, with its amount in the open.
+  Old,
+  /// RingCT, with a time lock its sender set (not a miner's usual one),
+  /// whether or not it has run out.
+  TimeLocked,
+}
+
+impl OutputKind {
+  /// The others are kept and shown apart from the balance, never sent.
+  pub fn is_sendable(self) -> bool {
+    self == OutputKind::RingCt
+  }
+}
+
 /// One output the wallet owns.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct OwnedOutput {
   /// Transaction hash and index within it: the output's identity.
   pub tx: String,
@@ -116,22 +137,21 @@ pub struct OwnedOutput {
   /// The commitment's mask, likewise.
   pub mask: Zeroizing<String>,
   pub key_image: String,
-  /// Node mode: monero-oxide's own `WalletOutput` serialization, which is
-  /// what its decoy selection takes.
-  pub wallet_output: Option<Zeroizing<String>>,
+  pub kind: OutputKind,
+  /// The transaction's `unlock_time` as the chain has it, for a
+  /// [`OutputKind::TimeLocked`] one: a block below 500,000,000, else a time.
+  pub time_lock: u64,
   pub spent: Option<SpentBy>,
   /// Shares its output key with another output, which is the one counted (the
   /// burning bug, [`count_outputs`]). Never counted or spent.
-  #[serde(default)]
   pub burnt: bool,
   /// Without the spend key `key_image` is empty, and possible spends are
   /// kept here instead ([`SpendCandidate`]).
-  #[serde(default)]
   pub spend_candidates: Vec<SpendCandidate>,
 }
 
 /// One transaction that touched the wallet, as the chain shows it.
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Default)]
 pub struct ChainTx {
   pub hash: String,
   pub height: Option<u64>,
@@ -146,7 +166,7 @@ pub struct ChainTx {
 }
 
 /// A transaction this wallet built and published.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default)]
 pub struct SentTx {
   pub hash: String,
   /// `r` then any additional keys, hex, as wallet2's `get_tx_key` returns.
@@ -160,16 +180,72 @@ pub struct SentTx {
   /// not counted, while it is pending.
   pub key_images: Vec<String>,
   /// The chain height (block count) when it was sent.
-  #[serde(default)]
   pub sent_height: u64,
   /// Given up on ([`WalletData::settle_sent`]): its inputs are spendable
   /// again and its change is not counted. Undone if it reappears.
-  #[serde(default)]
   pub failed: bool,
+  /// When it was given up on, by this device's clock. Stored in place of the
+  /// flag above.
+  pub given_up_at: Option<u64>,
+  /// The height it was seen mined at (0: seen, at a height not known). Kept
+  /// with the send, because a scan that starts again, or another mode's, does
+  /// not list it until it gets there, and it is no less confirmed meanwhile.
+  pub mined_at: Option<u64>,
+  /// How [`Self::tx_key`] is made up: `r` then any additional keys, or (a
+  /// light-wallet send of an earlier app) one key for each destination.
+  pub key_per_destination: bool,
+  pub payment_id: String,
+  /// Entries a newer app wrote for this send, kept as they are.
+  pub unknown: Unknown,
+}
+
+/// Entries of a wallet file this version does not know, by number, as the CBOR
+/// they were read as. They are written back with the next save.
+pub type Unknown = Vec<(u64, Vec<u8>)>;
+
+/// Where a wallet came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Origin {
+  #[default]
+  Created,
+  Restored,
+  Wallet2,
+  Lwsf,
+}
+
+/// An earlier app's file this wallet was read from, as it was then.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LegacyFile {
+  pub name: String,
+  pub size: u64,
+  pub hash: [u8; 32],
+}
+
+/// What is left to do after a wallet was taken over from an earlier app's
+/// files, until those are deleted.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Migration {
+  /// The total the earlier app last showed, where it is known.
+  pub old_total: Option<u64>,
+  /// The transactions that total was of: hash, and height (0 while pending).
+  /// Kept until the difference is settled.
+  pub old_txs: Vec<(String, u64)>,
+  /// This wallet's matched it, or the user accepted the difference.
+  pub accepted: bool,
+  /// The version of the app that did it.
+  pub app_version: String,
+  /// When, by this device's clock.
+  pub time: u64,
+  /// Files found beside those that were read, and not used: they did not
+  /// open, or hold another wallet.
+  pub unused_files: Vec<String>,
+  /// What the wallet held in accounts other than the first, which this app
+  /// neither scans nor spends.
+  pub other_accounts: u64,
 }
 
 /// Node mode's scan cursor.
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Default)]
 pub struct NodeScan {
   /// The next block to scan. `None` until the restore height is known.
   pub next_height: Option<u64>,
@@ -182,7 +258,7 @@ pub struct NodeScan {
   pub recent: VecDeque<(u64, String, Option<u64>)>,
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Default)]
 pub struct LwsInfo {
   pub start_height: Option<u64>,
   pub scanned_height: u64,
@@ -190,9 +266,8 @@ pub struct LwsInfo {
 }
 
 /// Everything persisted for one wallet.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct WalletData {
-  pub version: u32,
   pub network: u8,
   pub mode: Mode,
   pub spend: Option<Zeroizing<String>>,
@@ -217,39 +292,38 @@ pub struct WalletData {
   pub lws: LwsInfo,
   /// The public spend key, hex. What a wallet without the private spend key
   /// (the background copy) derives its addresses from.
-  #[serde(default)]
   pub spend_public: Option<String>,
-  /// On the main wallet with background sync set up: the key of its view-only
-  /// background copy, so every save can refresh the copy and an open can read
-  /// it back, without the copy's own password.
-  #[serde(default)]
-  pub background: Option<crate::file::FileKeyRecord>,
   /// True on the background copy itself.
-  #[serde(default)]
   pub is_background: bool,
   /// On the background copy: the main wallet's newest block (height, hash)
   /// when the copy was written from it. A merge needs the main wallet to be
   /// at exactly that block.
-  #[serde(default)]
   pub background_base: Option<(u64, String)>,
   /// On the background copy: the lowest height a reorganization made it
   /// rescan from. A merge is refused when that is at or below the base, as
   /// the main wallet then holds blocks no longer on the chain.
-  #[serde(default)]
   pub background_rescanned_from: Option<u64>,
   /// Node mode: the ring (absolute output indexes, sorted, the real one
   /// included) chosen for each output by key image. A later transaction
   /// spending the same output asks the node for the same ring again, so the
   /// node never sees two rings whose overlap is the real output (wallet2's
   /// ring database).
-  #[serde(default)]
   pub rings: BTreeMap<String, Vec<u64>>,
   /// When a new wallet (one created with no restore height) was made, by this
   /// device's clock. Node mode's first sync starts from the block mined then,
   /// not from the tip it finds: the address may have been paid before the
   /// node could first be reached.
-  #[serde(default)]
   pub created_at: Option<u64>,
+  pub origin: Origin,
+  /// The files of an earlier app it was read from.
+  pub legacy_files: Vec<LegacyFile>,
+  pub migration: Option<Migration>,
+  /// Notes on transactions from an earlier app, by hash. The app keeps its own
+  /// elsewhere; these are only carried along.
+  pub notes: BTreeMap<String, String>,
+  /// Entries a newer app wrote in the keys file and the records.
+  pub unknown_keys: Unknown,
+  pub unknown_records: Unknown,
 }
 
 impl WalletData {
@@ -262,7 +336,6 @@ impl WalletData {
     restore_height: Option<u64>,
   ) -> Self {
     Self {
-      version: FORMAT_VERSION,
       network,
       mode,
       spend,
@@ -278,12 +351,17 @@ impl WalletData {
       node: NodeScan { next_height: restore_height, ..Default::default() },
       lws: LwsInfo::default(),
       spend_public: None,
-      background: None,
       is_background: false,
       background_base: None,
       background_rescanned_from: None,
       rings: BTreeMap::new(),
       created_at: restore_height.is_none().then(now),
+      origin: if restore_height.is_none() { Origin::Created } else { Origin::Restored },
+      legacy_files: vec![],
+      migration: None,
+      notes: BTreeMap::new(),
+      unknown_keys: vec![],
+      unknown_records: vec![],
     }
   }
 
@@ -305,8 +383,11 @@ impl WalletData {
       sent.tx_key.zeroize();
       *sent.tx_key = String::new();
       sent.destinations.clear();
+      sent.unknown.clear();
     }
-    copy.background = None;
+    (copy.unknown_keys, copy.unknown_records) = (vec![], vec![]);
+    (copy.legacy_files, copy.migration) = (vec![], None);
+    copy.notes.clear();
     copy.is_background = true;
     copy.spend_public = Some(spend_public.to_owned());
     copy.background_base = self.node.recent.back().map(|(height, hash, _)| (*height, hash.clone()));
@@ -356,7 +437,21 @@ impl WalletData {
 
   /// A sent transaction still waiting: not mined, and not given up on.
   fn awaiting(&self, sent: &SentTx) -> bool {
-    !sent.failed && !self.txs.get(&sent.hash).is_some_and(|tx| tx.height.is_some())
+    !sent.failed && self.unmined(sent)
+  }
+
+  /// Not seen mined, now or before.
+  fn unmined(&self, sent: &SentTx) -> bool {
+    sent.mined_at.is_none() && !self.txs.get(&sent.hash).is_some_and(|tx| tx.height.is_some())
+  }
+
+  /// Whether the scan has been over the block at `height`.
+  fn has_covered(&self, height: u64) -> bool {
+    let start = match self.mode {
+      Mode::Node => self.restore_height,
+      Mode::Lws => self.lws.start_height,
+    };
+    start.is_some_and(|start| start <= height) && height < self.synced_height
   }
 
   /// Key images spent by sent transactions the chain does not show yet.
@@ -372,7 +467,7 @@ impl WalletData {
   /// Whether any sent transaction is not mined yet (failed ones included:
   /// they are pending again if they reappear).
   pub fn has_unmined_sends(&self) -> bool {
-    self.sent.values().any(|sent| !self.txs.get(&sent.hash).is_some_and(|tx| tx.height.is_some()))
+    self.sent.values().any(|sent| self.unmined(sent))
   }
 
   /// Whether [`Self::settle_sent`] would give up on a send that nothing lists
@@ -381,6 +476,7 @@ impl WalletData {
   pub fn sends_due_to_settle(&self, now: u64, chain_height: u64) -> bool {
     self.sent.values().any(|sent| {
       !sent.failed
+        && sent.mined_at.is_none()
         && !self.txs.contains_key(&sent.hash)
         && now >= sent.sent_at.saturating_add(FAILED_AFTER_SECS)
         && chain_height >= sent.sent_height.saturating_add(FAILED_AFTER_BLOCKS)
@@ -394,6 +490,8 @@ impl WalletData {
   ///
   /// - Mined, or in the pool (also: listed by a light-wallet server without
   ///   a height): pending, even if given up on before.
+  /// - Seen mined before, by a scan that has not got back to that block:
+  ///   confirmed, and left as it is.
   /// - One of its inputs spent on chain by another transaction: failed.
   /// - Otherwise failed once [`FAILED_AFTER_SECS`] and [`FAILED_AFTER_BLOCKS`]
   ///   have passed since it was sent, and it stays failed.
@@ -408,9 +506,24 @@ impl WalletData {
         _ => None,
       })
       .collect();
+    let gone: BTreeSet<String> = self
+      .sent
+      .values()
+      .filter(|sent| sent.mined_at.is_some_and(|height| self.has_covered(height)))
+      .map(|sent| sent.hash.clone())
+      .collect();
     for sent in self.sent.values_mut() {
       let listed = self.txs.get(&sent.hash);
       let mined = listed.is_some_and(|tx| tx.height.is_some());
+      if let Some(height) = listed.and_then(|tx| tx.height) {
+        sent.mined_at = Some(height);
+      } else if gone.contains(&sent.hash) {
+        // The scan has been over that block and it is not there: a
+        // reorganization took it out.
+        sent.mined_at = None;
+      } else if sent.mined_at.is_some() {
+        continue;
+      }
       let in_pool = listed.is_some_and(|tx| tx.height.is_none())
         || pool.is_some_and(|p| p.contains(&sent.hash));
       let conflicted = sent
@@ -426,6 +539,7 @@ impl WalletData {
           && now >= sent.sent_at.saturating_add(FAILED_AFTER_SECS)
           && chain_height >= sent.sent_height.saturating_add(FAILED_AFTER_BLOCKS)
       };
+      sent.given_up_at = sent.failed.then(|| sent.given_up_at.unwrap_or(now));
     }
     // Which output of a key counts depends on the sends given up on.
     if self.outputs.iter().any(|o| o.burnt) {
@@ -442,7 +556,7 @@ impl WalletData {
       credits.keys().map(|i| (self.outputs[*i].tx.as_str(), 0)).collect();
     for (i, output) in self.outputs.iter().enumerate() {
       if let Some(sum) = received.get_mut(output.tx.as_str()) {
-        *sum = sum.saturating_add(credits.get(&i).copied().unwrap_or(output.amount));
+        *sum = sum.saturating_add(credits.get(&i).copied().unwrap_or_else(|| credit(output)));
       }
     }
     for (hash, sum) in received {
@@ -452,14 +566,55 @@ impl WalletData {
     }
   }
 
-  fn spendable_now(&self, output: &OwnedOutput, pending: &BTreeSet<&str>) -> bool {
+  fn unspent_now(&self, output: &OwnedOutput, pending: &BTreeSet<&str>) -> bool {
     output.spent.is_none() && !output.burnt && !pending.contains(output.key_image.as_str())
+  }
+
+  fn spendable_now(&self, output: &OwnedOutput, pending: &BTreeSet<&str>) -> bool {
+    output.kind.is_sendable() && self.unspent_now(output, pending)
+  }
+
+  /// What the wallet holds of the kinds it does not send ([`OutputKind`]),
+  /// which is no part of the balance.
+  pub fn not_sent(&self) -> u64 {
+    let pending = self.pending_key_images();
+    let kept = |o: &&OwnedOutput| !o.kind.is_sendable() && self.unspent_now(o, &pending);
+    saturating_sum(self.outputs.iter().filter(kept).map(|o| o.amount))
   }
 
   /// Outputs neither spent on chain nor by a pending transaction of ours.
   pub fn unspent(&self) -> Vec<&OwnedOutput> {
     let pending = self.pending_key_images();
     self.outputs.iter().filter(|o| self.spendable_now(o, &pending)).collect()
+  }
+
+  /// Whether this wallet holds what the earlier app last showed
+  /// ([`Migration::old_total`]), allowing for what came and went since. `None`
+  /// where nothing tells: no total was kept, or something it counted as
+  /// pending then has been settled since, one way or the other.
+  pub fn matches_old_total(&self) -> Option<bool> {
+    let migration = self.migration.as_ref()?;
+    let then = i128::from(migration.old_total?);
+    let old: BTreeMap<&str, u64> =
+      migration.old_txs.iter().map(|(hash, height)| (hash.as_str(), *height)).collect();
+    let since: i128 = self
+      .txs
+      .values()
+      .filter(|tx| !old.contains_key(tx.hash.as_str()))
+      .map(|tx| i128::from(tx.received) - i128::from(tx.spent))
+      .sum();
+    // As the earlier apps counted: everything the wallet holds.
+    let now = i128::from(self.balance()) + i128::from(self.not_sent());
+    if now == then + since {
+      return Some(true);
+    }
+    let settled_since =
+      old.iter().any(|(hash, height)| *height == 0 && self.txs.contains_key(*hash));
+    if settled_since {
+      None
+    } else {
+      Some(false)
+    }
   }
 
   /// Outputs that may be spent at chain height (block count) `chain_height`.
@@ -496,14 +651,16 @@ impl WalletData {
 /// - a transaction is credited with only what its output added to those before
 ///   it, so a repeat never looks like a second payment;
 /// - an output that arrives once the key is spent adds nothing, a send of ours
-///   that is not mined yet included: it can never be spent.
+///   that is not mined yet included: it can never be spent;
+/// - one of a kind this wallet does not send ([`OutputKind`]) does not take the
+///   place of one it does, and is credited to no transaction.
 ///
 /// Without the key image (the background copy, a view-only session) nothing
 /// tells whether the key is spent, so the first counts and a repeat adds
 /// nothing; the main wallet decides again when it merges.
 ///
 /// Returns what each output that shares its key, or did until now, is worth
-/// to its transaction, by position. Any other is worth its amount.
+/// to its transaction, by position. Any other is worth what [`credit`] says.
 pub fn count_outputs(
   outputs: &mut [OwnedOutput],
   sent: &BTreeMap<String, SentTx>,
@@ -541,7 +698,8 @@ pub fn count_outputs(
     for &i in &group[1..] {
       let too_late = spent_from.is_some_and(|from| height(i) >= from);
       let more = outputs[i].amount.saturating_sub(outputs[counted].amount);
-      if too_late || more == 0 {
+      let less_use = outputs[counted].kind.is_sendable() && !outputs[i].kind.is_sendable();
+      if too_late || less_use || more == 0 {
         credits.insert(i, 0);
       } else {
         credits.insert(i, more);
@@ -550,6 +708,9 @@ pub fn count_outputs(
     }
     for i in group {
       outputs[i].burnt = i != counted;
+      if !outputs[i].kind.is_sendable() {
+        credits.insert(i, 0);
+      }
     }
     // The key image is spent, whichever of them the spend was found through.
     if outputs[counted].spent.is_none() {
@@ -557,6 +718,17 @@ pub fn count_outputs(
     }
   }
   credits
+}
+
+/// What an output that shares its key with no other is worth to its
+/// transaction, as the history shows it: its amount, or nothing for one that is
+/// kept apart from the balance.
+pub fn credit(output: &OwnedOutput) -> u64 {
+  if output.kind.is_sendable() {
+    output.amount
+  } else {
+    0
+  }
 }
 
 /// What the wallet already has for each output key, for payments still in the
@@ -618,7 +790,8 @@ mod tests {
       key_offset: Zeroizing::default(),
       mask: Zeroizing::default(),
       key_image: "ee".repeat(32),
-      wallet_output: None,
+      kind: OutputKind::RingCt,
+      time_lock: 0,
       spent: None,
       burnt: false,
       spend_candidates: vec![],
@@ -637,6 +810,7 @@ mod tests {
       key_images: vec!["ee".repeat(32)],
       sent_height,
       failed,
+      ..Default::default()
     };
     [(sent.hash.clone(), sent)].into()
   }
@@ -648,8 +822,8 @@ mod tests {
   ) -> (Vec<String>, Vec<u64>) {
     let credits = count_outputs(&mut outputs, sent);
     let counted = outputs.iter().filter(|o| !o.burnt).map(|o| o.tx.clone()).collect();
-    let credit = |(i, o): (usize, &OwnedOutput)| credits.get(&i).copied().unwrap_or(o.amount);
-    (counted, outputs.iter().enumerate().map(credit).collect())
+    let worth = |(i, o): (usize, &OwnedOutput)| credits.get(&i).copied().unwrap_or(credit(o));
+    (counted, outputs.iter().enumerate().map(worth).collect())
   }
 
   #[test]
@@ -722,6 +896,42 @@ mod tests {
     data.settle_sent(FAILED_AFTER_SECS, 120 + FAILED_AFTER_BLOCKS, Some(&pool));
     assert!(data.sent["send"].failed);
     assert_eq!((data.balance(), data.txs["a"].received, data.txs["b"].received), (9, 5, 4));
+  }
+
+  /// A scan that starts again does not list a payment until it gets there, and
+  /// meanwhile the payment is no less sent.
+  #[test]
+  fn a_send_seen_mined_stays_so_until_the_scan_has_been_there() {
+    let spend = Some(Zeroizing::new("01".repeat(32)));
+    let view = Zeroizing::new("02".repeat(32));
+    let mut data = WalletData::new(1, Mode::Node, spend, view, SeedRecord::None, Some(100));
+    data.sent = send(120, false);
+    data.sent.get_mut("send").unwrap().change = 7;
+    let listed = ChainTx { hash: "send".into(), height: Some(121), ..Default::default() };
+    data.txs.insert("send".to_owned(), listed);
+    let pool = BTreeSet::new();
+    let much_later = |data: &mut WalletData| {
+      data.settle_sent(FAILED_AFTER_SECS * 10, 5_000, Some(&pool));
+      (data.sent["send"].failed, data.sent["send"].mined_at, data.balance())
+    };
+    data.synced_height = 5_000;
+    assert_eq!(much_later(&mut data), (false, Some(121), 0));
+
+    // Starting again: neither failed nor waiting, so its change, which the scan
+    // will find, is not counted on top.
+    data.reset_scan();
+    for synced in [100, 121] {
+      data.synced_height = synced;
+      assert_eq!(much_later(&mut data), (false, Some(121), 0), "synced to {synced}");
+      assert!(!data.has_unmined_sends() && !data.sends_due_to_settle(u64::MAX, 5_000));
+    }
+    // One from before the scan's start is not looked for.
+    data.restore_height = Some(200);
+    data.synced_height = 5_000;
+    assert_eq!(much_later(&mut data), (false, Some(121), 0));
+    // The scan has been over its block, and it is not there.
+    data.restore_height = Some(100);
+    assert_eq!(much_later(&mut data), (true, None, 0));
   }
 
   #[test]

@@ -13,9 +13,14 @@ const _libName = 'monero_oxide_ffi';
 /// An error the Rust backend reported for a call (not a wallet's own error
 /// string, which the `MoneroBackend` contract has methods return as data).
 class OxideException implements Exception {
-  OxideException(this.message);
+  OxideException(this.message, {this.kind = ''});
 
   final String message;
+
+  /// What kind of failure it was, for a call that has no wallet to ask
+  /// (`wallet.error_kind`): a `WalletFileProblem`'s word, or empty when the
+  /// native side gave none.
+  final String kind;
 
   @override
   String toString() => 'OxideException: $message';
@@ -152,13 +157,15 @@ abstract final class OxideFfi {
 
 /// The value of an answer (`{"ok": value}`), parsed from its native bytes:
 /// one Dart string for each string in it, none for the whole answer. Throws
-/// [OxideException] for `{"err": message}`.
+/// [OxideException] for `{"err": message}`, which may have a `"kind"` too.
 @visibleForTesting
 Object? answerValue(Pointer<Utf8> answer) {
   final bytes = answer.cast<Uint8>().asTypedList(answer.length);
   final decoded =
       const Utf8Decoder().fuse(const JsonDecoder()).convert(bytes) as Map<String, Object?>;
-  if (decoded.containsKey('err')) throw OxideException(decoded['err'] as String);
+  if (decoded.containsKey('err')) {
+    throw OxideException(decoded['err'] as String, kind: decoded['kind'] as String? ?? '');
+  }
   return decoded['ok'];
 }
 

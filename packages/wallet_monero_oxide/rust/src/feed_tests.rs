@@ -159,7 +159,13 @@ fn mempool(hash: &str, output: &Value) -> String {
 fn wallet() -> (Box<Wallet>, PathBuf) {
   let path = temp_path("oxide-feed-test");
   let keys = random_keys(Network::Mainnet);
-  let w = Wallet::create(path.clone(), "pw", keys, Mode::Lws, SeedRecord::None, Some(100)).unwrap();
+  let w = Wallet::create(
+    crate::test_support::new_wallet(&path, "pw", Network::Mainnet, Mode::Lws),
+    keys,
+    SeedRecord::None,
+    Some(100),
+  )
+  .unwrap();
   (w, path)
 }
 
@@ -172,7 +178,7 @@ fn feed(w: &mut Wallet, history: String, pushed: &[String]) {
   let Event::TxSync(sync) = parse(&history).unwrap() else { panic!("not a history") };
   let view = View::from_sync(&w.keys, sync);
   derive(w, &view, true);
-  w.lws_feed = Some(Feed { view, generation: 7, task: None });
+  w.lws_feed = Some(Feed { view, generation: 7, task: None, awaiting_rescan: false });
   for event in events(pushed) {
     assert!(matches!(ingest(w, 7, event), Ok(Flow::Continue)));
   }
@@ -284,7 +290,7 @@ fn a_send_pushed_only_as_its_change_is_still_a_send() {
       sent_at: crate::state::now(),
       key_images: vec![key_image(&w.keys, &input)],
       sent_height: 1_000,
-      failed: false,
+      ..Default::default()
     },
   );
   let history = tx_sync(100, 1_000, vec![tx(&"aa".repeat(32), Some(900), vec![input], vec![])]);
@@ -300,7 +306,7 @@ fn a_send_pushed_only_as_its_change_is_still_a_send() {
   assert_eq!(entry["isPending"], json!(true));
 }
 
-fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
+fn a_repeated_output_key_is_burnt_and_outputs_not_sent_are_kept_apart() {
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
   let original = output_to(&w.keys, 1_000_000, 0, Some(10));
@@ -309,6 +315,11 @@ fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
   let mut locked =
     tx(&"cc".repeat(32), Some(901), vec![output_to(&w.keys, 9_000, 0, Some(30))], vec![]);
   locked["unlock_time"] = json!(3_000_000);
+  // Of a version 1 transaction: it counts among the outputs of its amount.
+  let mut old = output_to(&w.keys, 7_000, 0, Some(4));
+  old["id"] = json!({"legacy": {"amount": 7_000, "index": 4}});
+  old.as_object_mut().unwrap().remove("rct");
+  let old = tx(&"ee".repeat(32), Some(890), vec![old], vec![]);
   let mut miner =
     tx(&"dd".repeat(32), Some(902), vec![output_to(&w.keys, 600_000, 0, Some(31))], vec![]);
   miner["coinbase"] = json!(true);
@@ -323,15 +334,23 @@ fn a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored() {
         tx(&"bb".repeat(32), Some(950), vec![repeat], vec![]),
         tx(&"aa".repeat(32), Some(900), vec![original], vec![]),
         locked,
+        old,
         miner,
       ],
     ),
     &[],
   );
   let burnt: Vec<_> = w.data.outputs.iter().map(|o| (o.global_index, o.burnt)).collect();
-  assert_eq!(burnt, [(10, false), (31, false), (20, true)]);
-  assert_eq!(w.data.balance(), 1_600_000);
-  assert!(!w.data.txs.contains_key(&"cc".repeat(32)));
+  assert_eq!(burnt, [(0, false), (10, false), (30, false), (31, false), (20, true)]);
+  assert_eq!((w.data.balance(), w.data.not_sent()), (1_600_000, 16_000));
+  // Shown apart, so not as payments; and never among what may be spent.
+  for tx in ["cc", "ee"] {
+    assert!(!w.data.txs.contains_key(&tx.repeat(32)));
+  }
+  let kinds: Vec<_> = w.data.outputs.iter().map(|o| (o.kind, o.time_lock)).collect();
+  assert_eq!(kinds[0], (OutputKind::Old, 0));
+  assert_eq!(kinds[2], (OutputKind::TimeLocked, 3_000_000));
+  assert!(w.data.unlocked(u64::MAX).iter().all(|o| o.kind == OutputKind::RingCt));
   let miner_output = w.data.outputs.iter().find(|o| o.global_index == 31).unwrap();
   assert_eq!(miner_output.unlock_height, 962);
   assert_eq!(*miner_output.mask, hex::encode(DScalar::ONE.to_bytes()));
@@ -458,15 +477,17 @@ fn what_only_a_fresh_history_settles_asks_for_one() {
       sent_at: 0,
       key_images: vec![],
       sent_height: 992,
-      failed: false,
+      ..Default::default()
     },
   );
   assert!(!wants(&w), "9 blocks since it was sent");
   w.data.sent.get_mut(&"5e".repeat(32)).unwrap().sent_height = 991;
   assert!(wants(&w), "10 blocks, and long enough ago");
-  w.data.restore_height = Some(50);
   w.data.sent.clear();
-  assert!(wants(&w), "a restore before the account's start");
+  let late = |w: &Wallet| w.lws_feed.as_ref().unwrap().view.starts_late(&w.data);
+  assert!(!wants(&w) && !late(&w));
+  w.data.restore_height = Some(50);
+  assert!(late(&w), "a restore before the account's start");
 }
 
 fn messages_of_another_connection_or_type_are_not_applied() {
@@ -1001,6 +1022,80 @@ async fn a_refused_login_fails_the_refresh() {
   crate::test_support::remove_wallet(&path);
 }
 
+/// A server that leaves rescans to its operator, who may take days: the wallet
+/// shows and can spend what the server has, and asks again at each refresh.
+async fn what_the_server_has_shows_while_a_rescan_waits_for_approval() {
+  let approved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let rest: Rest = {
+    let approved = approved.clone();
+    Arc::new(move |route, _| match route {
+      "login" => (200, br#"{"new_address":false}"#.to_vec()),
+      "import_wallet_request" => {
+        let fulfilled = approved.load(Ordering::Relaxed);
+        (200, json!({ "request_fulfilled": fulfilled }).to_string().into_bytes())
+      }
+      _ => (404, vec![]),
+    })
+  };
+  let mut server = server(rest, 101).await;
+  let (cell, path) = cell_for(&server);
+  let keys = cell.with(|w| {
+    let spend = w.keys.secret_spend_bytes().unwrap();
+    AccountKeys::from_secrets(spend, w.keys.secret_view_bytes(), Network::Mainnet)
+  });
+  let keys = keys.unwrap();
+  let paid = |id: &str, height, amount, index| {
+    tx(&id.repeat(32), Some(height), vec![output_to(&keys, amount, 0, Some(index))], vec![])
+  };
+  let late = tx_sync(500, 1_000, vec![paid("aa", 900, 5_000, 1)]);
+  let (synced, conn) = refresh(&cell, &mut server, late).await;
+  let state = || cell.with(|w| Ok((w.data.balance(), w.connected, w.synchronized()))).unwrap();
+  assert_eq!(synced.as_ref().unwrap_err().message, "Import request awaiting approval");
+  assert!(crate::wallet::up(&synced));
+  assert_eq!((state(), cell.error()), ((5_000, true, true), synced.unwrap_err().message));
+
+  // Still not: the same feed goes on, and only the request is made again.
+  assert_eq!(cell.sync_once().await.unwrap_err().kind, crate::error::ErrorKind::AwaitingApproval);
+  assert_eq!((server.asked("feed"), server.asked("import_wallet_request")), (1, 2));
+  assert_eq!(state(), (5_000, true, true));
+
+  approved.store(true, Ordering::Relaxed);
+  let whole = tx_sync(100, 1_000, vec![paid("bb", 200, 70, 0), paid("aa", 900, 5_000, 1)]);
+  let (synced, _second) = refresh(&cell, &mut server, whole).await;
+  synced.unwrap();
+  conn.wait_closed().await;
+  assert_eq!((state(), cell.error()), ((5_070, true, true), String::new()));
+  cell.sync_once().await.unwrap();
+  assert_eq!((server.asked("feed"), server.asked("import_wallet_request")), (2, 3));
+  cell.close();
+  crate::test_support::remove_wallet(&path);
+}
+
+/// The same from a server that has no feed.
+async fn what_a_polled_server_has_shows_while_a_rescan_waits_for_approval() {
+  let rest: Rest = Arc::new(|route, _| {
+    let answer = match route {
+      "login" => json!({"new_address": false}),
+      "import_wallet_request" => json!({"request_fulfilled": false}),
+      "get_address_txs" => json!({
+        "transactions": [], "scanned_block_height": 1_000, "start_height": 500,
+        "blockchain_height": 1_000,
+      }),
+      "get_unspent_outs" => json!({"per_byte_fee": 20, "fee_mask": 10_000, "outputs": []}),
+      _ => return (404, vec![]),
+    };
+    (200, answer.to_string().into_bytes())
+  });
+  let server = server(rest, 404).await;
+  let (cell, path) = cell_for(&server);
+  for _ in 0..2 {
+    assert_eq!(cell.sync_once().await.unwrap_err().kind, crate::error::ErrorKind::AwaitingApproval);
+    assert!(cell.with(|w| Ok(w.synchronized() && w.data.synced_height == 1_001)).unwrap());
+  }
+  cell.close();
+  crate::test_support::remove_wallet(&path);
+}
+
 async fn a_restore_before_the_accounts_start_asks_for_a_rescan_then_reopens() {
   let mut server = server(rest_ok(), 101).await;
   let (cell, path) = cell_for(&server);
@@ -1190,7 +1285,7 @@ in_both_formats!(
     a_pool_payment_is_pending_until_a_block_brings_it_once,
     a_transaction_sent_twice_counts_once,
     a_send_pushed_only_as_its_change_is_still_a_send,
-    a_repeated_output_key_is_burnt_and_a_timelocked_payment_ignored,
+    a_repeated_output_key_is_burnt_and_outputs_not_sent_are_kept_apart,
     of_outputs_that_share_a_key_the_largest_counts,
     a_reorganization_drops_what_was_mined_above_its_height_and_streams_on,
     what_only_a_fresh_history_settles_asks_for_one,
@@ -1204,6 +1299,8 @@ in_both_formats!(
     a_server_without_the_feed_is_polled,
     a_reorganization_streams_on_and_an_error_ends_the_stream_until_the_next_refresh,
     a_refused_login_fails_the_refresh,
+    what_the_server_has_shows_while_a_rescan_waits_for_approval,
+    what_a_polled_server_has_shows_while_a_rescan_waits_for_approval,
     a_restore_before_the_accounts_start_asks_for_a_rescan_then_reopens,
     login_and_rescan_ask_for_200_subaddresses_beyond_the_highest_handed_out,
     closing_the_wallet_closes_the_feed,

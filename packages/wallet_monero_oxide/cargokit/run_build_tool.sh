@@ -2,7 +2,12 @@
 
 set -e
 
-BASEDIR=$(dirname "$0")
+BASEDIR=$(cd "$(dirname "$0")" && pwd)
+
+# wallet-core change: Android links Rust code through this script, and build_tool,
+# which runs from a copy (below), cannot find it from where it is
+# (build_tool/lib/src/android_environment.dart).
+export CARGOKIT_RUN_BUILD_TOOL="$BASEDIR/run_build_tool.sh"
 
 mkdir -p "$CARGOKIT_TOOL_TEMP_DIR"
 

@@ -17,6 +17,7 @@ import 'stores/tx_notification_store.dart';
 import 'stores/wallet_cache_store.dart';
 import 'tx/tx_details.dart';
 import 'tx/tx_notifications.dart';
+import 'wallet_files.dart';
 
 /// Transaction direction, matching monero_c's convention.
 const int txDirectionIncoming = 0;
@@ -530,6 +531,12 @@ abstract class CryptoWallet with ChangeNotifier {
   BigInt? get unlockedBalanceBaseUnits => _unlockedBalanceBaseUnits;
   BigInt? get totalBalanceBaseUnits => _totalBalanceBaseUnits;
 
+  /// Coins that are this wallet's and that the app cannot send, in base units.
+  /// They are in neither balance and not in the history, so a screen that shows
+  /// a balance says so beside it (wallet_ui's `UnsendableCoinsNote`): without a
+  /// word they look lost. Zero for a coin that has no such thing.
+  BigInt get unsendableBaseUnits => BigInt.zero;
+
   /// Display-only. Lossy above 2^53 base units; use the base-unit getters for
   /// anything that is arithmetic on money.
   double? get unlockedBalance => _baseUnitsToDisplay(_unlockedBalanceBaseUnits);
@@ -597,9 +604,46 @@ abstract class CryptoWallet with ChangeNotifier {
 
   // ----- Lifecycle hooks (subclass) -----
 
+  /// Whether there are files of this wallet, an earlier version's included.
+  /// Asks and changes nothing. Throws when the system would not say, which is
+  /// not a no: a caller that took it for one would offer to make a new wallet
+  /// over this one.
   Future<bool> hasExistingWallet();
 
   Future<void> openExisting({required String password});
+
+  /// Whether opening this wallet first moves it over from files an earlier
+  /// version of the app kept ([openWithStoredSeed]). False for a coin whose
+  /// files have not changed.
+  Future<bool> needsMigration() async => false;
+
+  /// [openExisting], with the stored recovery phrase when there is one and it
+  /// opened with the same password. A coin that has to move its files over
+  /// first checks them against it, and builds the wallet from it when none of
+  /// them opens; no other coin needs it.
+  Future<void> openWithStoredSeed({
+    required String password,
+    ({SeedSource seed, RestorePoint from})? stored,
+  }) => openExisting(password: password);
+
+  /// The move from an earlier version's files that the user has still to look
+  /// at: not everything came along, or the total is another one. Null when
+  /// there was none, when it is settled, and until the wallet has synced once,
+  /// since only then is there a total to compare.
+  WalletMigration? get pendingMigration => null;
+
+  /// The user has seen [pendingMigration] and says the wallet is right.
+  Future<void> acceptMigration() async {}
+
+  /// Whether the files an earlier version left may go: there are none, or the
+  /// move from them is settled ([pendingMigration]). False while the wallet is
+  /// not open and cannot say.
+  bool get oldFilesSettled => true;
+
+  /// Deletes the files an earlier version left, now rather than in its own
+  /// time, because security keys are taking over and the typed password alone
+  /// may open them. True when none that was used is left.
+  Future<bool> dropOldFiles() async => true;
 
   /// Opens whatever this coin can open without the wallet password, for an
   /// unattended run behind an engaged `WalletPasswordGuard`; false when there
@@ -618,6 +662,10 @@ abstract class CryptoWallet with ChangeNotifier {
   /// Removes what [prepareViewOnly] kept, when the guard is released.
   Future<void> forgetViewOnly() async {}
 
+  /// Throws an [InvalidSeedException] when [seed] is not one [restoreFromSeed]
+  /// takes. Asked before anything on the disk is changed for it.
+  Future<void> checkSeed(SeedSource seed) async {}
+
   /// Restores from [seed], starting the scan at [from].
   ///
   /// Takes a [SeedSource] rather than a bare mnemonic, so the encoding travels
@@ -629,6 +677,25 @@ abstract class CryptoWallet with ChangeNotifier {
     required String password,
   });
 
+  /// [restoreFromSeed] over files of this coin that do not open. By default
+  /// they are deleted first ([deleteCorruptFiles]), being nothing the phrase
+  /// does not give back; a coin whose files hold more keeps them until the new
+  /// ones are whole.
+  Future<void> rebuildFromSeed({
+    required SeedSource seed,
+    required RestorePoint from,
+    required String password,
+  }) async {
+    await deleteCorruptFiles();
+    await restoreFromSeed(seed: seed, from: from, password: password);
+  }
+
+  /// Puts every file of this coin out of the way, deleting none, because the
+  /// user is restoring over a wallet that does not open ([AsideFiles]). The
+  /// wallet is closed first.
+  Future<void> setAsideFiles(String stamp) async =>
+      AsideFiles.setAside(await walletPasswordFilePaths(), stamp);
+
   Future<bool> store();
 
   /// True when the open wallet was built for a different connection than the
@@ -637,9 +704,9 @@ abstract class CryptoWallet with ChangeNotifier {
 
   Future<void> deleteFiles();
 
-  /// Removes the wallet file that failed to open as corrupt, before the
-  /// wallet manager rebuilds it from the stored seed. [deleteFiles] by default;
-  /// Monero keeps the other mode's file, which is not the one that failed.
+  /// Removes the wallet file that failed to open as corrupt, before
+  /// [rebuildFromSeed] makes it again from the stored seed. [deleteFiles] by
+  /// default.
   Future<void> deleteCorruptFiles() => deleteFiles();
 
   // ----- Daemon hooks (subclass) -----
@@ -1006,11 +1073,8 @@ abstract class CryptoWallet with ChangeNotifier {
 
   /// Loads the persisted connection once, if it has not been loaded yet.
   ///
-  /// Load-bearing for Monero: which wallet *file* exists
-  /// depends on the connection type (LWS vs node), so `hasExistingWallet()`
-  /// cannot answer correctly before the connection is known. Checking the
-  /// default path first makes a node wallet look like a fresh install and drops
-  /// the user into onboarding on top of an existing wallet.
+  /// Load-bearing for Monero: the connection type (LWS vs node) decides how its
+  /// wallet is opened, so the connection must be known before it is.
   @protected
   Future<void> ensureConnectionLoaded() async {
     if (_connectionLoaded) return;

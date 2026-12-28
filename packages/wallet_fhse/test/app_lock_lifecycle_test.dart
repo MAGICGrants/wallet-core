@@ -22,6 +22,16 @@ class _Manager extends WalletManager {
   /// Security keys guard the password.
   bool keysOn = false;
 
+  WalletFileException? _problem;
+
+  @override
+  WalletFileException? get openProblem => _problem;
+
+  void openedWith(WalletFileException? problem) {
+    _problem = problem;
+    notifyListeners();
+  }
+
   int relocks = 0;
 
   /// The route on top as each full lock began.
@@ -129,6 +139,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver, AppLockLifecy
             const Text('App Lock cover'),
             TextButton(onPressed: hideAppLockCover, child: const Text('Unlocked')),
             TextButton(onPressed: appLockCoverNeedsKey, child: const Text('Key next')),
+            TextButton(onPressed: appLockCoverCannotOpen, child: const Text('Cannot open')),
           ],
         ),
       ),
@@ -208,6 +219,41 @@ void main() {
   }
 
   final cover = find.text('App Lock cover');
+
+  group('no wallet opens behind the home', () {
+    testWidgets('the unlock screen takes the place of everything, once', (tester) async {
+      final root = await mount(tester);
+      manager.openedWith(const WalletFileException(WalletFileProblem.damaged));
+      await tester.pumpAndSettle();
+      expect(find.text('screen /unlock'), findsOneWidget);
+      expect(root.navigator.canPop(), isFalse);
+      expect(AppSession.isUnlocked, isFalse);
+
+      // Locked now: the same news again puts no second screen over the first.
+      final shown = root.appLockTopRoute;
+      manager.openedWith(const WalletFileException(WalletFileProblem.damaged));
+      await tester.pumpAndSettle();
+      expect(root.appLockTopRoute, same(shown));
+    });
+
+    testWidgets('also when it was known before the last lock was passed', (tester) async {
+      await mount(tester);
+      AppSession.lock();
+      manager.openedWith(const WalletFileException(WalletFileProblem.io));
+      await tester.pumpAndSettle();
+      expect(find.text('screen /send'), findsOneWidget);
+      AppSession.markUnlocked();
+      await tester.pumpAndSettle();
+      expect(find.text('screen /unlock'), findsOneWidget);
+    });
+
+    testWidgets('a wallet that opens changes nothing', (tester) async {
+      await mount(tester);
+      manager.openedWith(null);
+      await tester.pumpAndSettle();
+      expect(find.text('screen /send'), findsOneWidget);
+    });
+  });
 
   group('on a phone', () {
     setUp(() {

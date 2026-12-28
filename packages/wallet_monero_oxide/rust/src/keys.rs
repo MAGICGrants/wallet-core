@@ -233,11 +233,26 @@ impl AccountKeys {
   /// `Hs(8 v R || varint(o))`: the shared scalar for output `o` of a
   /// transaction whose public key is `R`.
   pub fn output_shared_scalar(&self, tx_public: &EdwardsPoint, output_index: u64) -> DScalar {
+    Self::shared_scalar(&self.derivation(tx_public), output_index)
+  }
+
+  /// `8 v R`, which every output of a transaction shares.
+  pub fn derivation(&self, tx_public: &EdwardsPoint) -> Zeroizing<[u8; 32]> {
     let ecdh = Zeroizing::new((self.view.deref() * tx_public).mul_by_cofactor());
+    Zeroizing::new(ecdh.compress().to_bytes())
+  }
+
+  /// [`Self::output_shared_scalar`] from [`Self::derivation`].
+  pub fn shared_scalar(derivation: &[u8; 32], output_index: u64) -> DScalar {
     let mut data = Zeroizing::new(Vec::with_capacity(32 + 10));
-    data.extend_from_slice(&ecdh.compress().to_bytes());
+    data.extend_from_slice(derivation);
     write_varint(output_index, &mut data);
     hash_to_dscalar(&data)
+  }
+
+  /// These keys without the spend key.
+  pub fn without_spend(&self) -> Result<Self> {
+    Self::view_only(self.spend_public.compress().to_bytes(), self.secret_view_bytes(), self.network)
   }
 
   /// The key image of an output whose key is `output_key` and whose key offset

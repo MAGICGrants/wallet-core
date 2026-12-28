@@ -25,6 +25,22 @@ class _Manager extends WalletManager {
   /// What the typed unlock throws, if anything.
   Object? unlockThrows;
 
+  /// What the keystore throws when asked, if anything.
+  Object? keystoreThrows;
+
+  /// The wallet is still in an earlier version's files.
+  bool migrating = false;
+
+  /// What opening the wallets ends in.
+  WalletFileException? problem;
+  WalletFileException? _shown;
+
+  @override
+  WalletFileException? get openProblem => _shown;
+
+  @override
+  Future<bool> migrationDue() async => migrating;
+
   int typedUnlocks = 0;
   int reopens = 0;
   int cacheLoads = 0;
@@ -37,6 +53,7 @@ class _Manager extends WalletManager {
 
   @override
   Future<bool> loadStoredPassword() async {
+    if (keystoreThrows case final e?) throw e;
     if (guarded || !keystoreCopy) return false;
     open = true;
     return true;
@@ -46,7 +63,12 @@ class _Manager extends WalletManager {
   bool get isSpendLocked => true;
 
   @override
-  Future<void> unlockSpend() async => reopens++;
+  Future<void> unlockSpend() async {
+    reopens++;
+    _shown = null;
+    await null;
+    _shown = problem;
+  }
 
   @override
   Future<void> loadCachedDisplayState() async => cacheLoads++;
@@ -142,14 +164,66 @@ void main() {
       expect(AppSession.isUnlocked, isFalse);
     });
 
-    testWidgets('passed, but no password in the keystore: fails, not stuck', (tester) async {
+    testWidgets('passed, but no password in the keystore: restoring is the way on', (tester) async {
       device(true);
       manager.keystoreCopy = false;
+      final context = await screen(tester);
+      expect(await unlockAppLockWithDevice(context, reason: 'Unlock'), AppLockUnlock.cannotOpen);
+      expect(AppSession.isUnlocked, isFalse);
+      expect(manager.reopens, 0);
+      expect(walletOpenProblem(context), isNull);
+      expect(walletOffersRestore(context), isTrue);
+    });
+
+    testWidgets('passed, but the keystore failed: not taken for no password', (tester) async {
+      device(true);
+      manager.keystoreThrows = Exception('keystore busy');
       final outcome = await unlockAppLockWithDevice(await screen(tester), reason: 'Unlock');
       expect(outcome, AppLockUnlock.failed);
       expect(AppSession.isUnlocked, isFalse);
-      expect(manager.reopens, 0);
     });
+
+    testWidgets('a wallet that has to move first is waited for', (tester) async {
+      device(true);
+      manager.migrating = true;
+      final context = await screen(tester);
+      final unlock = unlockAppLockWithDevice(context, reason: 'Unlock');
+      await tester.pumpAndSettle();
+      expect(await unlock, AppLockUnlock.unlocked);
+      expect(AppSession.isUnlocked, isTrue);
+    });
+
+    for (final (problem, restore) in [
+      (WalletFileProblem.legacyUnreadable, true),
+      (WalletFileProblem.damaged, true),
+      (WalletFileProblem.newer, false),
+      (WalletFileProblem.io, false),
+      (WalletFileProblem.mismatch, false),
+    ]) {
+      testWidgets('one that cannot be moved ($problem) stays at the lock', (tester) async {
+        device(true);
+        manager
+          ..migrating = true
+          ..problem = WalletFileException(problem);
+        final context = await screen(tester);
+        final unlock = unlockAppLockWithDevice(context, reason: 'Unlock');
+        await tester.pumpAndSettle();
+        expect(await unlock, AppLockUnlock.cannotOpen);
+        expect(AppSession.isUnlocked, isFalse);
+        expect(walletCannotOpen(context), isTrue);
+        expect(walletOpenProblem(context)!.problem, problem);
+        expect(walletOffersRestore(context), restore);
+
+        // Asking again tries the files again, and waits for the answer.
+        manager
+          ..migrating = false
+          ..problem = null;
+        final again = unlockAppLockWithDevice(context, reason: 'Unlock');
+        await tester.pumpAndSettle();
+        expect(await again, AppLockUnlock.unlocked);
+        expect(manager.reopens, 2);
+      });
+    }
 
     testWidgets('with security keys on and the wallet closed, a key comes next', (tester) async {
       device(true);
@@ -194,6 +268,31 @@ void main() {
       manager.unlockThrows = const BoundToAnotherPcException();
       final outcome = await unlockAppLockWithPassword(await screen(tester), 'right');
       expect(outcome, AppLockUnlock.boundToAnotherPc);
+    });
+
+    testWidgets('files that do not open say so, and are tried again', (tester) async {
+      manager
+        ..migrating = true
+        ..problem = const WalletFileException(WalletFileProblem.io);
+      final context = await screen(tester);
+      Future<AppLockUnlock> type() async {
+        final unlock = unlockAppLockWithPassword(context, 'right');
+        await tester.pumpAndSettle();
+        return unlock;
+      }
+
+      expect(await type(), AppLockUnlock.cannotOpen);
+      expect(AppSession.isUnlocked, isFalse);
+      // The password is in memory by now; the files are what is asked again.
+      manager.problem = null;
+      expect(await type(), AppLockUnlock.unlocked);
+      expect((manager.typedUnlocks, manager.reopens), (1, 2));
+    });
+
+    testWidgets('files that would not say whether the password is right', (tester) async {
+      manager.unlockThrows = const WalletFileException(WalletFileProblem.newer);
+      final outcome = await unlockAppLockWithPassword(await screen(tester), 'right');
+      expect(outcome, AppLockUnlock.cannotOpen);
     });
 
     testWidgets('any other failure is an outcome, never a throw', (tester) async {

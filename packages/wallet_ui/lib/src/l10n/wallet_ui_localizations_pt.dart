@@ -1308,4 +1308,77 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   @override
   String get trimDecimalsLoadingNote =>
       'Os preços ainda estão carregando. Até lá, os valores usam os dígitos salvos do último preço, ou mostram todos os dígitos.';
+
+  @override
+  String get tryAgain => 'Tentar Novamente';
+
+  @override
+  String get startupErrorTitle => 'Não Foi Possível Ler os Arquivos da Sua Carteira';
+
+  @override
+  String get walletFilesUnreadable =>
+      'Os arquivos da sua carteira não podem ser lidos agora, ou este dispositivo está sem espaço. Nada foi alterado. Libere espaço e tente novamente.';
+
+  @override
+  String walletFilesNewer(String appName) {
+    return 'Esta carteira foi salva por uma versão mais recente do $appName. Atualize o $appName para abri-la.';
+  }
+
+  @override
+  String walletFilesAlreadyOpen(String appName) {
+    return 'Esta carteira está aberta em outra cópia do $appName. Feche a outra cópia e tente novamente.';
+  }
+
+  @override
+  String get walletFilesWontOpen =>
+      'Os arquivos da sua carteira não podem ser abertos. Você pode restaurar a carteira a partir da frase de recuperação dela. Os arquivos que não podem ser abertos permanecem neste dispositivo.';
+
+  @override
+  String walletFilesMismatch(String appName) {
+    return 'A frase de recuperação salva neste dispositivo é de uma carteira diferente da dos arquivos da sua versão anterior do $appName. Nada foi alterado.';
+  }
+
+  @override
+  String walletFilesOther(String reason) {
+    return 'Sua carteira não pode ser aberta. Nada foi alterado. O motivo informado: $reason';
+  }
+
+  @override
+  String unsendableCoins(String amount) {
+    return '$amount não podem ser enviados por este app. Não estão no seu saldo.';
+  }
+
+  @override
+  String get walletMoveTitle => 'Confira Seu Saldo';
+
+  @override
+  String walletMoveTotals(String appName, String before, String now) {
+    return 'Esta versão do $appName guarda sua carteira em novos arquivos. Seu saldo antes da atualização era $before. Agora é $now.';
+  }
+
+  @override
+  String walletMoveLeftOut(String appName) {
+    return 'Esta versão do $appName guarda sua carteira em novos arquivos, e nem tudo foi levado para eles.';
+  }
+
+  @override
+  String walletMoveNotSent(String amount) {
+    return '$amount não podem ser enviados por este app, então não estão no seu saldo.';
+  }
+
+  @override
+  String walletMoveOtherAccounts(String amount, String appName) {
+    return '$amount estão em outras contas da mesma frase de recuperação, que o $appName não mostra. A carteira oficial do Monero pode mostrá-los e enviá-los.';
+  }
+
+  @override
+  String walletMoveUnusedFiles(String names) {
+    return 'Estes arquivos da versão anterior não foram usados e permanecem neste dispositivo: $names';
+  }
+
+  @override
+  String get walletMoveAccept => 'Está Certo';
+
+  @override
+  String get walletMoveLater => 'Agora Não';
 }

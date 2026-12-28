@@ -74,14 +74,15 @@ void main() {
   /// A synced wallet whose history has [transactions].
   Future<void> openWallet(List<NativeTxInfo> transactions) async {
     connect(wallet);
-    await wallet.restoreFromSeed(
-      seed: MoneroLegacySeed(_legacy25),
-      from: RestorePoint.height(2800000),
-      password: _password,
-    );
-    final path = await wallet.walletPathForType('lws');
-    await File(path).writeAsString('wallet');
-    backend.existingWalletPaths.add(path);
+    if (await wallet.hasExistingWallet()) {
+      await wallet.openExisting(password: _password);
+    } else {
+      await wallet.restoreFromSeed(
+        seed: MoneroLegacySeed(_legacy25),
+        from: RestorePoint.height(2800000),
+        password: _password,
+      );
+    }
     backend.synchronizedValue = true;
     backend.walletHeight = 3000000;
     backend.chainHeight = 3000000;

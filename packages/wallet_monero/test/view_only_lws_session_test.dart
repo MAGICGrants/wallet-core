@@ -33,7 +33,7 @@ void main() {
       useTor: false,
       connectionType: 'lws',
     );
-    backend.existingWalletPaths.add(await main.walletPathForType('lws'));
+    backend.existingWalletPaths.add(await main.resolveWalletPath());
     await main.openExisting(password: 'pw');
     await main.prepareViewOnly();
     await main.closeFiles();

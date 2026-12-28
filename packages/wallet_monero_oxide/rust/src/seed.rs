@@ -12,11 +12,11 @@
 //!
 //! Seed passphrases ("seed offsets") are not supported by this proof of
 //! concept. wallet2 applies them to the derived key with CryptoNight
-//! (`cryptonote::decrypt_key`), and there is no CryptoNight in this crate's
-//! dependency tree yet; a phrase with a passphrase is refused rather than
-//! silently restored to a different wallet.
+//! (`cryptonote::decrypt_key`), which is here only to read wallet2's files
+//! (`legacy`); a phrase with a passphrase is refused rather than silently
+//! restored to a different wallet.
 
-use std::panic::catch_unwind;
+use std::{collections::HashMap, panic::catch_unwind, sync::LazyLock};
 
 use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
@@ -130,6 +130,64 @@ pub fn polyseed_phrase(seed: &Polyseed) -> Zeroizing<String> {
   Zeroizing::new(seed.to_string().nfc().collect())
 }
 
+/// The name [`legacy_language_name`] has for a seed language that wallet2 or
+/// LWSF stored under its name in itself ("Español" for 25 words, "español" for
+/// a Polyseed). Any other name is returned as it is.
+pub fn english_name(stored: &str) -> &str {
+  match stored.to_lowercase().as_str() {
+    "deutsch" => "German",
+    "español" => "Spanish",
+    "français" => "French",
+    "italiano" => "Italian",
+    "nederlands" => "Dutch",
+    "português" => "Portuguese",
+    "русский язык" => "Russian",
+    "日本語" => "Japanese",
+    "한국어" => "Korean",
+    "čeština" => "Czech",
+    "englishold" => "English",
+    "简体中文 (中国)" | "中文(简体)" | "chinese (simplified)" => "Chinese",
+    "中文(繁體)" | "中文(繁体)" => "Chinese (Traditional)",
+    _ => stored,
+  }
+}
+
+/// The phrase of a Polyseed in the 32 bytes the reference library stores one
+/// as, which wallet2 and LWSF keep: "POLYSEED", the features and the birthday
+/// (5 and 10 bits), the secret (19 bytes), 0xff, and a checksum. `language` is
+/// its name as they store it ([`english_name`]). `None` if it is not one this wallet can
+/// write out: the checksum is left to the caller, who has the spend key.
+pub fn polyseed_from_storage(stored: &[u8; 32], language: &str) -> Option<Zeroizing<String>> {
+  const EPOCH: u64 = 1_635_768_000;
+  const TIME_STEP: u64 = 2_629_746;
+  if &stored[..8] != b"POLYSEED" || stored[29] != 0xff {
+    return None;
+  }
+  let packed = u16::from_le_bytes([stored[8], stored[9]]);
+  // Only a seed with no features set: "encrypted" is one, and says that these
+  // words alone are not the wallet.
+  if packed >> 10 != 0 {
+    return None;
+  }
+  let language = match english_name(language) {
+    "Spanish" => PolyLanguage::Spanish,
+    "French" => PolyLanguage::French,
+    "Italian" => PolyLanguage::Italian,
+    "Japanese" => PolyLanguage::Japanese,
+    "Korean" => PolyLanguage::Korean,
+    "Czech" => PolyLanguage::Czech,
+    "Portuguese" => PolyLanguage::Portuguese,
+    "Chinese" => PolyLanguage::ChineseSimplified,
+    "Chinese (Traditional)" => PolyLanguage::ChineseTraditional,
+    _ => PolyLanguage::English,
+  };
+  let mut secret = Zeroizing::new([0u8; 32]);
+  secret[..19].copy_from_slice(&stored[10..29]);
+  // The middle of its month, which the crate rounds back to the same one.
+  let birthday = EPOCH + u64::from(packed & 0x3ff) * TIME_STEP + TIME_STEP / 2;
+  Polyseed::from(language, 0, birthday, secret).ok().map(|seed| polyseed_phrase(&seed))
+}
+
 /// 64 bytes of the reference library's `polyseed_keygen`, for Monero: the
 /// spend key's 32, which are all [`Polyseed::key`] gives, and 32 that no wallet
 /// uses for keys. wallet-core derives its seed secrets from the latter.
@@ -160,14 +218,54 @@ pub fn decode_legacy(
 ) -> Result<(Zeroizing<[u8; 32]>, LegacyLanguage)> {
   refuse_passphrase(passphrase)?;
   let phrase = normalize(phrase.nfc());
-  for language in LEGACY_LANGUAGES {
+  let decode = |language, phrase: &Zeroizing<String>| {
     // The crate panics where three words give a number past 32 bits.
     let decoded = catch_unwind(|| LegacySeed::from_string(language, phrase.clone()));
-    if let Ok(Ok(seed)) = decoded {
-      return Ok((seed.entropy(), language));
+    decoded.ok()?.ok().map(|seed| (seed.entropy(), language))
+  };
+  LEGACY_LANGUAGES
+    .into_iter()
+    .find_map(|language| decode(language, &phrase))
+    .or_else(|| decode(LegacyLanguage::German, &german(&phrase)?))
+    .ok_or_else(|| Error::msg("Electrum-style word list failed verification"))
+}
+
+/// What tells two words of the German list apart.
+const GERMAN_PREFIX: usize = 4;
+
+/// The German list, by the start of each word in lower case. The crate does not
+/// export its lists, but the first of the three words that four bytes give is
+/// the one at their value, for a value within the list.
+static GERMAN: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+  let mut list = HashMap::new();
+  for eight in (0..1626u32).collect::<Vec<_>>().chunks(8) {
+    let mut entropy = Zeroizing::new([0; 32]);
+    for (bytes, number) in entropy.chunks_mut(4).zip(eight) {
+      bytes.copy_from_slice(&number.to_le_bytes());
+    }
+    let seed = LegacySeed::from_entropy(LegacyLanguage::German, entropy);
+    let words = seed.expect("small numbers are canonical").to_string();
+    for word in words.split(' ').step_by(3).take(eight.len()) {
+      list.insert(word.to_lowercase().chars().take(GERMAN_PREFIX).collect(), word.to_owned());
     }
   }
-  Err(Error::msg("Electrum-style word list failed verification"))
+  list
+});
+
+/// `phrase` with every word as the German list spells it, or `None` if one is
+/// not in it. That list alone has capitals, and wallet2 takes its words in any
+/// case, so people type them, and the apps have stored them, in lower case.
+fn german(phrase: &str) -> Option<Zeroizing<String>> {
+  let mut spelled = Zeroizing::new(String::with_capacity(2 * phrase.len()));
+  for word in phrase.split(' ') {
+    let start: Zeroizing<String> =
+      Zeroizing::new(word.to_lowercase().chars().take(GERMAN_PREFIX).collect());
+    if !spelled.is_empty() {
+      spelled.push(' ');
+    }
+    spelled.push_str(GERMAN.get(&*start)?);
+  }
+  Some(spelled)
 }
 
 /// The name a legacy seed's language is stored under in the wallet file.
@@ -339,6 +437,40 @@ mod tests {
       let phrase = legacy_phrase(key, legacy_language_name(decoded), "").unwrap();
       assert_eq!(*phrase, *seed.to_string(), "{language:?}");
     }
+  }
+
+  /// As people type them, and as the apps have stored them. wallet2 takes both.
+  #[test]
+  fn a_german_phrase_is_taken_in_any_case() {
+    let mut capitals = 0;
+    for _ in 0..200 {
+      let seed = LegacySeed::new(&mut OsRng, LegacyLanguage::German);
+      let phrase = seed.to_string();
+      capitals += phrase.chars().filter(|c| c.is_uppercase()).count();
+      let lower = phrase.to_lowercase();
+      let short: Vec<String> =
+        lower.split(' ').map(|word| word.chars().take(4).collect()).collect();
+      for typed in [&phrase, &lower, &phrase.to_uppercase(), &short.join(" ")] {
+        // Uppercase has no single ß to come back from.
+        if typed.contains("SS") && phrase.contains('ß') {
+          continue;
+        }
+        let (key, language) = decode_legacy(typed, "").unwrap();
+        assert_eq!((key, language), (seed.entropy(), LegacyLanguage::German), "{typed}");
+      }
+      // The checksum still counts.
+      let mut words: Vec<_> = lower.split(' ').collect();
+      if words[0] != words[1] {
+        words.swap(0, 1);
+        if let Ok((key, _)) = decode_legacy(&words.join(" "), "") {
+          assert_ne!(key, seed.entropy());
+        }
+      }
+    }
+    assert!(capitals > 1_000, "{capitals}");
+    // Every word of the list was found, and told from the others.
+    assert_eq!(GERMAN.len(), 1626);
+    assert!(german("nosuchword").is_none());
   }
 
   #[test]

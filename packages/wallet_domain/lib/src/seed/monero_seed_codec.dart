@@ -31,6 +31,10 @@ abstract class MoneroSeedCodec {
   /// polyseed decodes too; only its secret is encrypted.
   PolyseedInfo? decodePolyseed(String phrase);
 
+  /// Whether [phrase] is a 25-word seed, checksum included, in any of its
+  /// languages.
+  bool isLegacyPhrase(String phrase);
+
   /// `polyseed_keygen(seed, POLYSEED_MONERO, 64)`: the spend key's 32 bytes,
   /// then 32 no wallet uses for keys. Blocks for 10,000 PBKDF2 rounds. The
   /// caller wipes it. Throws a [FormatException] when [phrase] is not a

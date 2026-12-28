@@ -13,12 +13,55 @@ pub enum ErrorKind {
   NotConnected,
   /// The server answered with this HTTP status.
   Status(u16),
-  /// The wallet file is held by another open wallet ([`crate::file::Lock`]).
+  /// The wallet is held by another open one ([`crate::file::Lock`]).
   AlreadyOpen,
+  /// There is no wallet at the path.
+  Missing,
+  /// There already is one, and this would replace it.
+  Exists,
+  /// Its keys file is intact and has another password.
+  WrongPassword,
+  /// Its keys file is damaged.
+  Damaged,
+  /// Saved by a newer version of the app.
+  Newer,
+  /// The system would not read or write a file: nothing is known to be wrong
+  /// with the wallet.
+  Io,
+  /// None of an earlier app's files opened with this password.
+  LegacyUnreadable,
+  /// The stored seed is not that of an earlier app's files.
+  Mismatch,
+  /// The server has yet to approve a rescan. All it has for now is applied, and
+  /// the connection stands.
+  AwaitingApproval,
   /// The server, proxy or CA bundle changed, or refreshing was paused, while
   /// this was under way ([`crate::wallet::Session`]): it was dropped, and
   /// says nothing about the connection there is now.
   Superseded,
+}
+
+impl ErrorKind {
+  /// The word the Dart layer acts on (`wallet.error_kind`). Only what an open,
+  /// a restore or a migration can end in has one of its own.
+  pub fn word(self) -> &'static str {
+    match self {
+      ErrorKind::AlreadyOpen => "already_open",
+      ErrorKind::Missing => "missing",
+      ErrorKind::Exists => "exists",
+      ErrorKind::WrongPassword => "wrong_password",
+      ErrorKind::Damaged => "damaged",
+      ErrorKind::Newer => "newer",
+      ErrorKind::Io => "io",
+      ErrorKind::LegacyUnreadable => "legacy_unreadable",
+      ErrorKind::Mismatch => "mismatch",
+      ErrorKind::Other
+      | ErrorKind::NotConnected
+      | ErrorKind::Status(_)
+      | ErrorKind::AwaitingApproval
+      | ErrorKind::Superseded => "other",
+    }
+  }
 }
 
 #[derive(Clone, Debug, thiserror::Error)]

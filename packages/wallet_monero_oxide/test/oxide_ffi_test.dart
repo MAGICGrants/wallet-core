@@ -69,6 +69,10 @@ void main() {
       () => parse('{"err":"invalid password"}'),
       throwsA(isA<OxideException>().having((e) => e.message, 'message', 'invalid password')),
     );
+    expect(
+      () => parse('{"err":"disk full","kind":"io"}'),
+      throwsA(isA<OxideException>().having((e) => e.kind, 'kind', 'io')),
+    );
   });
 
   test('values JSON cannot hold are refused', () {
@@ -94,6 +98,7 @@ void main() {
       'network': 2,
       'new_wallet': false,
       'restore_height': 1,
+      'replace': false,
     });
     expect(OxideFfi.callSync('wallet.error', {'wallet': wallet}), '');
     expect(OxideFfi.callSync('wallet.polyseed', {'wallet': wallet, 'passphrase': ''}), phrase);

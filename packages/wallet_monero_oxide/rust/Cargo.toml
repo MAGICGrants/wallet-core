@@ -45,10 +45,23 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Wallet file: Argon2id for the password, XChaCha20-Poly1305 for the contents.
+# Wallet files: Argon2id for the password, XChaCha20-Poly1305 for the contents.
 # `zeroize` in both: neither wipes its keys without it.
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+# BLAKE2b, for the files' checksum and for the keys of those not sealed with the
+# password. argon2 brings the same version.
+blake2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# CBOR (RFC 8949), what the wallet files hold. No dependencies of its own.
+minicbor = { version = "2.3", default-features = false, features = ["alloc"] }
+# Reading the wallet files of wallet2, which the apps used before (`src/legacy`).
+# CryptoNight v0, its password hash: pure Rust, by the Cuprate node's authors,
+# who publish it in their repository only.
+cuprate-cryptonight = { git = "https://github.com/Cuprate/cuprate", rev = "bc059f047651a743565330e8fe533e4f5a81d388" }
+# Its cipher: ChaCha20 with the original 8-byte nonce. The crate
+# chacha20poly1305 is built on, with that variant (`legacy`) turned on.
+chacha20 = { version = "0.10", default-features = false, features = ["cipher", "legacy", "zeroize"] }
+
 # PBKDF2-HMAC-SHA256, for wallet-core's own encrypted files (`src/kdf.rs`).
 # Not the sha2 0.10 monero-oxide uses: 0.11 finds the processor's SHA-256
 # instructions by itself on ARM too, which the round counts are chosen for.

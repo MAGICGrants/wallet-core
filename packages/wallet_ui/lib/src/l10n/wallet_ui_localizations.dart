@@ -2326,6 +2326,108 @@ abstract class WalletUiLocalizations {
   /// In en, this message translates to:
   /// **'Prices are still loading. Until they arrive, amounts use the digits saved from the last price, or show every digit.'**
   String get trimDecimalsLoadingNote;
+
+  /// Button. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Try Again'**
+  String get tryAgain;
+
+  /// Title of the screen shown when the app cannot find out at launch whether there is a wallet. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Can\'t Read Your Wallet\'s Files'**
+  String get startupErrorTitle;
+
+  /// Why a wallet did not open: the system refused a file, or the disk is full. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your wallet\'s files can\'t be read right now, or this device is out of storage. Nothing was changed. Free up some space and try again.'**
+  String get walletFilesUnreadable;
+
+  /// Why a wallet did not open. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'This wallet was saved by a newer version of {appName}. Update {appName} to open it.'**
+  String walletFilesNewer(String appName);
+
+  /// Why a wallet did not open. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'This wallet is open in another copy of {appName}. Close that one and try again.'**
+  String walletFilesAlreadyOpen(String appName);
+
+  /// Why a wallet did not open: no password for it, or damaged files. Above the button Restore Wallet. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your wallet\'s files can\'t be opened. You can restore the wallet from its recovery phrase. The files that can\'t be opened stay on this device.'**
+  String get walletFilesWontOpen;
+
+  /// Why a wallet did not open after an update. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'The recovery phrase saved on this device belongs to another wallet than the files of your earlier version of {appName}. Nothing was changed.'**
+  String walletFilesMismatch(String appName);
+
+  /// Why a wallet did not open, in the library's own words. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your wallet can\'t be opened. Nothing was changed. The reason given: {reason}'**
+  String walletFilesOther(String reason);
+
+  /// Note on a coin's home, for very old coins and ones their sender locked. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'{amount} can\'t be sent from this app. It isn\'t in your balance.'**
+  String unsendableCoins(String amount);
+
+  /// Title of the notice after an update moved the wallet to new files and not everything matched. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Check Your Balance'**
+  String get walletMoveTitle;
+
+  /// Notice after an update: the totals differ. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'This version of {appName} keeps your wallet in new files. Your balance before the update was {before}. Now it is {now}.'**
+  String walletMoveTotals(String appName, String before, String now);
+
+  /// Notice after an update: the totals agree, but something listed below it was left out. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'This version of {appName} keeps your wallet in new files, and not everything came along.'**
+  String walletMoveLeftOut(String appName);
+
+  /// Notice after an update. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'{amount} can\'t be sent from this app, so it isn\'t in your balance.'**
+  String walletMoveNotSent(String amount);
+
+  /// Notice after an update. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'{amount} is in other accounts of the same recovery phrase, which {appName} doesn\'t show. The official Monero wallet can show and send it.'**
+  String walletMoveOtherAccounts(String amount, String appName);
+
+  /// Notice after an update. names is a list of file names. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'These files of the earlier version weren\'t used and stay on this device: {names}'**
+  String walletMoveUnusedFiles(String names);
+
+  /// Button in the notice after an update: the user agrees with the new balance. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'This Is Right'**
+  String get walletMoveAccept;
+
+  /// Button in the notice after an update: hides it until the next launch. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Not Now'**
+  String get walletMoveLater;
 }
 
 class _WalletUiLocalizationsDelegate extends LocalizationsDelegate<WalletUiLocalizations> {

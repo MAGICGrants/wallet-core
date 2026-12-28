@@ -73,7 +73,7 @@ void main() {
     connectionType: type,
   );
 
-  Future<String> pathFor(String type) => wallet.walletPathForType(type);
+  Future<String> walletPath() => wallet.resolveWalletPath();
 
   group('metadata', () {
     test('Monero accepts all three seed formats', () {
@@ -95,17 +95,6 @@ void main() {
       // Height -1 is the mempool. Confirmations there are meaningless, and a
       // reorg can hand back a stale count.
       expect(wallet.isTxConfirmed(_tx(confirmations: 99, height: -1)), isFalse);
-    });
-
-    test('resolveWalletPath follows the current connection type', () async {
-      // Everything destructive in this class; the rebuild, the restore retry,
-      // the deletion sweep; resolves its path through here, so it tracking
-      // the live mode rather than the one at open time is load-bearing.
-      connect();
-      expect(await wallet.resolveWalletPath(), endsWith('/mywallet'));
-
-      connect(type: 'node');
-      expect(await wallet.resolveWalletPath(), endsWith('/mywallet_node'));
     });
 
     test('defers stats only in node mode', () {
@@ -173,95 +162,62 @@ void main() {
     });
   });
 
-  group('the two modes use separate files', () {
-    test('node gets a _node suffix, LWS keeps the base name', () async {
-      expect(await pathFor('lws'), endsWith('/mywallet'));
-      expect(await pathFor('node'), endsWith('/mywallet_node'));
-    });
-
+  group('the two modes share one wallet', () {
     test('a bare wallet name and a coin-suffixed one both round-trip', () async {
-      expect(await pathFor('lws'), endsWith('/mywallet'));
+      expect(await walletPath(), endsWith('/mywallet'));
 
       WalletAppConfig.install(WalletAppConfig.spice, directories: FixedDirectories(tmp));
       final spiceWallet = MoneroWallet(backend: backend);
-      expect(await spiceWallet.walletPathForType('lws'), endsWith('/mywallet_xmr'));
-      expect(await spiceWallet.walletPathForType('node'), endsWith('/mywallet_xmr_node'));
+      expect(await spiceWallet.resolveWalletPath(), endsWith('/mywallet_xmr'));
       spiceWallet.dispose();
     });
 
-    test('each mode asks for its own manager factory', () async {
-      // Both modes have a wallet, so no check reaches the other mode's.
-      backend.existingWalletPaths.addAll([await pathFor('lws'), await pathFor('node')]);
+    test("both modes open the same path, each with its own mode's manager", () async {
+      backend.existingWalletPaths.add(await walletPath());
       connect();
-      await wallet.hasExistingWallet();
-      expect(backend.managersRequested.last, MoneroManagerKind.lws);
-
+      await wallet.openExisting(password: 'pw');
       connect(type: 'node');
-      await wallet.hasExistingWallet();
-      expect(backend.managersRequested.last, MoneroManagerKind.node);
+      await wallet.applyConnectionChange(password: 'pw');
+
+      expect(backend.opens.map((o) => o.path).toSet(), {await walletPath()});
+      expect(backend.opens.map((o) => o.kind), [MoneroManagerKind.lws, MoneroManagerKind.node]);
     });
   });
 
-  group('mode/file mismatch recovery', () {
-    test('adopts the mode that actually has a wallet', () async {
-      // The scenario: persisted mode says LWS, but only a node wallet exists;
-      // an LWS↔node switch interrupted before the new file was written.
-      // Spice reports "no wallet" and sends the user through onboarding on top
-      // of an existing wallet.
-      connect();
-      backend.existingWalletPaths.add(await pathFor('node'));
-
-      expect(await wallet.hasExistingWallet(), isTrue);
-      expect(wallet.connectionType, 'node', reason: 'switched to the mode with a wallet');
-    });
-
-    test("asks the other mode's manager, as it asks this mode's", () async {
-      connect();
-      backend.existingWalletPaths.add(await pathFor('node'));
-
-      await wallet.hasExistingWallet();
-
-      expect(backend.managersRequested, [MoneroManagerKind.lws, MoneroManagerKind.node]);
-      expect(backend.countOf('walletExists'), 2);
-    });
-
-    test('a file the backend does not take for a wallet is no reason to switch', () async {
-      // What is a wallet is the backend's to say. Files of the other mode's
-      // names that it cannot open (another backend's, say) would switch the
-      // mode only for the open to fail.
-      connect();
-      final nodePath = await pathFor('node');
-      await File(nodePath).writeAsString('not a wallet this backend opens');
-      await File('$nodePath.keys').writeAsString('keys');
-
-      expect(await wallet.hasExistingWallet(), isFalse);
-      expect(wallet.connectionType, 'lws', reason: 'nothing the backend could open');
-    });
-
-    test('persists the adopted type, not just in memory', () async {
-      connect();
-      backend.existingWalletPaths.add(await pathFor('node'));
-      await wallet.hasExistingWallet();
-
-      expect(
-        await SharedPreferencesService.get<String>('connectionType'),
-        'node',
-        reason: 'callers reload the connection right after this check',
-      );
-    });
-
-    test('reports no wallet when neither mode has one', () async {
+  group('whether there is a wallet', () {
+    test('is asked by path, whatever the mode, and changes nothing', () async {
       connect();
       expect(await wallet.hasExistingWallet(), isFalse);
-      expect(wallet.connectionType, 'lws', reason: 'nothing to adopt');
+      backend.existingWalletPaths.add(await walletPath());
+
+      for (final type in ['lws', 'node']) {
+        connect(type: type);
+        expect(await wallet.hasExistingWallet(), isTrue);
+        expect(wallet.connectionType, type);
+      }
+      expect(backend.calls.toSet(), {'probeWallet'}, reason: 'only asked');
+      expect(await SharedPreferencesService.get<String>('connectionType'), isNull);
     });
 
-    test('does not switch when the current mode already has a wallet', () async {
+    test("an earlier version's files, of either mode, are one", () async {
       connect();
-      backend.existingWalletPaths.addAll([await pathFor('lws'), await pathFor('node')]);
+      for (final name in [
+        'mywallet',
+        'mywallet.new.unopened',
+        'mywallet_node',
+        'mywallet_node.keys',
+      ]) {
+        final file = File('${tmp.path}/$name')..writeAsStringSync('x');
+        expect(await wallet.hasExistingWallet(), isTrue, reason: name);
+        expect(await wallet.needsMigration(), isTrue, reason: name);
+        file.deleteSync();
+      }
+      expect(await wallet.hasExistingWallet(), isFalse);
+    });
 
-      expect(await wallet.hasExistingWallet(), isTrue);
-      expect(wallet.connectionType, 'lws', reason: 'current mode wins');
+    test('a system that will not say is not a no', () async {
+      backend.probeError = const WalletFileException(WalletFileProblem.io);
+      await expectLater(wallet.hasExistingWallet(), throwsA(isA<WalletFileException>()));
     });
   });
 
@@ -429,43 +385,64 @@ void main() {
   });
 
   group('"file already exists" retry', () {
-    test('clears the mode files and retries once', () async {
-      // The backend refuses to restore onto an existing file, which surfaces as
-      // an unexplained failure the user cannot escape. Spice has no recovery.
+    test('a wallet that is there is never deleted or replaced by a restore', () async {
       connect();
-      final path = await pathFor('lws');
-      await File(path).writeAsString('stale');
-      backend.queuedRestoreErrors.add('file already exists');
+      backend.existingWalletPaths.add(await walletPath());
+      for (final from in [const RestorePoint.height(1), const RestorePoint.newWallet()]) {
+        await expectLater(
+          wallet.restoreFromSeed(seed: const PolyseedSeed(_polyseed), from: from, password: 'pw'),
+          throwsA(
+            isA<WalletFileException>().having(
+              (e) => e.problem,
+              'problem',
+              WalletFileProblem.exists,
+            ),
+          ),
+        );
+      }
+      expect(backend.polyseedRestores.map((r) => r.replace), everyElement(isFalse));
+      expect(backend.deletedWallets, isEmpty);
+      expect(backend.closedWallets, hasLength(2), reason: 'each failed handle is closed');
+    });
 
-      await wallet.restoreFromSeed(
+    test('a rebuild asks the backend to replace it, and deletes nothing itself', () async {
+      connect();
+      backend.existingWalletPaths.add(await walletPath());
+      await wallet.rebuildFromSeed(
         seed: const PolyseedSeed(_polyseed),
-        from: const RestorePoint.height(3000000),
+        from: const RestorePoint.height(1),
         password: 'pw',
       );
-
-      expect(backend.countOf('createWalletFromPolyseed'), 2, reason: 'one retry, not a loop');
+      expect(backend.polyseedRestores.single.replace, isTrue);
+      expect(backend.deletedWallets, isEmpty);
       expect(wallet.isLoaded, isTrue);
     });
 
-    test('a fresh-wallet creation does not retry', () async {
-      // There would be no seed in hand to recover a clobbered file from.
+    test("only a BIP39 phrase comes with a root for the wallet's files", () async {
+      WalletAppConfig.install(WalletAppConfig.skylight, directories: FixedDirectories(tmp));
       connect();
-      backend.queuedRestoreErrors.add('file already exists');
-
-      await expectLater(
-        wallet.restoreFromSeed(
-          seed: const PolyseedSeed(_polyseed),
-          from: const RestorePoint.newWallet(),
-          password: 'pw',
-        ),
-        throwsException,
+      const phrase =
+          'abandon abandon abandon abandon abandon abandon abandon abandon '
+          'abandon abandon abandon about';
+      await wallet.restoreFromSeed(
+        seed: const Bip39Seed(phrase),
+        from: const RestorePoint.height(1),
+        password: 'pw',
       );
-      expect(backend.countOf('createWalletFromPolyseed'), 1);
+      // The value pinned in wallet_domain's seed_secret_test.
+      expect(
+        backend.legacyRestores.single.bip39Root,
+        '07164f6b01d8517e44b760152876d2ce39a3db160ea536b1685570854f14eded',
+      );
+      expect(backend.legacyRestores.single.mnemonic, isNot(phrase), reason: 'the 25 words');
     });
 
     test('an invalid mnemonic reports that, not a generic failure', () async {
       connect();
-      backend.queuedRestoreErrors.add('Failed polyseed decode');
+      backend.queuedRestoreProblems.add((
+        problem: WalletFileProblem.other,
+        error: 'Failed polyseed decode',
+      ));
       await expectLater(
         wallet.restoreFromSeed(
           seed: const PolyseedSeed(_polyseed),
@@ -478,29 +455,22 @@ void main() {
       );
     });
 
-    test('an unreachable server is not treated as a restore failure', () async {
-      // The wallet file is written; the server is just down right now.
+    test('what failed is passed on as the backend named it', () async {
       connect();
-      backend.queuedRestoreErrors.add('No response from HTTP server');
-      await wallet.restoreFromSeed(
-        seed: const PolyseedSeed(_polyseed),
-        from: const RestorePoint.height(1),
-        password: 'pw',
+      backend.queuedRestoreProblems.add((problem: WalletFileProblem.io, error: 'disk full'));
+      await expectLater(
+        wallet.restoreFromSeed(
+          seed: const PolyseedSeed(_polyseed),
+          from: const RestorePoint.height(1),
+          password: 'pw',
+        ),
+        throwsA(
+          isA<WalletFileException>()
+              .having((e) => e.problem, 'problem', WalletFileProblem.io)
+              .having((e) => e.message, 'message', 'disk full'),
+        ),
       );
-      expect(wallet.isLoaded, isTrue);
-    });
-
-    test('a pre-connect "Invalid argument" is not treated as a restore failure', () async {
-      // The LWS rescan restore fires before connect; its pre-connect error
-      // surfaces as "Invalid argument" but the wallet file is written.
-      connect();
-      backend.queuedRestoreErrors.add('Invalid argument');
-      await wallet.restoreFromSeed(
-        seed: const PolyseedSeed(_polyseed),
-        from: const RestorePoint.height(1),
-        password: 'pw',
-      );
-      expect(wallet.isLoaded, isTrue);
+      expect(wallet.isLoaded, isFalse);
     });
 
     test('a bare non-zero status with no message is not fatal on cold start', () async {
@@ -525,7 +495,7 @@ void main() {
       // Two open wallets against one file means two sync loops writing the
       // same cache, and the first is never closed.
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
 
       await wallet.openExisting(password: 'pw');
       await wallet.openExisting(password: 'pw');
@@ -535,11 +505,11 @@ void main() {
 
     test('a mode change does allow a re-open', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
 
       connect(type: 'node');
-      backend.existingWalletPaths.add(await pathFor('node'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
 
       expect(backend.countOf('openWallet'), 2);
@@ -550,106 +520,23 @@ void main() {
       // No file registered, so the fake reports an error string.
       expect(wallet.openExisting(password: 'pw'), throwsException);
     });
-  });
 
-  group('an LWS wallet a failed save left behind', () {
-    // A backend may save to `<path>.new` and rename it over the wallet file,
-    // as lwsf does. lwsf builds before its fix load a `.new` first and stop
-    // when it fails to decrypt, so one cut short by a full disk leaves the
-    // wallet unopenable with a good file right beside it. The fake answers as
-    // those builds do.
-    const decryptFailed = 'Unable to decrypt file (likely bad password)';
-    late String path;
-    late File pending;
-
-    setUp(() async {
+    test('throws what is wrong, whatever the text says, and closes the handle', () async {
       connect();
-      path = await pathFor('lws');
-      backend.existingWalletPaths.add(path);
-      await File(path).writeAsString('the last complete save');
-      pending = File('$path.new');
-      await pending.writeAsString('half a save');
-      backend.openError = (p, password) =>
-          password != 'pw' || File('$p.new').existsSync() ? decryptFailed : null;
-    });
+      backend.existingWalletPaths.add(await walletPath());
+      for (final problem in WalletFileProblem.values) {
+        backend.openProblem = (_, _) => problem;
+        await expectLater(
+          wallet.openExisting(password: 'pw'),
+          throwsA(isA<WalletFileException>().having((e) => e.problem, 'problem', problem)),
+        );
+      }
+      expect(backend.closedWallets, hasLength(WalletFileProblem.values.length));
+      expect(wallet.isLoaded, isFalse);
 
-    test('opens the wallet file past a .new that does not decrypt', () async {
+      backend.openProblem = null;
       await wallet.openExisting(password: 'pw');
-
       expect(wallet.isLoaded, isTrue);
-      expect(backend.countOf('openWallet'), 2);
-      expect(backend.closedWallets, hasLength(1), reason: 'the failed handle is closed');
-      expect(pending.existsSync(), isFalse, reason: 'it did not decrypt with the right password');
-      expect(File('$path.new.unopened').existsSync(), isFalse);
-      expect(File(path).readAsStringSync(), 'the last complete save');
-    });
-
-    test('a wrong password puts the .new back: it may be the newest save', () async {
-      await expectLater(wallet.openExisting(password: 'wrong'), throwsA(isA<FormatException>()));
-
-      expect(pending.readAsStringSync(), 'half a save');
-      expect(File('$path.new.unopened').existsSync(), isFalse);
-    });
-
-    test('a wallet file that will not read either is reported as corrupt', () async {
-      // Typed for the wallet manager, which then rebuilds from the stored seed
-      // if (and only if) the seed store opened with this same password.
-      await pending.delete();
-      backend.openError = (_, _) => 'Expected more bytes in the msgpack stream';
-
-      await expectLater(
-        wallet.openExisting(password: 'pw'),
-        throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('corrupt'))),
-      );
-      expect(backend.countOf('openWallet'), 1, reason: 'no .new, so nothing to retry without');
-    });
-
-    test('a failure that is not about reading the file is left alone', () async {
-      backend.openError = (_, _) => 'Wallet file NetworkType does not match requested';
-
-      await expectLater(
-        wallet.openExisting(password: 'pw'),
-        throwsA(allOf(isException, isNot(isA<FormatException>()))),
-      );
-      expect(backend.countOf('openWallet'), 1);
-      expect(pending.readAsStringSync(), 'half a save');
-    });
-
-    test('node mode is not touched: the pass-over is for LWS files', () async {
-      connect(type: 'node');
-      final nodePath = await pathFor('node');
-      backend.existingWalletPaths.add(nodePath);
-      await File('$nodePath.new').writeAsString('not a save of this wallet');
-      backend.openError = (_, _) => decryptFailed;
-
-      await expectLater(
-        wallet.openExisting(password: 'pw'),
-        throwsA(allOf(isException, isNot(isA<FormatException>()))),
-      );
-      expect(backend.countOf('openWallet'), 1);
-      expect(File('$nodePath.new').existsSync(), isTrue);
-    });
-
-    test('a corrupt-file rebuild clears this mode, .new included, and keeps the other', () async {
-      final nodePath = await pathFor('node');
-      await File(nodePath).writeAsString('node wallet');
-      await File('$nodePath.keys').writeAsString('node keys');
-
-      await wallet.deleteCorruptFiles();
-
-      expect(File(path).existsSync(), isFalse);
-      expect(
-        pending.existsSync(),
-        isFalse,
-        reason: 'an lwsf build before its fix would rename it over the rebuilt file',
-      );
-      expect(File(nodePath).existsSync(), isTrue);
-      expect(File('$nodePath.keys').existsSync(), isTrue);
-    });
-
-    test('deleting the wallet removes the .new too', () async {
-      await wallet.deleteFiles();
-      expect(pending.existsSync(), isFalse);
     });
   });
 
@@ -660,7 +547,7 @@ void main() {
     test('is cached by the open itself, with no load or connect', () async {
       backend.defaultAddress = '4${'d' * 94}';
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
 
       await wallet.openExisting(password: 'pw');
 
@@ -701,7 +588,7 @@ void main() {
 
     test('prefers the backend height when it has one', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       backend.refreshFromBlockHeight = 3111111;
       expect(await wallet.getRestoreHeight(), 3111111);
@@ -711,7 +598,7 @@ void main() {
   group('fee estimation', () {
     test('returns the estimate', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
 
       backend.feeEstimate = BigInt.from(31230000);
@@ -723,7 +610,7 @@ void main() {
 
     test('no estimate is null, never a fee of zero', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
 
       backend.feeEstimate = null;
@@ -736,7 +623,7 @@ void main() {
 
     test('no estimate for an address with a hidden character', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
 
       backend.feeEstimate = BigInt.from(31230000);
@@ -765,7 +652,7 @@ void main() {
 
       test('an empty estimate says so, with the state that decides it', () async {
         connect(type: 'node');
-        backend.existingWalletPaths.add(await pathFor('node'));
+        backend.existingWalletPaths.add(await walletPath());
         await wallet.openExisting(password: 'pw');
 
         backend.feeEstimate = null;
@@ -780,7 +667,7 @@ void main() {
 
       test('a failed estimate logs the reason, and is still no estimate', () async {
         connect();
-        backend.existingWalletPaths.add(await pathFor('lws'));
+        backend.existingWalletPaths.add(await walletPath());
         await wallet.openExisting(password: 'pw');
 
         // How a backend reports an estimate it could not make: it throws, the
@@ -797,7 +684,7 @@ void main() {
 
       test('neither line carries the destination or the amount', () async {
         connect();
-        backend.existingWalletPaths.add(await pathFor('lws'));
+        backend.existingWalletPaths.add(await walletPath());
         await wallet.openExisting(password: 'pw');
 
         backend.feeEstimate = null;
@@ -832,7 +719,7 @@ void main() {
 
     Future<void> openWallet() async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
     }
 
@@ -895,7 +782,7 @@ void main() {
 
     Future<void> openWallet() async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
     }
 
@@ -956,7 +843,7 @@ void main() {
   group('commit gates success on more than errorString', () {
     Future<MoneroPendingTransaction> pending() async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       return await wallet.createTx('4${'A' * 94}', BigInt.from(1000), false)
           as MoneroPendingTransaction;
@@ -1132,7 +1019,7 @@ void main() {
   group('node-mode sync reporting', () {
     test('syncBlocksRemaining is the gap to the daemon height', () async {
       connect(type: 'node');
-      backend.existingWalletPaths.add(await pathFor('node'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       await wallet.connectToDaemonImpl(address: 'n:18081');
 
@@ -1155,7 +1042,7 @@ void main() {
 
     test('is null once synced', () async {
       connect(type: 'node');
-      backend.existingWalletPaths.add(await pathFor('node'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       await wallet.connectToDaemonImpl(address: 'n:18081');
       backend.synchronizedValue = true;
@@ -1166,14 +1053,14 @@ void main() {
 
     test('a node connect starts the native refresh thread; LWS does not', () async {
       connect(type: 'node');
-      backend.existingWalletPaths.add(await pathFor('node'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       await wallet.connectToDaemonImpl(address: 'n:18081');
       expect(backend.called('startRefresh'), isTrue);
 
       backend.reset();
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       await wallet.connectToDaemonImpl(address: 'l:18090');
       expect(backend.called('startRefresh'), isFalse);
@@ -1183,7 +1070,7 @@ void main() {
   group('store', () {
     test('an open wallet is written', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       backend.reset();
 
@@ -1230,7 +1117,7 @@ void main() {
 
     Future<void> openWallet() async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
     }
 
@@ -1698,7 +1585,7 @@ void main() {
     /// `pollSyncStatus` requires before it reads anything.
     Future<void> openNodeWallet() async {
       connect(type: 'node');
-      backend.existingWalletPaths.add(await pathFor('node'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       await wallet.connectToDaemonImpl(address: 'n:18081');
       backend.reset();
@@ -1741,7 +1628,7 @@ void main() {
 
     test('LWS never defers and never catches up — the server does the scanning', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       await wallet.connectToDaemonImpl(address: 'l:18090');
       backend.reset();
@@ -1760,7 +1647,7 @@ void main() {
   group('load pre- and post-loads the subaddress state', () {
     test('persisted state first, the two server probes last', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       await SharedPreferencesService.set<int>('unusedSubaddressIndex', 7);
       backend.reset();
@@ -1794,7 +1681,7 @@ void main() {
         connectionType: 'lws',
       );
       if (open) {
-        backend.existingWalletPaths.add(await w.walletPathForType('lws'));
+        backend.existingWalletPaths.add(await w.resolveWalletPath());
         await w.openExisting(password: 'pw');
       }
       backend.reset();
@@ -1827,7 +1714,7 @@ void main() {
       // An init with the other mode's lightWallet flag fails (wallet2 aborts on
       // it).
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
 
       connect(type: 'node'); // switches desired kind; wallet still LWS-built
@@ -1840,7 +1727,7 @@ void main() {
   group('balances are BigInt end to end', () {
     test('a balance above 2^53 piconero survives', () async {
       connect();
-      backend.existingWalletPaths.add(await pathFor('lws'));
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
       await wallet.connectToDaemonImpl(address: 'l:18090');
 
@@ -1853,82 +1740,56 @@ void main() {
     });
   });
 
-  test('deleteFiles removes both modes plus companions', () async {
-    connect();
-    final lws = await pathFor('lws');
-    final node = await pathFor('node');
-    for (final p in [lws, '$lws.keys', node, '$node.keys', '$node.address.txt']) {
-      await File(p).writeAsString('x');
-    }
-
-    await wallet.deleteFiles();
-
-    for (final p in [lws, '$lws.keys', node, '$node.keys', '$node.address.txt']) {
-      expect(File(p).existsSync(), isFalse, reason: p);
-    }
-  });
-
-  group('the files swept are the ones the backend names', () {
-    // A backend of another layout: a temporary save beside the wallet file and
-    // beside its background copy, and no keys file.
-    List<String> layout(String path) => [
-      path,
-      '$path.tmp',
-      '$path.background',
-      '$path.background.tmp',
-    ];
-
-    late String lws;
-    late String node;
-
-    setUp(() async {
-      backend.walletFilesFor = layout;
+  group('the files are the backend\'s', () {
+    test('a delete is one call, open or not', () async {
       connect();
-      lws = await pathFor('lws');
-      node = await pathFor('node');
-      for (final p in [...layout(lws), ...layout(node), '$lws.keys', '$node.keys']) {
-        await File(p).writeAsString('x');
-      }
-    });
-
-    test('deleting the wallet removes every one in both modes, and nothing else', () async {
-      await wallet.deleteFiles();
-
-      for (final p in [...layout(lws), ...layout(node)]) {
-        expect(File(p).existsSync(), isFalse, reason: p);
-      }
-      expect(File('$lws.keys').existsSync(), isTrue, reason: 'not a name this backend gave');
-      expect(File('$node.keys').existsSync(), isTrue, reason: 'not a name this backend gave');
-    });
-
-    test("a corrupt-file rebuild clears this mode's and keeps the other's", () async {
-      await wallet.deleteCorruptFiles();
-
-      for (final p in layout(lws)) {
-        expect(File(p).existsSync(), isFalse, reason: p);
-      }
-      for (final p in layout(node)) {
-        expect(File(p).existsSync(), isTrue, reason: p);
-      }
-    });
-
-    test("in LWS mode only the node wallet's background copy goes", () async {
-      backend.existingWalletPaths.add(lws);
+      backend.existingWalletPaths.add(await walletPath());
       await wallet.openExisting(password: 'pw');
+      await wallet.deleteFiles();
+      expect(backend.deletedWallets, [await walletPath()]);
+      expect(backend.closedWallets, hasLength(1));
 
-      expect(File('$node.background').existsSync(), isFalse);
-      expect(File('$node.background.tmp').existsSync(), isFalse);
-      expect(File(node).existsSync(), isTrue);
-      expect(File('$node.tmp').existsSync(), isTrue);
+      await wallet.deleteFiles();
+      expect(backend.deletedWallets, hasLength(2), reason: 'and may be run again');
     });
 
-    test("the password files are both modes', less the background copy's", () async {
-      final paths = await wallet.walletPasswordFilePaths();
+    test('a delete that failed says so', () async {
+      connect();
+      backend.atStep = (_) async => throw const WalletFileException(WalletFileProblem.io);
+      await expectLater(wallet.delete(), throwsA(isA<WalletFileException>()));
+    });
 
-      expect(paths, containsAll([lws, '$lws.tmp', node, '$node.tmp']));
-      expect(paths, isNot(contains('$lws.background')));
-      expect(paths, isNot(contains('$node.background.tmp')));
-      expect(paths, isNot(contains('$lws.keys')));
+    test('setting aside leaves the files of an earlier version, and keeps the cache', () async {
+      connect();
+      File('${tmp.path}/xmr_cache').writeAsStringSync('cache');
+      File('${tmp.path}/mywallet').writeAsStringSync('old');
+
+      await wallet.setAsideFiles('7');
+      expect(backend.asideWallets, isEmpty, reason: 'there is no wallet of this version');
+      expect(File('${tmp.path}/mywallet').existsSync(), isTrue);
+      expect(File('${tmp.path}/xmr_cache.aside-7').existsSync(), isTrue);
+
+      backend.existingWalletPaths.add(await walletPath());
+      await wallet.setAsideFiles('8');
+      expect(backend.asideWallets, [await walletPath()]);
+      expect(backend.deletedWallets, isEmpty);
+    });
+
+    test('the password files are the cache and what the backend names', () async {
+      expect(await wallet.walletPasswordFilePaths(), [
+        '${tmp.path}/xmr_cache',
+        ...backend.passwordFiles(await walletPath()),
+      ]);
+    });
+
+    test('a wallet that is there and not open cannot change its password', () async {
+      connect();
+      await wallet.changeWalletPassword(from: 'a', to: 'b');
+      backend.existingWalletPaths.add(await walletPath());
+      await expectLater(wallet.changeWalletPassword(from: 'a', to: 'b'), throwsStateError);
+      await wallet.openExisting(password: 'a');
+      await wallet.changeWalletPassword(from: 'a', to: 'b');
+      expect(backend.walletPasswords.values, contains('b'));
     });
   });
 
@@ -1958,7 +1819,7 @@ void main() {
   test('delete forgets the wallet address it had cached', () async {
     backend.defaultAddress = '4${'c' * 94}';
     connect();
-    backend.existingWalletPaths.add(await pathFor('lws'));
+    backend.existingWalletPaths.add(await walletPath());
     await wallet.openExisting(password: 'pw');
     await wallet.loadPrimaryAddress();
     expect(wallet.getPrimaryAddress(), backend.defaultAddress);

@@ -46,7 +46,7 @@ void main() {
       useTor: false,
       connectionType: 'lws',
     );
-    backend.existingWalletPaths.add(await wallet.walletPathForType('lws'));
+    backend.existingWalletPaths.add(await wallet.resolveWalletPath());
     await wallet.openExisting(password: 'pw');
     await wallet.connectToDaemonImpl(address: 'l:18090');
     await wallet.loadAllStats();

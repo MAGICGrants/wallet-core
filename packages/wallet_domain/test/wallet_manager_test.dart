@@ -541,6 +541,8 @@ void main() {
       );
       expect(fresh.unlockedBalanceBaseUnits, BigInt.zero);
       expect(fresh.totalBalanceBaseUnits, BigInt.zero);
+      // A restore never writes over a wallet that is there.
+      await m.deleteAll();
       m.dispose();
 
       // A typed seed may hold funds the scan has not reached; zero would lie.
@@ -722,7 +724,7 @@ void main() {
 
     test('bootstraps a coin with no file from the stored seed', () async {
       installSpice();
-      final btc = FakeWallet('BTC', existing: true);
+      final btc = FakeWallet('BTC');
       final m = manager([btc])..setWalletPassword('pw');
       await m.restoreAll(
         seed: const Bip39Seed(_bip39),
@@ -742,7 +744,7 @@ void main() {
 
     test('a corrupt wallet file is removed and re-bootstrapped', () async {
       installSpice();
-      final btc = FakeWallet('BTC', existing: true);
+      final btc = FakeWallet('BTC');
       final m = manager([btc])..setWalletPassword('pw');
       await m.restoreAll(
         seed: const Bip39Seed(_bip39),
@@ -762,17 +764,15 @@ void main() {
     });
 
     test('a corrupt-file rebuild removes only what the wallet says is corrupt', () async {
-      // Monero keeps its other mode's file: it opened fine last time and holds
-      // that mode's own transaction keys. Wholesale deletion would lose them.
       installSpice();
-      final xmr = _DeletesCorruptOnly('XMR', existing: true);
+      final xmr = _DeletesCorruptOnly('XMR');
       final m = manager([xmr])..setWalletPassword('pw');
       await m.restoreAll(
         seed: const Bip39Seed(_bip39),
         from: RestorePoint.date(DateTime.utc(2026)),
       );
 
-      xmr.openError = const FormatException('LWS wallet file is corrupt or unreadable: x');
+      xmr.openError = const FormatException('Wallet file is corrupt: x');
       xmr.restores.clear();
       await m.openAll();
 
@@ -1059,10 +1059,9 @@ class _LockableWallet extends FakeWallet {
   }
 }
 
-/// A wallet whose corrupt-file cleanup is narrower than [deleteFiles], as
-/// Monero's is.
+/// A wallet whose corrupt-file cleanup is narrower than [deleteFiles].
 class _DeletesCorruptOnly extends FakeWallet {
-  _DeletesCorruptOnly(super.symbol, {super.existing});
+  _DeletesCorruptOnly(super.symbol);
 
   int corruptDeletes = 0;
 

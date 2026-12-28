@@ -10,6 +10,7 @@ import 'package:wallet_infra/wallet_infra.dart';
 import 'consts.dart';
 import 'height_by_date.dart';
 import 'monero_backend.dart';
+import 'monero_migration.dart';
 import 'native_wallet_registry.dart';
 import 'seed/bip39_legacy.dart';
 
@@ -59,12 +60,15 @@ enum LwsPendingApproval {
 class MoneroWallet extends CryptoWallet {
   /// [backend] is the native layer (wallet_monero_oxide's, on monero-oxide);
   /// [networkTypeOverride] selects testnet (1) or stagenet (2) instead of
-  /// mainnet.
-  MoneroWallet({required this._backend, this._networkTypeOverride}) {
+  /// mainnet. [appVersion] is the app's: a wallet moved over from an earlier
+  /// version's files records which version did it, and only a later one deletes
+  /// those files ([MoneroBackend.tidyLegacyFiles]); without it they stay.
+  MoneroWallet({required this._backend, this._networkTypeOverride, this._appVersion = ''}) {
     _changes = _backend.walletChanges().listen(_onWalletChange);
   }
 
   final MoneroBackend _backend;
+  final String _appVersion;
 
   /// The backend's change notices ([MoneroBackend.walletChanges]).
   late final StreamSubscription<NativeHandle> _changes;
@@ -269,25 +273,15 @@ class MoneroWallet extends CryptoWallet {
 
   // ----- Paths -----
 
-  /// LWS and node keep separate cache files sharing the same keys, so toggling
-  /// between them doesn't force a rescan. The base name comes from the app's
-  /// [WalletFileNamer] so Skylight keeps `mywallet` and Spice `mywallet_xmr`
-  /// and neither has to migrate.
-  Future<String> resolveWalletPath() => walletPathForType(connectionType);
-
-  /// Names the file a given mode would use. [_adoptModeWithExistingWallet] needs
-  /// to ask about the mode that is not current.
-  Future<String> walletPathForType(String type) async {
+  /// Where the backend keeps this wallet: one path for both modes, which share
+  /// the keys and the record of sends and keep a scan each, so toggling between
+  /// them doesn't force a rescan and loses nothing. The base name comes from
+  /// the app's [WalletFileNamer]: Skylight's `mywallet` and Spice's
+  /// `mywallet_xmr`, as in every version.
+  Future<String> resolveWalletPath() async {
     final dir = await getAppDir();
-    final base = WalletAppConfig.instance.walletFileNamer(coinSymbol);
-    return type == 'node' ? '${dir.path}/${base}_node' : '${dir.path}/$base';
+    return '${dir.path}/${WalletAppConfig.instance.walletFileNamer(coinSymbol)}';
   }
-
-  /// The view-only companion wallet `setupBackgroundSync` writes.
-  ///
-  /// The name is wallet2's (`wallet2::make_background_wallet_file_name`), not
-  /// ours, and the backend keeps it; an unattended run opens this path by it.
-  static String backgroundPathFor(String walletPath) => '$walletPath.background';
 
   Future<NativeHandle> _walletManager() async {
     if (_manager != null && _managerKind == _desiredKind) return _manager!;
@@ -299,132 +293,78 @@ class MoneroWallet extends CryptoWallet {
   // ----- Lifecycle -----
 
   @override
-  Future<bool> hasExistingWallet() async {
-    // Which file exists depends on the connection type, so the connection must
-    // be known first. Checking the default LWS path
-    // makes a node wallet look like a fresh install and drops the user into
-    // onboarding on top of an existing wallet.
-    await ensureConnectionLoaded();
-
-    final manager = await _walletManager();
-    final path = await resolveWalletPath();
-
-    if (await _backend.walletExists(manager, path)) return true;
-
-    final error = await _backend.managerErrorString(manager);
-    if (error.isNotEmpty) walletLog(LogLevel.warn, 'walletExists error: $error');
-
-    return _adoptModeWithExistingWallet();
-  }
-
-  /// Recovers from a connection/file mismatch.
-  ///
-  /// When the persisted mode has no wallet file but the other mode does; an
-  /// LWS↔node switch interrupted before the new file was written; switch to the
-  /// mode that has one. Reporting "no wallet" instead sends the user through
-  /// onboarding on top of an existing wallet.
-  Future<bool> _adoptModeWithExistingWallet() async {
-    final otherType = _isNodeMode ? 'lws' : 'node';
-    final otherKind = _isNodeMode ? MoneroManagerKind.lws : MoneroManagerKind.node;
-    final otherPath = await walletPathForType(otherType);
-
-    // The same test [hasExistingWallet] puts to this mode's file, through the
-    // other mode's manager: the backend knows which files are its wallets, and
-    // a file it cannot open (another backend's, say) is worth no switch.
-    final otherManager = await _backend.getWalletManager(otherKind);
-    if (!await _backend.walletExists(otherManager, otherPath)) return false;
-
-    walletLog(
-      LogLevel.warn,
-      'No "$connectionType" wallet file but a "$otherType" one exists; '
-      'switching the connection type to match.',
-    );
-
-    // The adopted mode's *own* server, never the current one. Carrying the
-    // address across the mode change is what pointed a light-wallet session at
-    // the user's node and POSTed the view key to it; the node address stays
-    // parked under `node` until a node wallet file exists to go with it.
-    final adopted = await getPersistedConnectionForType(otherType);
-    setConnection(
-      address: adopted.address,
-      proxyPort: adopted.proxyPort,
-      useTor: adopted.useTor,
-      connectionType: otherType,
-    );
-    // Persisted, not just in memory: callers reload the connection right after.
-    await SharedPreferencesService.set<String>(connPrefKey('connectionType'), otherType);
-    return true;
-  }
+  Future<bool> hasExistingWallet() async => await _probe() != MoneroWalletPresence.none;
 
   @override
-  Future<void> openExisting({required String password}) async {
-    // Opening the same file twice leaves two wallets, and two sync loops,
-    // running against it. The first is never closed and both write the cache.
+  Future<bool> needsMigration() async => await _probe() == MoneroWalletPresence.legacy;
+
+  Future<MoneroWalletPresence> _probe() async => _backend.probeWallet(await resolveWalletPath());
+
+  @override
+  Future<void> openExisting({required String password}) => openWithStoredSeed(password: password);
+
+  /// Opens the wallet, moving it over from an earlier version's files first
+  /// when that is what there is. [stored] is only for that move.
+  @override
+  Future<void> openWithStoredSeed({
+    required String password,
+    ({SeedSource seed, RestorePoint from})? stored,
+  }) async {
+    // The mode decides which scan is opened, so the connection must be known.
+    await ensureConnectionLoaded();
+
+    // Opening the same wallet twice leaves two objects, and two sync loops,
+    // running against it. The first is never closed and both write its files.
     if (_wallet != null && _loadedKind == _desiredKind) {
       walletLog(LogLevel.warn, 'Wallet already open for "$_loadedKind"; skipping re-open.');
       return;
     }
 
-    final manager = await _walletManager();
-
-    // An unattended node-mode run opens the view-only companion instead, with
-    // its own password. Resolved before anything is opened, because it decides
-    // both the path and the password; see [_backgroundOpenTarget].
-    final target = await _backgroundOpenTarget();
-    // And only that: an unattended run never opens the main wallet, which
-    // would put the spend key in a process with no user present. Without the
-    // companion a node run checks nothing ([openViewOnly] skips it), and an LWS
-    // run asks the server with the view key instead.
-    if (unattended && target == null) {
-      throw StateError('An unattended run opens only the view-only background copy');
+    // An unattended run opens the view-only copy instead, and only that: the
+    // main wallet would put the spend key in a process with no user present.
+    // Without the copy a node run checks nothing ([openViewOnly] skips it), and
+    // an LWS run asks the server with the view key instead.
+    if (unattended) {
+      final key = await _backgroundCopyKey();
+      if (key == null || !await _openBackgroundCopy(key)) {
+        throw StateError('An unattended run opens only the view-only background copy');
+      }
+      return;
     }
-    final path = target?.path ?? await resolveWalletPath();
-    final openPassword = target?.password ?? password;
 
-    var wallet = await _backend.openWallet(
+    if (await needsMigration()) await _migrate(password, stored);
+
+    final manager = await _walletManager();
+    final wallet = await _backend.openWallet(
       manager,
-      path: path,
-      password: openPassword,
+      path: await resolveWalletPath(),
+      password: password,
       networkType: networkType,
     );
-    var error = await _backend.walletErrorString(wallet);
-    final lws = target == null && !_isNodeMode;
-    if (error.isNotEmpty && lws && _isUnreadableLwsFile(error)) {
-      final reopened = await _openPassingOverUnfinishedSave(manager, wallet, path, openPassword);
-      if (reopened != null) {
-        wallet = reopened;
-        error = '';
-      }
-    }
-    if (error.isNotEmpty) {
-      walletLog(LogLevel.error, 'openWallet error: $error');
-      if (lws && _isUnreadableLwsFile(error)) {
-        // Typed so the wallet manager rebuilds it from the stored seed, as it
-        // does other coins' damaged files. It does that only when the seed
-        // store opened with this same password, which is what tells a damaged
-        // file from a wrong password: the backend reports both as a failed
-        // decrypt.
-        throw FormatException('LWS wallet file is corrupt or unreadable: $error');
-      }
-      throw Exception('openWallet error: $error');
-    }
+    await _throwIfNotOpen(manager, wallet);
 
-    if (target != null) {
-      // Assert rather than assume. If this file turned out not to be a
-      // background wallet, the run is holding a spendable key with no user
-      // present, the exact posture the whole mechanism exists to prevent, so
-      // it fails rather than carrying on.
-      if (!await _backend.isBackgroundWallet(wallet)) {
-        await _backend.closeWallet(manager, wallet, store: false);
-        throw StateError(
-          'Opened "${path.split('/').last}" for an unattended run and it is not a '
-          'background wallet; refusing to sync with a spendable key.',
-        );
-      }
-      _isBackgroundWallet = true;
-      walletLog(LogLevel.info, 'Unattended run: opened the view-only background cache.');
-    }
+    await _setOpen(manager, wallet);
+    await _readOpenNotes(wallet);
+    await _readMigration(wallet);
+    await _loadUnsendable();
 
+    // With the main wallet open and its password in hand, bring the background
+    // configuration into line with the user's setting.
+    await applyBackgroundSyncSetting(password: password);
+  }
+
+  /// Throws what is wrong with [wallet], closed first, when it did not open.
+  Future<void> _throwIfNotOpen(NativeHandle manager, NativeHandle wallet) async {
+    final problem = await _backend.walletErrorKind(wallet);
+    if (problem == null) return;
+    final error = await _backend.walletErrorString(wallet);
+    await _backend.closeWallet(manager, wallet, store: false);
+    walletLog(LogLevel.error, 'openWallet: ${problem.word}: $error');
+    throw WalletFileException(problem, error);
+  }
+
+  /// [wallet] is the open one from here on.
+  Future<void> _setOpen(NativeHandle manager, NativeHandle wallet) async {
     _wallet = wallet;
     await _listOpen(manager, wallet);
     _history = await _backend.history(wallet);
@@ -437,61 +377,213 @@ class MoneroWallet extends CryptoWallet {
     // reachable it never gets there, leaving the receive screen nothing to show.
     await _refreshSubaddressCache();
     setIsLoaded(true);
-
-    // With the main wallet open and its password in hand, bring the background
-    // configuration into line with the user's setting. Never from an unattended
-    // run: it holds no wallet password, and `setupBackgroundSync` refuses to run
-    // from a background cache anyway.
-    if (target == null) await applyBackgroundSyncSetting(password: password);
   }
 
-  /// Whether [error], from opening an LWS wallet, means the file could not be
-  /// read: it did not decrypt, or what decrypted did not parse. A wrong
-  /// password reads the same as a damaged file here.
-  static bool _isUnreadableLwsFile(String error) {
-    final e = error.toLowerCase();
-    return e.contains('decrypt') ||
-        e.contains('msgpack') ||
-        e.contains('schema') ||
-        e.contains('unable to open wallet file');
+  Set<MoneroOpenNote> _openNotes = const {};
+
+  /// What the last open had to say though it worked: a record of sends and
+  /// notes that was damaged, or a scan that is done again.
+  Set<MoneroOpenNote> get openNotes => _openNotes;
+
+  /// The wallet is open whatever becomes of this.
+  Future<void> _readOpenNotes(NativeHandle wallet) async {
+    try {
+      _openNotes = await _backend.openNotes(wallet);
+      for (final note in _openNotes.difference({MoneroOpenNote.neverSynced})) {
+        walletLog(LogLevel.warn, 'The wallet opened, with: ${note.word}');
+      }
+    } catch (e) {
+      walletLog(LogLevel.warn, 'Could not read what the open had to say: ${e.runtimeType}');
+    }
   }
 
-  /// Opens the LWS wallet at [path] again without its unfinished save, after
-  /// [failed] could not be read; null if that fails too.
-  ///
-  /// A backend may save to `<path>.new` and rename it over the wallet file, as
-  /// lwsf does. A save cut short (a full disk, a kill mid-write) then leaves a
-  /// `.new` that lwsf builds before its fix load first, fail to decrypt, and
-  /// stop at, though the wallet file beside it is intact. So the `.new` is set
-  /// aside and the open tried once more. If that works, the `.new` did not
-  /// decrypt with the password that opens the wallet, and is deleted. If it
-  /// fails as well, the trouble is elsewhere (a wrong password, say), and the
-  /// `.new`, which may be the newest save there is, goes back where it was.
-  Future<NativeHandle?> _openPassingOverUnfinishedSave(
-    NativeHandle manager,
-    NativeHandle failed,
-    String path,
-    String password,
-  ) async {
-    final pending = File('$path.new');
-    if (!await pending.exists()) return null;
+  // ----- Moving over from an earlier version's files -----
+  //
+  // Earlier versions kept a file for each mode, in the formats of the libraries
+  // they used. The backend reads those once and makes this version's files from
+  // them ([MoneroBackend.migrateWallet]); it never writes to them, so the move
+  // can be cut short at any point and starts over at the next unlock. What it
+  // is handed besides is what only the app has: the stored recovery phrase, to
+  // check the files against, and the settings and cache.
+  //
+  // After the first full sync the backend can compare the totals
+  // ([_settleMigration]): the old files are deleted only for a wallet whose new
+  // total is right, or that the user says is ([pendingMigration]).
 
-    await _backend.closeWallet(manager, failed, store: false);
-    final aside = await pending.rename('$path.new.unopened');
-    final wallet = await _backend.openWallet(
-      manager,
-      path: path,
+  Future<void> _migrate(String password, ({SeedSource seed, RestorePoint from})? stored) async {
+    final timer = Stopwatch()..start();
+    final report = await _backend.migrateWallet(
+      await _walletManager(),
+      path: await resolveWalletPath(),
       password: password,
+      seed: stored == null ? null : await _migrationSeed(stored.seed, stored.from),
+      known: await _knownState(),
       networkType: networkType,
     );
-    if ((await _backend.walletErrorString(wallet)).isEmpty) {
-      walletLog(LogLevel.warn, 'Opened the LWS wallet past an unfinished save that would not open');
-      await aside.delete();
-      return wallet;
+    // No amounts, and no file names: one can say which mode was used.
+    walletLog(
+      LogLevel.info,
+      'Moved over from the earlier files in ${timer.elapsedMilliseconds}ms: '
+      'total ${switch (report.matched) {
+        true => 'the same',
+        false => 'not the same',
+        null => 'not compared yet',
+      }}, '
+      'old scan ${report.scanUsed ? 'used' : 'not used'}, '
+      '${report.unusedFiles.length} files not used',
+    );
+  }
+
+  /// [seed] as the backend checks the old files against it. Null, so that they
+  /// go unchecked, for one with an offset passphrase: the phrase alone is then
+  /// another wallet's. Neither app has ever made one.
+  Future<MoneroMigrationSeed?> _migrationSeed(SeedSource seed, RestorePoint from) async {
+    final height = switch (from) {
+      // It keeps its 0 on a restore, where scanning everything is the safe
+      // answer. Here it is only not known, and the old files may know better.
+      RestoreFromSeedBirthday() when seed is! PolyseedSeed => null,
+      _ => await _resolveRestoreHeight(seed, from),
+    };
+    switch (seed) {
+      case Bip39Seed():
+        return MoneroMigrationSeed.bip39(
+          await _legacyFromBip39(seed),
+          bip39Root: await _walletFilesRoot(seed),
+          restoreHeight: height,
+        );
+      case PolyseedSeed() || MoneroLegacySeed() when seed.passphrase.isNotEmpty:
+        walletLog(
+          LogLevel.warn,
+          'The stored seed has a passphrase; not checking files against it.',
+        );
+        return null;
+      case PolyseedSeed():
+        return MoneroMigrationSeed.polyseed(seed.mnemonic, restoreHeight: height);
+      case MoneroLegacySeed():
+        return MoneroMigrationSeed.legacy(seed.mnemonic, restoreHeight: height);
     }
-    await _backend.closeWallet(manager, wallet, store: false);
-    await aside.rename(pending.path);
-    return null;
+  }
+
+  /// What the settings and the encrypted cache know of this wallet. The cache
+  /// is still the earlier version's: the first sync replaces it.
+  Future<MoneroKnownState> _knownState() async {
+    final history = [
+      for (final tx in parseCachedTxHistory(cacheGetString('cachedTxHistory') ?? ''))
+        if (tx.status != TxStatus.failed) tx,
+    ];
+    final height = await SharedPreferencesService.get<int>(prefKey('walletRestoreHeight'));
+    return MoneroKnownState(
+      appVersion: _appVersion,
+      restoreHeight: height == null || height <= 0 ? null : height,
+      highestSubaddress: await SharedPreferencesService.get<int>(prefKey('unusedSubaddressIndex')),
+      oldTotal: BigInt.tryParse(cacheGetString('cachedTotalBalanceUnits') ?? ''),
+      oldTxs: [for (final tx in history) (hash: tx.hash, height: tx.height > 0 ? tx.height : null)],
+      sends: [
+        for (final tx in history)
+          if (tx.direction == txDirectionOutgoing &&
+              (tx.key.isNotEmpty || tx.recipients.isNotEmpty))
+            MoneroKnownSend(
+              hash: tx.hash,
+              txKey: tx.key,
+              destinations: [
+                for (final r in tx.recipients) (address: r.address, amount: r.amountBaseUnits),
+              ],
+              fee: tx.feeBaseUnits,
+              timestamp: tx.timestamp,
+            ),
+      ],
+    );
+  }
+
+  MoneroMigrationState? _migration;
+  WalletMigration? _pendingMigration;
+
+  /// Whether [_migration] is what the open wallet says: until then nobody knows
+  /// whether an earlier version's files are still needed.
+  bool _migrationRead = false;
+
+  /// Whether this launch has asked for the old files to be tidied away.
+  bool _tidied = false;
+
+  @override
+  WalletMigration? get pendingMigration => _pendingMigration;
+
+  @override
+  bool get oldFilesSettled => _migrationRead && (_migration?.accepted ?? true);
+
+  Future<void> _readMigration(NativeHandle wallet) async {
+    _pendingMigration = null;
+    try {
+      _migration = await _backend.migrationState(wallet);
+      _migrationRead = true;
+    } catch (e) {
+      walletLog(LogLevel.warn, 'Could not read the move from the earlier files: ${e.runtimeType}');
+    }
+  }
+
+  /// After a full sync, when there is a total to compare: accepts a move that
+  /// brought everything along, or has [pendingMigration] ask the user; then
+  /// tidies the old files away once their time has come.
+  Future<void> _settleMigration() async {
+    final wallet = _wallet;
+    if (wallet == null || _migration == null || _isBackgroundWallet || _inBackgroundMode) return;
+    // Synced with a server that answers, and the account not waiting for its
+    // operator, who may still have history to add.
+    if (!isSynced || !isConnected || _lwsPendingApproval != null) return;
+
+    if (!oldFilesSettled) {
+      // Asked again: the backend compares the totals as they are now.
+      final migration = await _backend.migrationState(wallet);
+      if (migration == null || !identical(wallet, _wallet)) return;
+      final result = WalletMigration(
+        oldTotal: migration.oldTotal,
+        matched: migration.matched,
+        accepted: migration.accepted,
+        notSent: migration.notSent,
+        otherAccounts: migration.otherAccounts,
+        unusedFiles: migration.unusedFiles,
+      );
+      if (result.needsLook) {
+        if (_pendingMigration == null) {
+          walletLog(LogLevel.warn, 'The move from the earlier files is for the user to look at');
+        }
+        _pendingMigration = result;
+        notifyListeners();
+      } else {
+        await acceptMigration();
+      }
+    }
+
+    if (_tidied || _appVersion.isEmpty || !oldFilesSettled) return;
+    _tidied = true;
+    await _tidyOldFiles(wallet);
+  }
+
+  /// True once the earlier version's files are gone. The wallet then forgets
+  /// that it was moved over from them.
+  Future<bool> _tidyOldFiles(NativeHandle wallet, {bool now = false}) async {
+    if (!await _backend.tidyLegacyFiles(wallet, appVersion: _appVersion, now: now)) return false;
+    if (identical(wallet, _wallet)) _migration = null;
+    walletLog(LogLevel.info, 'Deleted the files of the earlier version');
+    return true;
+  }
+
+  @override
+  Future<void> acceptMigration() async {
+    final wallet = _wallet;
+    if (wallet == null || oldFilesSettled) return;
+    await _backend.acceptMigration(wallet);
+    _migration = await _backend.migrationState(wallet);
+    _pendingMigration = null;
+    notifyListeners();
+  }
+
+  @override
+  Future<bool> dropOldFiles() async {
+    final wallet = _wallet;
+    if (wallet == null || !oldFilesSettled) return false;
+    if (_migration == null) return true;
+    return _tidyOldFiles(wallet, now: true);
   }
 
   /// True when the open wallet is the view-only background cache rather than the
@@ -515,8 +607,8 @@ class MoneroWallet extends CryptoWallet {
   // unattended run has nothing to open the wallet file with. It can still do
   // what a background run is for, noticing incoming payments:
   //
-  //  - **Node mode** opens the view-only background cache, which has its own
-  //    password in the keystore; the same file as without a guard.
+  //  - **Node mode** opens the view-only background copy, whose own key is in
+  //    the keystore; the same copy as without a guard.
   //  - **LWS mode** opens no file. The light-wallet server already holds the
   //    view key and did the scanning, so the run follows it with the address
   //    and view key [prepareViewOnly] kept in the keystore for exactly this:
@@ -570,10 +662,9 @@ class MoneroWallet extends CryptoWallet {
     await ensureConnectionLoaded();
 
     if (_isNodeMode) {
-      // The background cache opens with its own password, never this one.
-      if (await _backgroundOpenTarget() == null) return false;
-      await openExisting(password: '');
-      return true;
+      // The background copy opens with its own key; there is no password here.
+      final key = await _backgroundCopyKey();
+      return key != null && await _openBackgroundCopy(key);
     }
 
     final stored = await WalletSecrets.store.read(_viewOnlyCredentialKey);
@@ -767,18 +858,17 @@ class MoneroWallet extends CryptoWallet {
 
   // ----- Native view-key background sync (node mode only) -----
   //
-  // `setupBackgroundSync` writes a second wallet beside the main one:
-  // `<path>_node.background`, a view-only copy encrypted with the cache
-  // password alone. It holds no spend key.
+  // `setupBackgroundSync` writes a view-only copy of the wallet beside the main
+  // one, under a key of its own that the app keeps in the keystore. It holds no
+  // spend key.
   //
-  // An unattended run opens that file instead of the main wallet, then does what
+  // An unattended run opens that copy instead of the main wallet, then does what
   // the ordinary path does: init, connectToDaemon, startRefresh, store. Do not
   // call `startBackgroundSync` or `stopBackgroundSync`; both refuse a wallet
   // that is already a background wallet.
   //
   // The merge back is automatic: the backend merges the copy into the main
-  // wallet on the next open with the real password, as `wallet2::load`
-  // replays its background cache.
+  // wallet on the next open with the real password.
   //
   // Two costs:
   //
@@ -788,36 +878,66 @@ class MoneroWallet extends CryptoWallet {
   //  - a background wallet does not scan the mempool, so a receipt is noticed
   //    when mined rather than when broadcast. Delayed, not lost.
 
-  /// Secure-storage key for this coin's background-cache password.
-  String get backgroundCachePasswordKey => prefKey('backgroundCachePassword');
+  /// Secure-storage key for the background copy's key.
+  String get backgroundCopyKeyName => prefKey('backgroundCopyKey');
 
-  /// Where an unattended run should open, or null when it should use the normal
-  /// path.
-  ///
-  /// Null unless *all* of: this is an unattended run, the mode is node (LWS
-  /// mode has no background copy), a cache password has been stored, and the
-  /// file exists. In an unattended run any of those missing means XMR is
-  /// skipped, never opened as the main wallet: the copy appears when the app
-  /// next opens the wallet with a sync toggle on ([applyBackgroundSyncSetting]).
-  Future<({String path, String password})?> _backgroundOpenTarget() async {
+  /// Secure-storage key for the password an earlier version's background copy
+  /// was under. Nothing opens that copy any more.
+  String get _oldBackgroundPasswordName => prefKey('backgroundCachePassword');
+
+  /// The background copy's key for an unattended run, or null, with the reason
+  /// logged, when there is nothing for it to open: LWS mode has no copy, and in
+  /// node mode there is none until the app has opened the wallet with a sync
+  /// toggle on ([applyBackgroundSyncSetting]). After an update that moves the
+  /// wallet to new files that means the first unlock: a run before it skips
+  /// Monero.
+  Future<String?> _backgroundCopyKey() async {
     if (!unattended || !_isNodeMode) return null;
+    final key = await WalletSecrets.store.read(backgroundCopyKeyName);
+    if (key != null && key.isNotEmpty) return key;
+    walletLog(
+      LogLevel.info,
+      'Unattended run: skipping; there is no view-only copy to scan with until the app is unlocked.',
+    );
+    return null;
+  }
 
-    final password = await WalletSecrets.store.read(backgroundCachePasswordKey);
-    if (password == null || password.isEmpty) {
-      walletLog(LogLevel.info, 'Unattended run: no background cache password yet; skipping.');
-      return null;
+  /// Opens the view-only copy for an unattended run; false, with the reason
+  /// logged, when it does not open. The run then skips Monero rather than open
+  /// anything else.
+  Future<bool> _openBackgroundCopy(String key) async {
+    if (_wallet != null) return true;
+    final manager = await _walletManager();
+    final wallet = await _backend.openBackgroundWallet(
+      path: await resolveWalletPath(),
+      key: key,
+      networkType: networkType,
+    );
+    final problem = await _backend.walletErrorKind(wallet);
+    if (problem != null) {
+      final error = await _backend.walletErrorString(wallet);
+      await _backend.closeWallet(manager, wallet, store: false);
+      walletLog(
+        LogLevel.warn,
+        'Unattended run: skipping; the view-only copy did not open (${problem.word}: $error)',
+      );
+      return false;
     }
-
-    final path = backgroundPathFor(await resolveWalletPath());
-    // Asked of the backend rather than looked up on disk: what makes a wallet
-    // openable is the backend's own layout and format. Without it the open
-    // fails, and the run skips XMR rather than open anything else.
-    if (!await _backend.walletExists(await _walletManager(), path)) {
-      walletLog(LogLevel.warn, 'Unattended run: no background copy; skipping.');
-      return null;
+    // Assert rather than assume. If this turned out not to be a background
+    // wallet, the run is holding a spendable key with no user present, the
+    // exact posture the whole mechanism exists to prevent, so it fails rather
+    // than carrying on.
+    if (!await _backend.isBackgroundWallet(wallet)) {
+      await _backend.closeWallet(manager, wallet, store: false);
+      throw StateError(
+        'The view-only copy opened for an unattended run is not a background '
+        'wallet; refusing to sync with a spendable key.',
+      );
     }
-
-    return (path: path, password: password);
+    _isBackgroundWallet = true;
+    await _setOpen(manager, wallet);
+    walletLog(LogLevel.info, 'Unattended run: opened the view-only background copy.');
+    return true;
   }
 
   /// Brings the background-sync configuration into line with the user's setting.
@@ -842,9 +962,17 @@ class MoneroWallet extends CryptoWallet {
   Future<void> applyBackgroundSyncSetting({required String password}) async {
     // LWS mode has no background sync, and the contract leaves the calls below
     // unanswered there ([MoneroBackend.setupBackgroundSync]): a backend may
-    // report success while doing nothing, and an answer like lwsf's
-    // `reusePassword` would make the teardown branch below fire on every open.
-    if (!_isNodeMode) return _deleteNodeBackgroundCopy();
+    // report success while doing nothing. Switching away from node mode has
+    // taken the copy down ([_rebuildForConnectionType]); its key goes here too,
+    // in case that failed, and without it nothing opens the copy.
+    if (!_isNodeMode) {
+      try {
+        await WalletSecrets.store.delete(backgroundCopyKeyName);
+      } catch (e) {
+        walletLog(LogLevel.warn, "Could not delete the background copy's key: ${e.runtimeType}");
+      }
+      return;
+    }
 
     final wallet = _wallet;
     if (wallet == null) return;
@@ -860,20 +988,23 @@ class MoneroWallet extends CryptoWallet {
       final configured = await _backend.getBackgroundSyncType(wallet);
 
       if (enabled == (configured == MoneroBackgroundSyncType.customPassword)) {
-        // Set up, but not with anything we hold: the copy's password is no
-        // longer stored, or the backend cannot find the copy. A backend that
-        // ignores "off" and keeps the copy, for one, leaves it "set up" after
-        // its password is dropped. Nothing would set it up again, so
-        // unattended runs would skip Monero for good. Setting it up again
-        // replaces the copy.
-        if (!enabled || await _backgroundCopyUsable()) return;
-        walletLog(LogLevel.warn, 'Background copy cannot be opened; setting it up again.');
+        if (!enabled) return;
+        // Set up already: the wallet knows the copy's key, and the keystore
+        // must have the same one. It has not after a move to another phone,
+        // say, whose keystore did not come along, and unattended runs would
+        // skip Monero for good.
+        final key = await _backend.backgroundKey(wallet);
+        if (key != null && key.isNotEmpty) {
+          await _keepBackgroundCopyKey(key);
+          return;
+        }
+        walletLog(LogLevel.warn, 'The background copy has no key; setting it up again.');
       }
 
       // Hold the timers off across the whole transition. `setupBackgroundSync`
       // replaces the background copy *and* rewrites the main wallet file, and
       // the contract does not promise that a backend serialises it with
-      // `store` (wallet2's store takes no lock at all), so a timer-driven
+      // `store`, so a timer-driven
       // `store()` landing in the middle could be two writers on the same
       // files. Re-entrant, so the connection-change rebuild can still call the
       // open path inside its own suspension.
@@ -889,104 +1020,65 @@ class MoneroWallet extends CryptoWallet {
     }
   }
 
-  /// Whether an unattended run can open the background copy: its password is
-  /// stored and the backend finds the copy.
-  Future<bool> _backgroundCopyUsable() async {
-    final password = await WalletSecrets.store.read(backgroundCachePasswordKey);
-    if (password == null || password.isEmpty) return false;
-    return _backend.walletExists(
-      await _walletManager(),
-      backgroundPathFor(await resolveWalletPath()),
-    );
-  }
-
-  /// LWS mode: removes the node wallet's background copy, every file of it the
-  /// backend names, which nothing reads in this mode. Left behind it is a copy
-  /// of this wallet's view key and history, and one written by a backend that
-  /// ignored "off" may be under an empty password, readable to anyone with the
-  /// files. Node mode sets a new one up when a sync toggle needs it
-  /// ([_backgroundCopyUsable]).
-  Future<void> _deleteNodeBackgroundCopy() async {
-    for (final path in _backgroundFilesFor(await walletPathForType('node'))) {
-      final file = File(path);
-      try {
-        if (await file.exists()) await file.delete();
-      } catch (e) {
-        walletLog(LogLevel.warn, 'Could not delete a stale background file: ${e.runtimeType}');
-      }
-    }
+  /// Keeps the background copy's [key] where an unattended run finds it.
+  Future<void> _keepBackgroundCopyKey(String key) async {
+    if (await WalletSecrets.store.read(backgroundCopyKeyName) == key) return;
+    await WalletSecrets.store.write(backgroundCopyKeyName, key);
+    await WalletSecrets.store.delete(_oldBackgroundPasswordName);
   }
 
   Future<void> _setUpBackgroundSync(NativeHandle wallet, String walletPassword) async {
-    // A fresh secret rather than Cake's empty string. The background cache
-    // carries the private view key, so anyone who can read the file can see
-    // every transaction this wallet has ever received; an empty password means a
-    // key derived from nothing. The point of the separate password is that it
-    // can be readable while the wallet password is not, not that it be absent.
-    var cachePassword = await WalletSecrets.store.read(backgroundCachePasswordKey);
-    if (cachePassword == null || cachePassword.isEmpty || cachePassword == walletPassword) {
-      cachePassword = genWalletPassword();
-      // Stored first. A cache written under a password we then failed to save is
-      // a file nothing can ever open, and the recovery is a re-setup that
-      // discards whatever it scanned.
-      await WalletSecrets.store.write(backgroundCachePasswordKey, cachePassword);
-    }
-
-    // The backend refuses the setup when the two match, and `genWalletPassword`
-    // is 128 random bits, so this is a guard against a caller rather than
-    // against luck.
-    if (cachePassword == walletPassword) {
-      walletLog(LogLevel.error, 'background cache password matches the wallet password; skipping.');
-      return;
-    }
-
-    final ok = await _backend.setupBackgroundSync(
+    final key = await _backend.setupBackgroundSync(
       wallet,
       type: MoneroBackgroundSyncType.customPassword,
       walletPassword: walletPassword,
-      backgroundCachePassword: cachePassword,
     );
-    if (!ok) {
-      final error = await _backend.walletErrorString(wallet);
-      walletLog(LogLevel.warn, 'setupBackgroundSync failed: $error');
+    if (key == null || key.isEmpty) {
+      walletLog(LogLevel.warn, 'setupBackgroundSync gave no key: ${await _walletError()}');
       return;
     }
-    walletLog(LogLevel.info, 'View-only background cache configured.');
+    await _keepBackgroundCopyKey(key);
+    walletLog(LogLevel.info, 'View-only background copy configured.');
   }
 
   Future<void> _tearDownBackgroundSync(NativeHandle wallet, String walletPassword) async {
-    // `off` deletes the background copy and rewrites the main wallet file
-    // without the copy's key.
-    final ok = await _backend.setupBackgroundSync(
+    // `off` deletes the background copy, and the main wallet forgets its key.
+    await _backend.setupBackgroundSync(
       wallet,
       type: MoneroBackgroundSyncType.off,
       walletPassword: walletPassword,
-      // Unused by `off`, but never empty: a backend that wrote a copy anyway
-      // must key it off a random secret we don't store, not nothing.
-      backgroundCachePassword: genWalletPassword(),
     );
-    if (!ok) {
-      walletLog(LogLevel.warn, 'disabling background sync failed: ${await _walletError()}');
-      return;
-    }
 
-    // Only drop the secret and claim success once the wallet actually reports off.
+    // Only drop the key and claim success once the wallet actually reports off.
     if (await _backend.getBackgroundSyncType(wallet) != MoneroBackgroundSyncType.off) {
       walletLog(
         LogLevel.error,
-        'background sync still configured after teardown; keeping the cache secret',
+        'background sync still configured after teardown; keeping the copy\'s key',
       );
       return;
     }
 
-    await WalletSecrets.store.delete(backgroundCachePasswordKey);
-    walletLog(LogLevel.info, 'View-only background cache removed.');
+    await WalletSecrets.store.delete(backgroundCopyKeyName);
+    walletLog(LogLevel.info, 'View-only background copy removed.');
   }
 
   Future<String> _walletError() async {
     final wallet = _wallet;
     if (wallet == null) return '';
     return _backend.walletErrorString(wallet);
+  }
+
+  /// The library decides, as it does when the wallet is made.
+  @override
+  Future<void> checkSeed(SeedSource seed) async {
+    final codec = MoneroSeedCodec.current;
+    final valid = switch (seed) {
+      PolyseedSeed() => codec.decodePolyseed(seed.mnemonic) != null,
+      MoneroLegacySeed() => codec.isLegacyPhrase(seed.mnemonic),
+      // Checked in Dart, where it was told from the others by its checksum.
+      Bip39Seed() => true,
+    };
+    if (!valid) throw const InvalidSeedException();
   }
 
   @override
@@ -999,50 +1091,44 @@ class MoneroWallet extends CryptoWallet {
     await _restoreFromSeed(seed: seed, from: from, password: password);
   }
 
-  /// Restore without the app-restore [SeedPolicy] gate. The LWS↔node rebuild
-  /// recovers the other mode's file from the seed the wallet already holds,
-  /// not a user importing an arbitrary seed, so `acceptedForRestore` must not
-  /// apply. A BIP39-derived Monero wallet reads its own seed back as a 25-word
-  /// legacy seed, which a BIP39-only policy would otherwise reject on a
-  /// mode switch; the format is always one this coin supports.
-  Future<void> _restoreFromSeed({
+  /// Over a wallet of this path that does not open: the backend keeps it until
+  /// the new one is whole and in its place, so nothing is deleted first.
+  @override
+  Future<void> rebuildFromSeed({
     required SeedSource seed,
     required RestorePoint from,
     required String password,
   }) async {
+    checkSeedSupported(seed);
+    await _closeOpenWallet();
+    await _restoreFromSeed(seed: seed, from: from, password: password, replace: true);
+  }
+
+  Future<void> _restoreFromSeed({
+    required SeedSource seed,
+    required RestorePoint from,
+    required String password,
+    bool replace = false,
+  }) async {
     if (password.isEmpty) throw Exception('Password should not be empty.');
+    await ensureConnectionLoaded();
 
     final restoreHeight = await _resolveRestoreHeight(seed, from);
     final isNewWallet = from is RestoreNewWallet;
 
-    var wallet = await _buildFromSeed(
+    final wallet = await _buildFromSeed(
       seed: seed,
       restoreHeight: restoreHeight,
       password: password,
       isNewWallet: isNewWallet,
+      replace: replace,
     );
-
-    // The backend refuses to restore onto an existing wallet file, in
-    // wallet2's words ("file already exists"), which surfaces as an
-    // unexplained failure the user cannot get out of. Reaching here means the
-    // seed itself was accepted (it is decoded before the file is touched), so
-    // the mode's files can be cleared and the restore retried. Not done when
-    // creating: there would be no seed in hand to recover a clobbered file
-    // from.
-    if (!isNewWallet &&
-        (await _backend.walletErrorString(wallet)).contains('file already exists')) {
-      walletLog(LogLevel.warn, 'Restore hit an existing wallet file; clearing and retrying.');
-      await _deleteWalletFilesForCurrentMode();
-      wallet = await _buildFromSeed(
-        seed: seed,
-        restoreHeight: restoreHeight,
-        password: password,
-        isNewWallet: isNewWallet,
-      );
-    }
-
     await _throwIfRestoreFailed(wallet);
 
+    // Made here, so moved over from nothing.
+    _migration = null;
+    _migrationRead = true;
+    _pendingMigration = null;
     _wallet = wallet;
     await _listOpen(await _walletManager(), wallet);
     _history = await _backend.history(wallet);
@@ -1064,8 +1150,7 @@ class MoneroWallet extends CryptoWallet {
         await _backend.setRefreshFromBlockHeight(wallet, restoreHeight);
       }
 
-      // Fallback for getRestoreHeight(), which needs a height to rebuild the
-      // other mode's file from the seed on an LWS↔node switch.
+      // Fallback for getRestoreHeight().
       await SharedPreferencesService.set<int>(prefKey('walletRestoreHeight'), restoreHeight);
     }
 
@@ -1114,6 +1199,7 @@ class MoneroWallet extends CryptoWallet {
     required int restoreHeight,
     required String password,
     required bool isNewWallet,
+    required bool replace,
   }) async {
     final manager = await _walletManager();
     final path = await resolveWalletPath();
@@ -1132,25 +1218,19 @@ class MoneroWallet extends CryptoWallet {
           newWallet: isNewWallet,
           kdfRounds: 1,
           networkType: networkType,
+          replace: replace,
         );
 
       case SeedFormat.bip39:
-        // Monero has no BIP39 entry point; convert to the equivalent legacy
-        // word list first. Done off the UI isolate; mnemonicToSeed is PBKDF2.
-        final mnemonic = seed.mnemonic;
-        final passphrase = seed.passphrase;
-        // Read out here: static state does not cross into the spawned isolate.
-        final codec = MoneroSeedCodec.current;
-        final legacy = await Isolate.run(
-          () => getLegacySeedFromBip39(mnemonic, passphrase: passphrase, codec: codec),
-        );
         return _backend.recoveryWallet(
           manager,
-          mnemonic: legacy,
+          mnemonic: await _legacyFromBip39(seed),
           seedOffset: '',
           restoreHeight: restoreHeight,
           password: password,
           path: path,
+          replace: replace,
+          bip39Root: await _walletFilesRoot(seed),
         );
 
       case SeedFormat.moneroLegacy:
@@ -1161,147 +1241,84 @@ class MoneroWallet extends CryptoWallet {
           restoreHeight: restoreHeight,
           password: password,
           path: path,
+          replace: replace,
         );
     }
   }
 
+  /// Monero has no BIP39 entry point; [seed] as the equivalent legacy word
+  /// list. Off the UI isolate; mnemonicToSeed is PBKDF2.
+  static Future<String> _legacyFromBip39(SeedSource seed) {
+    final mnemonic = seed.mnemonic;
+    final passphrase = seed.passphrase;
+    // Read out here: static state does not cross into the spawned isolate.
+    final codec = MoneroSeedCodec.current;
+    return Isolate.run(
+      () => getLegacySeedFromBip39(mnemonic, passphrase: passphrase, codec: codec),
+    );
+  }
+
+  /// The root of a BIP39 wallet's files, as hex ([SeedPurpose.walletFiles]).
+  /// The backend sees only the 25 words and cannot make it itself.
+  static Future<String> _walletFilesRoot(SeedSource seed) async {
+    final root = await SeedSecret.derive(seed, SeedPurpose.walletFiles);
+    try {
+      return [for (final b in root) b.toRadixString(16).padLeft(2, '0')].join();
+    } finally {
+      wipeBytes(root);
+    }
+  }
+
+  /// Throws when the backend says the wallet was not made. A text left on one
+  /// that was, a server that did not answer say, is no failure: only the
+  /// problem says that.
   Future<void> _throwIfRestoreFailed(NativeHandle wallet) async {
+    final problem = await _backend.walletErrorKind(wallet);
+    if (problem == null) return;
     final error = await _backend.walletErrorString(wallet);
+    await _backend.closeWallet(await _walletManager(), wallet, store: false);
+    walletLog(LogLevel.error, 'Error restoring from seed: ${problem.word}: $error');
 
-    // A backend may ask the light-wallet server for a rescan as part of the
-    // restore, before anything has connected (lwsf does), so a pre-connect
-    // networking error is not a restore failure; the wallet file is written
-    // and the seed was already accepted (decoded before the file is touched).
-    // "No response from HTTP server" and "Invalid argument" are both this
-    // benign case, as is a bare non-zero status with no message, which load()
-    // recovers. Genuine failures always carry a message ("word list failed
-    // verification", "file already exists"), handled below. Empty message ⇒
-    // not fatal, regardless of status.
-    const connectionErrors = ['No response from HTTP server', 'Invalid argument'];
-    if (error.isEmpty || connectionErrors.any(error.contains)) return;
-
+    // A phrase the backend cannot read is no problem with the files, so it has
+    // no word of its own.
     if (error.contains('word list failed verification') ||
         error.contains('Failed polyseed decode')) {
-      throw Exception('Invalid mnemonic.');
+      throw const InvalidSeedException();
     }
-
-    walletLog(LogLevel.error, 'Error restoring from seed: $error');
-    throw Exception('Error restoring from seed: $error');
-  }
-
-  Future<void> _deleteWalletFilesForCurrentMode() async {
-    final path = await resolveWalletPath();
-    for (final p in _walletFilesFor(path)) {
-      final file = File(p);
-      if (await file.exists()) {
-        // Deleting a wallet file is the most destructive thing here, so leave a
-        // trace. Basename only: the full path carries the user's home directory.
-        walletLog(LogLevel.warn, 'Removing wallet file before restore: ${p.split('/').last}');
-        await file.delete();
-      }
-    }
-  }
-
-  /// Every file the backend may keep for one wallet path
-  /// ([MoneroBackend.walletFiles]), background copy included.
-  ///
-  /// The background copy is not optional to sweep. The main wallet file
-  /// carries the key the copy is encrypted with, so a main file replaced
-  /// without it leaves an orphaned copy holding this wallet's view key and the
-  /// transactions it saw; with nothing that will ever open it again to notice.
-  List<String> _walletFilesFor(String path) => _backend.walletFiles(path);
-
-  /// The background copy's share of [_walletFilesFor].
-  List<String> _backgroundFilesFor(String path) {
-    final background = backgroundPathFor(path);
-    return [
-      for (final file in _walletFilesFor(path))
-        if (file.startsWith(background)) file,
-    ];
+    throw WalletFileException(problem, error);
   }
 
   // ----- Wallet password changes -----
 
-  static String _typeOf(MoneroManagerKind kind) => kind == MoneroManagerKind.node ? 'node' : 'lws';
-
-  /// Both modes' files: each mode keeps its own under the wallet password, and
-  /// a switch back opens the other. Every file the backend may keep for each,
-  /// less the background copy's, which has a password of its own, and less a
-  /// lock file (`.lock`): that one is empty, under no password, and while the
-  /// wallet is open Windows lets no one else read it, so copying it for a
-  /// security-key upgrade would fail the upgrade.
+  /// The one file of the wallet that is under its password; the others are
+  /// under keys made from what is in it ([MoneroBackend.passwordFiles]).
   @override
-  Future<List<String>> walletPasswordFilePaths() async {
-    final paths = await super.walletPasswordFilePaths();
-    for (final kind in MoneroManagerKind.values) {
-      final path = await walletPathForType(_typeOf(kind));
-      final background = _backgroundFilesFor(path).toSet();
-      paths.addAll(
-        _walletFilesFor(path)
-            .where((file) => !background.contains(file) && !file.endsWith('.lock')),
-      );
-    }
-    return paths;
-  }
+  Future<List<String>> walletPasswordFilePaths() async => [
+    ...await super.walletPasswordFilePaths(),
+    ..._backend.passwordFiles(await resolveWalletPath()),
+  ];
 
-  /// The open wallet re-encrypts itself ([MoneroBackend.setPassword]); the
-  /// other mode's file, if this wallet ever used one, is opened just to do the
-  /// same.
-  /// The open one failing throws; the other is logged and left, since a file
-  /// that does not open with the old password would not have opened anyway.
+  /// The open wallet re-encrypts itself ([MoneroBackend.setPassword]). One that
+  /// is not open cannot, and would never open again once the app keeps only the
+  /// new password, so that throws.
   @override
   Future<void> changeWalletPassword({required String from, required String to}) async {
     await super.changeWalletPassword(from: from, to: to);
     final wallet = _wallet;
-    final open = wallet != null && !_isBackgroundWallet ? _loadedKind : null;
-    if (wallet != null && open != null) {
-      // Held off from the timers' own stores, as the background-sync setup is:
-      // both write the same files.
-      await runWithSyncSuspended(() async {
-        if (!await _backend.setPassword(wallet, to)) {
-          throw Exception('setPassword failed: ${await _backend.walletErrorString(wallet)}');
-        }
-        // A backend may write the file under the new password only when it
-        // stores ([MoneroBackend.setPassword]).
-        if (!await _backend.store(wallet)) throw Exception('store after setPassword failed');
-      });
+    if (wallet == null || _isBackgroundWallet) {
+      if (!await hasExistingWallet()) return;
+      throw StateError('The Monero wallet is not open; its password cannot change');
     }
-    for (final kind in MoneroManagerKind.values) {
-      if (kind == open) continue;
-      try {
-        await _changeFilePassword(kind, from: from, to: to);
-      } catch (e) {
-        walletLog(LogLevel.warn, 'Left the ${_typeOf(kind)} wallet file as it was: $e');
-      }
-    }
-  }
-
-  /// Re-encrypts a wallet file this session has not opened, through its own
-  /// mode's manager, closing it again without another store.
-  Future<void> _changeFilePassword(
-    MoneroManagerKind kind, {
-    required String from,
-    required String to,
-  }) async {
-    final manager = await _backend.getWalletManager(kind);
-    final path = await walletPathForType(_typeOf(kind));
-    if (!await _backend.walletExists(manager, path)) return;
-    final wallet = await _backend.openWallet(
-      manager,
-      path: path,
-      password: from,
-      networkType: networkType,
-    );
-    try {
-      final error = await _backend.walletErrorString(wallet);
-      if (error.isNotEmpty) throw Exception('openWallet error: $error');
+    // Held off from the timers' own stores, as the background-sync setup is:
+    // both write the same files.
+    await runWithSyncSuspended(() async {
       if (!await _backend.setPassword(wallet, to)) {
         throw Exception('setPassword failed: ${await _backend.walletErrorString(wallet)}');
       }
+      // A backend may write the file under the new password only when it
+      // stores ([MoneroBackend.setPassword]).
       if (!await _backend.store(wallet)) throw Exception('store after setPassword failed');
-    } finally {
-      await _backend.closeWallet(manager, wallet, store: false);
-    }
+    });
   }
 
   /// The polyseed when the wallet was made from one, otherwise the 25-word
@@ -1348,57 +1365,51 @@ class MoneroWallet extends CryptoWallet {
     await load();
   }
 
-  /// Re-opens the wallet for the newly-selected mode.
+  /// Closes the wallet and opens the same one in the newly-selected mode.
   ///
-  /// The two modes keep separate cache files sharing the same keys. If the
-  /// target file doesn't exist yet it is recovered from the open wallet's seed;
-  /// which must be read out *before* the old wallet is closed.
+  /// Both modes share the keys and the record of sends, so a payment sent in
+  /// one keeps its key and payees in the other; only the scan is each mode's
+  /// own. Nothing is restored and nothing deleted.
   Future<void> _rebuildForConnectionType(String password) async {
     final open = _wallet;
     if (open == null) return;
 
-    // Extract the seed while the old-mode wallet is still open.
-    final polyseed = await _backend.getPolyseed(open);
-    final legacy = await _backend.seed(open);
-    final mnemonic = polyseed.isNotEmpty ? polyseed : legacy;
-    final restoreHeight = await getRestoreHeight();
-
-    final seed = polyseed.isNotEmpty ? PolyseedSeed(mnemonic) : MoneroLegacySeed(mnemonic);
-
     // Leaving node mode: dismantle the background configuration while the wallet
-    // that owns it is still open and its password is in hand. The copy belongs
-    // to the node-mode wallet file, and LWS mode neither writes nor reads it,
-    // so left in place it is an orphaned copy of this wallet's view key and the
-    // transactions it saw. `applyBackgroundSyncSetting` mints a fresh copy if
-    // and when node mode comes back.
+    // is still open and its password is in hand. LWS mode neither writes nor
+    // reads the copy, so left in place it is an orphaned copy of this wallet's
+    // view key and the transactions it saw. `applyBackgroundSyncSetting` mints a
+    // fresh copy if and when node mode comes back.
     if (_loadedKind == MoneroManagerKind.node && _desiredKind == MoneroManagerKind.lws) {
-      if (await _backend.getBackgroundSyncType(open) == MoneroBackgroundSyncType.customPassword) {
-        await _tearDownBackgroundSync(open, password);
+      try {
+        if (await _backend.getBackgroundSyncType(open) == MoneroBackgroundSyncType.customPassword) {
+          await _tearDownBackgroundSync(open, password);
+        }
+      } catch (e) {
+        walletLog(LogLevel.warn, 'Could not remove the background copy: ${e.runtimeType}');
       }
     }
 
     _daemonTargetHeight = null;
     _lastDaemonHeightFetch = null;
 
-    final targetPath = await resolveWalletPath();
-    if (await File(targetPath).exists()) {
-      // Close the old wallet first; _walletManager() swaps factory on demand.
-      await _closeOpenWallet();
-      await openExisting(password: password);
-      return;
+    // What this mode has scanned, for the switch back.
+    try {
+      await pauseSync();
+      await store();
+    } catch (e) {
+      walletLog(LogLevel.warn, 'Could not store before the switch: ${e.runtimeType}');
     }
 
-    // Recover the target-mode file from the shared seed. The *existing*
-    // password must be reused; minting a new one would desync the two mode
-    // files permanently, since each is encrypted with its own. Skips the
-    // app-restore policy: the seed came from this wallet, not the user, so a
-    // BIP39-derived wallet reading back as legacy must not be rejected here.
+    // _walletManager() swaps the factory on demand.
     await _closeOpenWallet();
-    await _restoreFromSeed(
-      seed: seed,
-      from: RestorePoint.height(restoreHeight),
-      password: password,
-    );
+    try {
+      await openExisting(password: password);
+    } catch (_) {
+      // Closed, and not open again: say so, rather than look open with no
+      // wallet behind it. The next unlock opens it.
+      setIsLoaded(false);
+      rethrow;
+    }
   }
 
   @override
@@ -1439,6 +1450,11 @@ class MoneroWallet extends CryptoWallet {
     // transaction keys.
     _txKeyCache.clear();
     _keptPayments = null;
+    _migration = null;
+    _migrationRead = false;
+    _pendingMigration = null;
+    _openNotes = const {};
+    _unsendable = BigInt.zero;
   }
 
   @override
@@ -1541,31 +1557,25 @@ class MoneroWallet extends CryptoWallet {
     await _backend.pauseRefresh(wallet);
   }
 
-  /// Only the current mode's files: the one that failed to open. The other
-  /// mode's file, if this wallet ever had one, opened fine the last time and
-  /// holds that mode's own transaction keys and notes.
-  @override
-  Future<void> deleteCorruptFiles() async {
-    await _closeOpenWallet();
-    await _deleteWalletFilesForCurrentMode();
-  }
-
+  /// Everything the backend keeps for this wallet, an earlier version's files
+  /// included.
   @override
   Future<void> deleteFiles() async {
     await _closeOpenWallet();
+    await _backend.deleteWallet(await resolveWalletPath());
+  }
 
-    // Remove both modes' files, every one the backend may keep for them.
-    final current = await resolveWalletPath();
-    final lwsBase = current.endsWith('_node')
-        ? current.substring(0, current.length - '_node'.length)
-        : current;
-
-    for (final base in {lwsBase, '${lwsBase}_node'}) {
-      for (final p in _walletFilesFor(base)) {
-        final file = File(p);
-        if (await file.exists()) await file.delete();
-      }
-    }
+  /// The cache, and the wallet as the backend puts it aside. An earlier
+  /// version's files stay where they are: the wallet made next takes their
+  /// place.
+  @override
+  Future<void> setAsideFiles(String stamp) async {
+    await _closeOpenWallet();
+    await AsideFiles.setAside(await super.walletPasswordFilePaths(), stamp);
+    if (await _probe() != MoneroWalletPresence.current) return;
+    await _backend.setAsideWallet(await resolveWalletPath());
+    // It was the old wallet's copy that this opened.
+    await WalletSecrets.store.delete(backgroundCopyKeyName);
   }
 
   @override
@@ -1578,12 +1588,9 @@ class MoneroWallet extends CryptoWallet {
     ]) {
       await SharedPreferencesService.remove(prefKey(key));
     }
-    // Two secrets, two lifetimes. A deleted wallet that
-    // leaves this behind leaves a live key in the keystore, and the next wallet
-    // on this device inherits it; `_setUpBackgroundSync` reuses a stored
-    // password, so a stranger's cache password would end up encrypting a cache
-    // holding this wallet's view key.
-    await WalletSecrets.store.delete(backgroundCachePasswordKey);
+    // A deleted wallet must not leave a live key in the keystore.
+    await WalletSecrets.store.delete(backgroundCopyKeyName);
+    await WalletSecrets.store.delete(_oldBackgroundPasswordName);
     await WalletSecrets.store.delete(_viewOnlyCredentialKey);
     // The connection settings (address + type + tor/ssl/port) are intentionally
     // kept: deleting the wallet should not wipe them, so the connection-setup
@@ -2021,8 +2028,7 @@ class MoneroWallet extends CryptoWallet {
       final height = await _backend.getRefreshFromBlockHeight(wallet);
       if (height > 0) return height;
     }
-    // Fallback for rebuilding the other mode's file from the seed on an
-    // LWS↔node switch, where the backend reports 0.
+    // The backend reports 0 when the wallet records none.
     return await SharedPreferencesService.get<int>(prefKey('walletRestoreHeight')) ?? 0;
   }
 
@@ -2070,6 +2076,7 @@ class MoneroWallet extends CryptoWallet {
     final previousHeight = syncedHeight;
 
     final stats = await _backend.walletStats(wallet);
+    _setUnsendable(stats.notSent);
     // Height first: the narrowing in [_applySyncedFlag] reads it.
     setSyncedHeight(stats.blockChainHeight);
     _applySyncedFlag(stats.synchronized);
@@ -2080,6 +2087,52 @@ class MoneroWallet extends CryptoWallet {
     }
 
     if (!wasSynced && isSynced) await loadAllStats();
+  }
+
+  BigInt _unsendable = BigInt.zero;
+
+  /// Very old coins, and ones their sender locked, which the backend finds and
+  /// cannot send ([NativeWalletStats.notSent]).
+  @override
+  BigInt get unsendableBaseUnits => _unsendable;
+
+  Future<void> _loadUnsendable() async {
+    final wallet = _wallet;
+    if (wallet == null) return;
+    try {
+      _setUnsendable((await _backend.walletStats(wallet)).notSent);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'Could not read the coins that cannot be sent: ${e.runtimeType}');
+    }
+  }
+
+  void _setUnsendable(BigInt value) {
+    if (_unsendable == value) return;
+    _unsendable = value;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> loadAllStats() async {
+    if (_openNotes.contains(MoneroOpenNote.neverSynced)) {
+      await loadIsSynced();
+      if (isSynced) {
+        _openNotes = _openNotes.difference({MoneroOpenNote.neverSynced});
+      } else if (totalBalanceBaseUnits != null) {
+        // A light wallet no server has answered yet knows of no coins. What is
+        // shown is the last there was (from before the move from an earlier
+        // version's files, say), and stays until there is an answer.
+        if (_wallet != null && _viewOnlyLws == null) await loadUnusedSubaddressIndex();
+        return;
+      }
+    }
+    await super.loadAllStats();
+    await _loadUnsendable();
+    try {
+      await _settleMigration();
+    } catch (e) {
+      walletLog(LogLevel.warn, 'Could not settle the move from the earlier files: $e');
+    }
   }
 
   // ----- Transactions -----

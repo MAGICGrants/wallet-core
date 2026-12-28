@@ -3,19 +3,31 @@
 /// `MoneroWallet` reaches the native wallet library only through this
 /// interface. That is the single change that makes the Monero layer testable:
 /// with a real implementation every method needs the native library, a wallet
-/// file on disk and often a network, so the paths that have actually caused
-/// bugs (a mode/file mismatch, a restore onto an existing file, a double open)
-/// could only be exercised by hand.
+/// on disk and often a network, so the paths that have actually caused bugs (a
+/// restore onto an existing wallet, a double open, a switch of mode) could only
+/// be exercised by hand.
 ///
 /// Two implementations: `OxideMoneroBackend` in wallet_monero_oxide (the real
 /// calls, on monero-oxide) and `FakeMoneroBackend` (scriptable, records calls,
-/// can be told to fail with a specific `errorString`).
+/// can be told to fail with a specific [WalletFileProblem] or `errorString`).
 ///
-/// Much of the contract is wallet2's, and the oxide backend keeps it where
-/// `MoneroWallet` relies on it: the error wording it matches on ("file already
-/// exists", "Failed polyseed decode", "double spend", ...), the shape of
-/// background sync, and the `<wallet>.background` name.
+/// **The backend owns the files.** `MoneroWallet` passes one path, the same in
+/// both modes, and the backend decides what it keeps there: a folder and what
+/// is beside it, and the files of earlier versions, which it reads and never
+/// writes to. What an open, a restore or a move of those files ends in is a
+/// [WalletFileProblem], and the wallet decides on that alone, never on an
+/// error's text. A call that has no wallet to ask ([walletErrorKind]) throws it
+/// as a [WalletFileException].
+///
+/// The rest of the contract is much as wallet2's, and the oxide backend keeps
+/// it where `MoneroWallet` relies on it: the wording of an error in sending or
+/// in a recovery phrase ("Failed polyseed decode", "double spend", ...), and
+/// the shape of background sync.
 library;
+
+import 'package:wallet_domain/wallet_domain.dart' show WalletFileException, WalletFileProblem;
+
+import 'monero_migration.dart';
 
 /// Opaque handle to a native object.
 ///
@@ -91,19 +103,24 @@ class NativeTxInfo {
   final String txKey;
 }
 
-/// The four sync and balance figures, read together in one isolate hop.
+/// The sync and balance figures, read together in one isolate hop.
 class NativeWalletStats {
   const NativeWalletStats({
     required this.synchronized,
     required this.blockChainHeight,
     required this.balance,
     required this.unlockedBalance,
+    required this.notSent,
   });
 
   final bool synchronized;
   final int blockChainHeight;
   final BigInt balance;
   final BigInt unlockedBalance;
+
+  /// Coins that are the wallet's and that this backend cannot send: very old
+  /// ones, and ones their sender locked. They are in neither balance.
+  final BigInt notSent;
 }
 
 /// Which mode a manager opens and makes wallets for: a light-wallet server or
@@ -126,7 +143,7 @@ enum MoneroBackgroundSyncType {
   /// anything was set up).
   reusePassword(1),
 
-  /// The background copy gets its own password, and holds no spend key at all.
+  /// The background copy gets a key of its own, and holds no spend key at all.
   /// This is the one we use.
   customPassword(2);
 
@@ -152,16 +169,45 @@ abstract class MoneroBackend {
 
   Future<NativeHandle> getWalletManager(MoneroManagerKind kind);
 
-  /// Whether [path] holds a wallet, by the backend's own rule: a file there in
-  /// its format, not merely a file of that name.
-  Future<bool> walletExists(NativeHandle manager, String path);
+  /// What is at [path]: a wallet of this version, an earlier version's files,
+  /// or nothing. Goes by the files' names, reads none of them and changes
+  /// nothing, so it says nothing about whether the wallet opens. Throws
+  /// [WalletFileProblem.io] when the system would not say.
+  Future<MoneroWalletPresence> probeWallet(String path);
 
-  /// Every file the backend may keep for the wallet at [path], background copy
-  /// ([setupBackgroundSync]) included, as paths whether or not they exist:
-  /// what has to go for nothing of the wallet to be left behind.
+  /// Deletes everything the backend keeps, or an earlier version kept, for the
+  /// wallet at [path], what was set aside included. The old files go first:
+  /// the other way round, one cut short would find them at the next start and
+  /// bring the wallet back. Closes the wallet if this process has it open.
+  /// Throws when something could not be deleted.
+  Future<void> deleteWallet(String path);
+
+  /// Puts the wallet at [path] out of the way, where only [deleteWallet] finds
+  /// it. Files of an earlier version stay where they are, and mean nothing once
+  /// there is a wallet of this one.
+  Future<void> setAsideWallet(String path);
+
+  /// Moves the wallet at [path] over from an earlier version's files, which it
+  /// only reads: they stay as they are, and cut short at any point the next
+  /// call starts over. [manager]'s mode says whose file is asked first.
+  /// [password] is the one the old files are under, and the new ones will be.
+  /// Leaves nothing open.
   ///
-  /// Synchronous and pure: it names files and reads none.
-  List<String> walletFiles(String path);
+  /// Throws [WalletFileException]: [WalletFileProblem.legacyUnreadable] when
+  /// no old file opens and there is no [seed] to build the wallet from,
+  /// [WalletFileProblem.mismatch] when [seed] is another wallet's.
+  Future<MoneroMigrationReport> migrateWallet(
+    NativeHandle manager, {
+    required String path,
+    required String password,
+    required MoneroMigrationSeed? seed,
+    required MoneroKnownState known,
+    int networkType = 0,
+  });
+
+  /// The files under the wallet password, which a change of it re-encrypts:
+  /// what the security-key upgrade copies first. Names them and reads none.
+  List<String> passwordFiles(String path);
 
   bool addressValid(String address, int networkType);
 
@@ -169,6 +215,10 @@ abstract class MoneroBackend {
 
   Future<int> blockchainHeight(NativeHandle manager);
 
+  /// Opens the wallet at [path] in [manager]'s mode: both modes open the same
+  /// one, each with its own scan. Always returns a handle; [walletErrorKind]
+  /// says whether it opened, and [openNotes] what an open that worked has to
+  /// say.
   Future<NativeHandle> openWallet(
     NativeHandle manager, {
     required String path,
@@ -198,6 +248,13 @@ abstract class MoneroBackend {
   /// [networkType] defaults to mainnet, which is what the apps ship. It is
   /// parameterised so a test wallet can be built on stagenet from a seed
   /// committed in the clear, matching the polyseed factory below.
+  ///
+  /// Without [replace] a wallet already there is left alone, and the answer is
+  /// [WalletFileProblem.exists]. With it, that wallet is kept until the new one
+  /// is whole and in its place.
+  ///
+  /// [bip39Root] is for a BIP39 phrase: the root of the wallet's files
+  /// (`SeedPurpose.walletFiles`), as hex, which the 25 words cannot give.
   Future<NativeHandle> recoveryWallet(
     NativeHandle manager, {
     required String mnemonic,
@@ -206,6 +263,8 @@ abstract class MoneroBackend {
     required String password,
     required String path,
     int networkType = 0,
+    bool replace = false,
+    String? bip39Root,
   });
 
   /// The polyseed factory; the path that makes a polyseed restore possible.
@@ -214,6 +273,8 @@ abstract class MoneroBackend {
   /// the seed has no history, so the backend skips the rescan and ignores
   /// [restoreHeight]. Set it for a seed that *does* have history and the
   /// wallet comes up permanently empty, with no error.
+  ///
+  /// [replace] as in [recoveryWallet].
   Future<NativeHandle> createWalletFromPolyseed(
     NativeHandle manager, {
     required String mnemonic,
@@ -224,13 +285,40 @@ abstract class MoneroBackend {
     required bool newWallet,
     required int kdfRounds,
     int networkType = 0,
+    bool replace = false,
   });
 
   Future<bool> closeWallet(NativeHandle manager, NativeHandle wallet, {required bool store});
 
   // ----- Wallet -----
 
+  /// Why this wallet did not open, or was not made; null when it was. A handle
+  /// with a problem is good for asking about it and closing, and nothing else.
+  Future<WalletFileProblem?> walletErrorKind(NativeHandle wallet);
+
+  /// The last error's text, for the log and the user.
   Future<String> walletErrorString(NativeHandle wallet);
+
+  /// What the open has to say though it worked.
+  Future<Set<MoneroOpenNote>> openNotes(NativeHandle wallet);
+
+  /// The move from an earlier version's files that made this wallet, as its
+  /// own files record it; null for a wallet made by this version.
+  Future<MoneroMigrationState?> migrationState(NativeHandle wallet);
+
+  /// Records that the move is right: the totals agreed, or the user says so.
+  Future<void> acceptMigration(NativeHandle wallet);
+
+  /// Deletes the earlier version's files the wallet was made from, and has the
+  /// wallet forget the move ([migrationState]): true when this call did. Does
+  /// nothing, and answers false, when there is no move on record, or unless it is
+  /// accepted, 30 days have passed, [appVersion] is not the version that made
+  /// it, and the files are as they were when read. Files that were not used
+  /// stay. With [now], neither the time nor the version is asked for: the
+  /// typed password alone may open the old files, and security keys are about
+  /// to take over from it.
+  Future<bool> tidyLegacyFiles(NativeHandle wallet, {required String appVersion, bool now = false});
+
   Future<int> walletStatus(NativeHandle wallet);
 
   Future<void> init(
@@ -250,9 +338,10 @@ abstract class MoneroBackend {
   Future<int> blockChainHeight(NativeHandle wallet);
   Future<int> daemonBlockChainHeight(NativeHandle wallet);
 
-  /// Sync flag, scanned height and both balances in one isolate hop.
+  /// Sync flag, scanned height, both balances and [NativeWalletStats.notSent]
+  /// in one isolate hop.
   ///
-  /// These four are read together on every refresh cycle and two of them on
+  /// These are read together on every refresh cycle and two of them on
   /// every fast poll. Individually they are four `Isolate.run` spawns for four
   /// local reads; the reads are the cheap part.
   ///
@@ -262,38 +351,49 @@ abstract class MoneroBackend {
 
   // ----- Background sync (node mode only) -----
 
-  /// Writes the view-only background copy beside the main wallet.
+  /// Writes the view-only copy of the wallet that an unattended run scans
+  /// with, and answers its key, or null for [MoneroBackgroundSyncType.off],
+  /// which deletes the copy.
   ///
-  /// With [MoneroBackgroundSyncType.customPassword] this writes
-  /// `<path>.background` (wallet2's name for it, which the backend keeps),
-  /// encrypted under [backgroundCachePassword] and holding the view key, the
-  /// public spend key and **no spend key at all**, not an encrypted one. The
-  /// main wallet records the copy's key, so every [store] keeps the copy up to
-  /// date. [MoneroBackgroundSyncType.off] deletes the copy and that record.
+  /// With [MoneroBackgroundSyncType.customPassword] the copy holds the view
+  /// key, the public spend key and **no spend key at all**, not an encrypted
+  /// one. Its key opens that one file and says nothing about the wallet's
+  /// password or any other file; the app keeps it in the keystore, and the main
+  /// wallet can give it again ([backgroundKey]). Every [store] keeps the copy
+  /// up to date.
   ///
-  /// Three things about it are traps:
+  /// Throws when it failed. Two things about it are traps:
   ///
-  /// - It fails (false, the reason in [walletErrorString]) if [walletPassword]
-  ///   equals [backgroundCachePassword].
-  /// - It is **not idempotent** for `customPassword`. As with wallet2, which
-  ///   short-circuits a no-change call for the other two types and never for
-  ///   this one, calling it again replaces the copy, discarding whatever it
-  ///   had scanned. Check [getBackgroundSyncType] first.
+  /// - It is **not idempotent** for `customPassword`: calling it again replaces
+  ///   the copy, discarding whatever it had scanned, and its key. Check
+  ///   [getBackgroundSyncType] first.
   /// - It must never be called in LWS mode, which has no background sync: a
-  ///   backend may answer there without doing anything (lwsf does), implying a
-  ///   protection that is not there.
-  Future<bool> setupBackgroundSync(
+  ///   backend may answer there without doing anything, implying a protection
+  ///   that is not there.
+  Future<String?> setupBackgroundSync(
     NativeHandle wallet, {
     required MoneroBackgroundSyncType type,
     required String walletPassword,
-    required String backgroundCachePassword,
+  });
+
+  /// The key [setupBackgroundSync] answered, from the open main wallet; null
+  /// when there is no copy.
+  Future<String?> backgroundKey(NativeHandle wallet);
+
+  /// Opens the view-only copy of the wallet at [path] by its [key]: all an
+  /// unattended run ever opens. [walletErrorKind] as for [openWallet];
+  /// [WalletFileProblem.missing] when there is no copy.
+  Future<NativeHandle> openBackgroundWallet({
+    required String path,
+    required String key,
+    int networkType = 0,
   });
 
   /// What [setupBackgroundSync] last configured, as the wallet file records it.
   Future<MoneroBackgroundSyncType> getBackgroundSyncType(NativeHandle wallet);
 
-  /// True when the open wallet *is* the background copy, i.e. it was opened
-  /// from `<path>.background` and holds no spend key.
+  /// True when the open wallet *is* the background copy, i.e. it came from
+  /// [openBackgroundWallet] and holds no spend key.
   ///
   /// Used as a post-open assertion rather than a branch: a background run that
   /// believes it opened the view-only file and did not has silently taken the

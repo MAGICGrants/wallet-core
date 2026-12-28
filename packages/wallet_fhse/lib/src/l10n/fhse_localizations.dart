@@ -1034,6 +1034,12 @@ abstract class FhseLocalizations {
   /// In en, this message translates to:
   /// **'Hide PIN'**
   String get hidePin;
+
+  /// Linux/Windows: security keys cannot be turned on until the wallet files of an earlier version are settled. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'An update just moved your wallet to new files. Before you turn security keys on, let the wallet sync, and answer the notice about your balance if there is one.'**
+  String get securityKeysOldFiles;
 }
 
 class _FhseLocalizationsDelegate extends LocalizationsDelegate<FhseLocalizations> {

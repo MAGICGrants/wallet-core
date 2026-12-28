@@ -623,7 +623,8 @@ Future<void> _applyIosBackgroundTasks() async {
 /// task registration, the Continuous Sync service, or a wallet open.
 ///
 /// Whether this is an existing install is read from the wallet files, without
-/// opening any.
+/// opening any. When they cannot be read just now it is left for the next
+/// launch: the app has yet to start, and says itself what is wrong with them.
 Future<void> migrateSyncSettings() async {
   if (await SharedPreferencesService.get<String>(SettingsKeys.syncFrequency) != null) {
     return migrateLegacySyncSettings(existingInstall: true);
@@ -631,6 +632,8 @@ Future<void> migrateSyncSettings() async {
   final probe = WalletManager(coins: BackgroundSync.coins);
   try {
     await migrateLegacySyncSettings(existingInstall: await probe.hasAnyExistingWallet());
+  } catch (e) {
+    log(LogLevel.warn, '[Background sync] The sync settings wait for the next launch: $e');
   } finally {
     probe.dispose();
   }

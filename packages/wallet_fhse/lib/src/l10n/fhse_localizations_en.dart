@@ -596,4 +596,8 @@ class FhseLocalizationsEn extends FhseLocalizations {
 
   @override
   String get hidePin => 'Hide PIN';
+
+  @override
+  String get securityKeysOldFiles =>
+      'An update just moved your wallet to new files. Before you turn security keys on, let the wallet sync, and answer the notice about your balance if there is one.';
 }

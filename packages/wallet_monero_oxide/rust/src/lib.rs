@@ -16,13 +16,17 @@
 
 mod api;
 mod background;
+mod contents;
 mod error;
 mod feed;
 mod file;
+mod files;
 mod http;
 mod kdf;
 mod keys;
+mod legacy;
 mod lws_sync;
+mod migrate;
 mod node;
 mod notify;
 mod secret;

@@ -3,9 +3,10 @@
 //! The same shape as wallet2's custom-password background sync, which the app
 //! is built around:
 //!
-//! - `setupBackgroundSync` writes `<wallet>.background`, a copy holding the
-//!   view key and the public spend key only, encrypted under its own password.
-//!   The main wallet keeps the copy's key and refreshes the copy on every save.
+//! - `setupBackgroundSync` writes `scan-background`, a copy holding the view
+//!   key and the public spend key only, sealed with a key of its own, which the
+//!   app keeps for unattended runs. The main wallet refreshes the copy with
+//!   every save of its scan.
 //! - An unattended run opens the copy, scans with the view key and saves it.
 //! - In-process background mode turns the open main wallet into that copy in
 //!   memory (spend key and seed wiped) and keeps scanning.
@@ -29,14 +30,6 @@ use crate::{
   state::{ChainTx, Mode, SpendCandidate, SpentBy, WalletData, MAX_SUBADDRESS},
 };
 
-/// Where a wallet's background copy lives (wallet2's
-/// `make_background_wallet_file_name`).
-pub fn copy_path(path: &std::path::Path) -> std::path::PathBuf {
-  let mut name = path.as_os_str().to_os_string();
-  name.push(".background");
-  name.into()
-}
-
 fn key_image_of(keys: &AccountKeys, output_key: &str, key_offset: &str) -> Result<String> {
   let key = decompress(
     hex::decode(output_key)
@@ -55,7 +48,7 @@ fn key_image_of(keys: &AccountKeys, output_key: &str, key_offset: &str) -> Resul
 /// `keys` must hold the spend key. Returns whether anything was merged; on an
 /// error `main` is as it was.
 ///
-/// Whoever holds the copy's password can write anything into it, so the copy
+/// Whoever holds the copy's key can write anything into it, so the copy
 /// is checked to be this wallet's (view key, public spend key, network), key
 /// images are computed here rather than taken from it, and its subaddress
 /// count is bounded.
@@ -73,7 +66,10 @@ pub fn merge(main_out: &mut WalletData, copy: &WalletData, keys: &AccountKeys) -
   {
     return Err(Error::msg("background copy belongs to another wallet"));
   }
-  if copy.max_subaddress > MAX_SUBADDRESS {
+  // One that looked for fewer subaddresses than the main wallet has handed out
+  // may have passed over payments to the rest, which taking over its position
+  // would then hide.
+  if !(main.max_subaddress..=MAX_SUBADDRESS).contains(&copy.max_subaddress) {
     return Ok(false);
   }
   if copy.synced_height <= main.synced_height {
@@ -224,7 +220,8 @@ mod tests {
       key_offset: Zeroizing::new(hex::encode(offset.to_bytes())),
       mask: Zeroizing::new(hex::encode([1u8; 32])),
       key_image: String::new(),
-      wallet_output: None,
+      kind: Default::default(),
+      time_lock: 0,
       spent: None,
       burnt: false,
       spend_candidates: vec![],
@@ -249,7 +246,7 @@ mod tests {
         sent_at: 0,
         key_images: vec!["ee".repeat(32)],
         sent_height: 140,
-        failed: false,
+        ..Default::default()
       },
     );
     let copy = main.background_projection(&keys.public_spend_hex());

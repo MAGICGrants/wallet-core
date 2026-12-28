@@ -133,9 +133,13 @@ class AndroidEnvironment {
     final packagePath = (await Isolate.resolvePackageUri(
       Uri.parse('package:build_tool/buildtool.dart'),
     ))!.toFilePath();
-    final selfPath = path.canonicalize(
-      path.join(packagePath, '..', '..', '..', runRustTool),
-    );
+    // wallet-core change: run_build_tool says where it is. Beside this package
+    // there is none when it runs from a copy.
+    final selfPath =
+        Platform.environment['CARGOKIT_RUN_BUILD_TOOL'] ??
+        path.canonicalize(
+          path.join(packagePath, '..', '..', '..', runRustTool),
+        );
 
     // Make sure that run_build_tool is working properly even initially launched directly
     // through dart run.

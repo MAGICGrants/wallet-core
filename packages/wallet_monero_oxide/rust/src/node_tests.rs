@@ -17,7 +17,6 @@ use monero_wallet::{
 };
 
 use crate::{
-  file::FileKey,
   keys::{hash_to_dscalar, mpoint, mscalar, AccountKeys},
   state::{Mode, SeedRecord, SentTx, WalletData},
   test_support::{json, random_keys, random_scalar, serve, serve_counting, temp_path, Handler},
@@ -357,8 +356,9 @@ fn wallet(port: u16, restore: Option<u64>) -> Wallet {
     path: PathBuf::from("/nonexistent/node-test-wallet"),
     keys,
     data,
-    file_key: None,
-    background_key: None,
+    files: None,
+    copy_key: None,
+    notes: vec![],
     background_mode: false,
     daemon_height: 0,
     lws_logged_in: false,
@@ -368,6 +368,7 @@ fn wallet(port: u16, restore: Option<u64>) -> Wallet {
     endpoint: Some((format!("http://127.0.0.1:{port}"), String::new(), false)),
     conn: None,
     connected: false,
+    paused: false,
     pool: Default::default(),
     scanner: None,
     _lock: crate::file::Lock::none(),
@@ -394,7 +395,8 @@ fn owned(keys: &AccountKeys, tx: &str, amount: u64, height: u64, global_index: u
     key_offset: Zeroizing::new(hex::encode(offset.to_bytes())),
     mask: Zeroizing::new(hex::encode(random_scalar().to_bytes())),
     key_image: hex::encode(keys.key_image(&key, &offset).unwrap()),
-    wallet_output: None,
+    kind: Default::default(),
+    time_lock: 0,
     spent: None,
     burnt: false,
     spend_candidates: vec![],
@@ -607,6 +609,7 @@ fn a_burnt_duplicate_does_not_take_the_real_outputs_spend() {
     ringct_after: None,
     miner_tx: [2; 32],
     outputs: vec![],
+    old: vec![],
     spends: vec![([3; 32], 1_000, vec![(image, vec![4_000_000])])],
   };
   let mut index = ScanIndex::new(&w.data);
@@ -627,7 +630,8 @@ fn saving_wallet(port: u16) -> (Wallet, PathBuf) {
   let mut w = wallet(port, Some(1000));
   let path = temp_path("oxide-node-test");
   w.path = path.clone();
-  w.file_key = Some(FileKey::new("test password").unwrap());
+  let public = w.keys.public_spend_hex();
+  w.files = Some(crate::files::create(&path, "test password", &w.data, &public, false).unwrap());
   (w, path)
 }
 
@@ -755,7 +759,7 @@ async fn wallet_with_unmined_send(chain: &Arc<Mutex<Chain>>) -> (Arc<WalletCell>
       sent_at: 0,
       key_images: vec![input],
       sent_height: 1990,
-      failed: false,
+      ..Default::default()
     },
   );
   (WalletCell::new(Ok(w)), hash)
@@ -1061,7 +1065,7 @@ fn scanning_on_several_threads_finds_what_one_thread_finds() {
   let blocks = scannable(&keys, 7000, 5000, &payments);
 
   for threads in [1, 2, 4, 16] {
-    let mut scanner = SubaddressScanner::new(keys.view_pair().unwrap());
+    let mut scanner = SubaddressScanner::new(&keys).unwrap();
     let control = ScanControl::new(threads);
     let scans = scan_blocks(&mut scanner, 0, 7000, blocks.clone(), Some(5000), None, &control);
     let mut found = Vec::new();
@@ -1083,10 +1087,9 @@ fn the_first_block_that_fails_to_scan_is_the_one_reported() {
   for i in [12, 25] {
     blocks[i].block.header.hardfork_version = 17;
   }
-  let scanner = SubaddressScanner::new(keys.view_pair().unwrap());
+  let scanner = SubaddressScanner::new(&keys).unwrap();
   for threads in [1, 4] {
-    let error =
-      scan_outputs(&scanner.scanner, &blocks, 7000, &ScanControl::new(threads)).unwrap_err();
+    let error = scan_outputs(&scanner, &blocks, 7000, &ScanControl::new(threads)).err().unwrap();
     assert!(error.to_string().contains("block 7012"), "{threads} threads: {error}");
   }
 }
@@ -1095,11 +1098,11 @@ fn the_first_block_that_fails_to_scan_is_the_one_reported() {
 fn a_stopped_sync_scans_no_further() {
   let keys = random_keys(Network::Testnet);
   let blocks = scannable(&keys, 7000, 5000, &[Some(0); 30]);
-  let scanner = SubaddressScanner::new(keys.view_pair().unwrap());
+  let scanner = SubaddressScanner::new(&keys).unwrap();
   for threads in [1, 4] {
     let control = ScanControl::new(threads);
     drop(StopOnDrop(control.stop.clone()));
-    let error = scan_outputs(&scanner.scanner, &blocks, 7000, &control).unwrap_err();
+    let error = scan_outputs(&scanner, &blocks, 7000, &control).err().unwrap();
     assert!(error.to_string().contains("stopped"), "{threads} threads: {error}");
   }
 }
@@ -1354,7 +1357,7 @@ fn mine(w: &mut Wallet, height: u64, txs: &[&PoolTx]) {
     output_index_for_first_ringct_output: Some(height * 100),
   };
   w.data.node.next_height = Some(height);
-  let mut scanner = SubaddressScanner::new(w.keys.view_pair().unwrap());
+  let mut scanner = SubaddressScanner::new(&w.keys).unwrap();
   let control = ScanControl::new(1);
   let scans =
     scan_blocks(&mut scanner, 0, height, vec![block], Some(height * 100), previous, &control)
@@ -1392,6 +1395,147 @@ fn of_outputs_that_share_a_key_the_largest_counts() {
   let late = pool_tx(Some((&w.keys, 0)), 9 * XMR, &[], 0, Some(first.tx_public));
   mine(&mut w, 2003, &[&late]);
   assert_eq!((w.data.balance(), received(&w, &late)), (0, 0));
+}
+
+/// A block at `height` that holds `tx` alone besides its miner transaction.
+fn block_with(height: u64, tx: Transaction<Pruned>) -> ScannableBlock {
+  let mut block = fake_block(height as usize, [0; 32], None);
+  block.transactions = vec![[height as u8; 32]];
+  ScannableBlock {
+    block,
+    transactions: vec![tx],
+    output_index_for_first_ringct_output: Some(height * 100),
+  }
+}
+
+fn scan_one(w: &mut Wallet, height: u64, mut block: ScannableBlock) -> Result<()> {
+  let previous = previous_hash(&w.data);
+  block.block.header.previous = previous.unwrap_or([0; 32]);
+  w.data.node.next_height = Some(height);
+  let mut scanner = SubaddressScanner::new(&w.keys).unwrap();
+  let control = ScanControl::new(1);
+  let scans =
+    scan_blocks(&mut scanner, 0, height, vec![block], Some(height * 100), previous, &control)?;
+  let mut index = ScanIndex::new(&w.data);
+  scans.into_iter().try_for_each(|scan| apply_block(w, &mut index, scan))
+}
+
+/// A version 1 transaction with an output of `amount` for `(0, index)`, after
+/// one that is not ours. Also its public key `R` and the output's key.
+fn old_tx(
+  keys: &AccountKeys,
+  index: u32,
+  amount: u64,
+) -> (Transaction<Pruned>, [u8; 32], [u8; 32]) {
+  let r = &random_scalar() * ED25519_BASEPOINT_TABLE;
+  let shared = keys.output_shared_scalar(&r, 1);
+  let key = &shared * ED25519_BASEPOINT_TABLE + keys.subaddress_spend_public(0, index);
+  let (r, key) = (r.compress().to_bytes(), key.compress().to_bytes());
+  let out = |amount, key: [u8; 32]| Output {
+    amount: Some(amount),
+    key: CompressedPoint::from(key),
+    view_tag: None,
+  };
+  let mut extra = vec![1u8];
+  extra.extend_from_slice(&r);
+  let prefix = TransactionPrefix {
+    additional_timelock: Timelock::None,
+    inputs: vec![Input::ToKey {
+      amount: Some(7),
+      key_offsets: vec![1, 2, 3],
+      key_image: CompressedPoint::from(random_point()),
+    }],
+    outputs: vec![out(3, random_point()), out(amount, key)],
+    extra,
+  };
+  (Transaction::V1 { prefix, signatures: () }, r, key)
+}
+
+/// wallet2 shows these. They are kept, apart from the balance and the history.
+#[test]
+fn an_output_of_a_version_1_transaction_is_found_and_kept_apart() {
+  for index in [0, 7] {
+    let mut w = wallet(1, Some(2000));
+    let (tx, _, key) = old_tx(&w.keys, index, 5 * XMR);
+    scan_one(&mut w, 2000, block_with(2000, tx)).unwrap();
+    let [output] = w.data.outputs.as_slice() else { panic!("{}", w.data.outputs.len()) };
+    assert_eq!((output.kind, output.amount, output.subaddress), (OutputKind::Old, 5 * XMR, index));
+    assert_eq!((output.index_in_tx, output.output_key.as_str()), (1, hex::encode(key).as_str()));
+    let image = output.key_image.clone();
+    assert_eq!((w.data.balance(), w.data.not_sent()), (0, 5 * XMR));
+    assert!(w.data.txs.is_empty() && w.data.unlocked(9_000).is_empty());
+
+    // Moved with another wallet: seen by its key image.
+    let spend = pool_tx(None, 0, &[&image], 0, None);
+    mine(&mut w, 2001, &[&spend]);
+    assert_eq!((w.data.balance(), w.data.not_sent()), (0, 0));
+  }
+}
+
+#[test]
+fn a_payment_with_a_time_lock_is_kept_apart_whether_or_not_it_ran_out() {
+  let locks = [Timelock::Block(1_000), Timelock::Block(9_000_000), Timelock::Time(1_600_000_000)];
+  for (lock, value) in locks.into_iter().zip([1_000, 9_000_000, 1_600_000_000]) {
+    let mut w = wallet(1, Some(2000));
+    let paid = pool_tx(Some((&w.keys, 0)), 3 * XMR, &[], 0, None);
+    let bytes = hex::decode(paid.reply["pruned_as_hex"].as_str().unwrap()).unwrap();
+    let mut tx = Transaction::<Pruned>::read(&mut bytes.as_slice()).unwrap();
+    let Transaction::V2 { prefix, .. } = &mut tx else { unreachable!() };
+    prefix.additional_timelock = lock;
+    scan_one(&mut w, 2000, block_with(2000, tx)).unwrap();
+    let [output] = w.data.outputs.as_slice() else { panic!("not found") };
+    assert_eq!((output.kind, output.time_lock), (OutputKind::TimeLocked, value));
+    assert_eq!((w.data.balance(), w.data.not_sent()), (0, 3 * XMR));
+    assert!(w.data.txs.is_empty() && w.data.unlocked(u64::MAX).is_empty());
+  }
+}
+
+/// Outputs that share a key share its key image, whatever their kinds.
+#[test]
+fn the_kinds_that_are_not_sent_count_among_outputs_that_share_a_key() {
+  let mut w = wallet(1, Some(2000));
+  let (tx, r, key) = old_tx(&w.keys, 0, 5 * XMR);
+  scan_one(&mut w, 2000, block_with(2000, tx)).unwrap();
+  let same_key = |amount: u64| {
+    // The same place in its transaction, so the same one-time key.
+    let mut other = w.data.outputs[0].clone();
+    (other.tx, other.kind) = (hex::encode([amount as u8; 32]), OutputKind::RingCt);
+    (other.amount, other.height, other.global_index) = (amount, Some(2_100), 77);
+    other
+  };
+  assert_eq!(w.data.outputs[0].output_key, hex::encode(key));
+  assert_ne!(r, key);
+  let (small, large) = (same_key(1), same_key(9 * XMR));
+  // A smaller one, later, is not a payment, and is not spent.
+  w.data.outputs.push(small);
+  w.data.settle_burnt();
+  assert_eq!((w.data.balance(), w.data.not_sent()), (0, 5 * XMR));
+  // A larger one is.
+  w.data.outputs.push(large);
+  w.data.settle_burnt();
+  assert_eq!((w.data.balance(), w.data.not_sent()), (9 * XMR, 0));
+
+  // One that is not sent never takes the place of one that is.
+  let mut w = wallet(1, Some(2000));
+  let paid = owned(&w.keys, &"aa".repeat(32), 2 * XMR, 1_500, 10);
+  let mut locked = paid.clone();
+  (locked.tx, locked.kind, locked.time_lock) = ("bb".repeat(32), OutputKind::TimeLocked, 9_000_000);
+  (locked.amount, locked.height, locked.global_index) = (50 * XMR, Some(1_600), 20);
+  w.data.outputs = vec![paid, locked];
+  w.data.settle_burnt();
+  assert_eq!((w.data.balance(), w.data.not_sent()), (2 * XMR, 0));
+}
+
+/// Whether a ring spends an old output cannot be told without the spend key,
+/// so a copy without it leaves such a block alone.
+#[test]
+fn a_wallet_without_the_spend_key_stops_at_an_old_output() {
+  let mut w = wallet(1, Some(2000));
+  let (tx, ..) = old_tx(&w.keys, 0, XMR);
+  w.data = w.data.background_projection(&w.keys.public_spend_hex());
+  w.keys.forget_spend();
+  assert!(scan_one(&mut w, 2000, block_with(2000, tx)).is_err());
+  assert_eq!((w.data.node.next_height, w.data.outputs.len()), (Some(2000), 0));
 }
 
 /// Put `txs` in the mock's pool.
@@ -1882,7 +2026,7 @@ fn saving_wallet_with_copy(port: u16) -> (Wallet, PathBuf) {
   let (mut w, path) = saving_wallet(port);
   synced(&mut w, 1999);
   w.store().unwrap();
-  w.setup_background_sync(2, "test password", "cache password").unwrap();
+  w.setup_background_sync(2, "test password").unwrap();
   (w, path)
 }
 
@@ -1936,20 +2080,31 @@ fn built_with_secrets() -> crate::send::BuiltTx {
   b
 }
 
-/// What a wallet file holds of the send `hash`: its key and destinations.
-fn sent_in_file(
-  path: &std::path::Path,
-  password: &str,
-  hash: &str,
-) -> Option<(String, Vec<(String, u64)>)> {
-  let (plain, _) = crate::file::read(path, password).unwrap();
-  let data: WalletData = serde_json::from_slice(&plain).unwrap();
+/// What the wallet's files hold of the send `hash`: its key and destinations.
+fn sent_in_file(path: &std::path::Path, hash: &str) -> Option<(String, Vec<(String, u64)>)> {
+  let (data, ..) = crate::files::open(path, "test password", Mode::Node).unwrap();
   data.sent.get(hash).map(|s| (s.tx_key.to_string(), s.destinations.clone()))
+}
+
+/// What the background copy holds, decrypted.
+fn copy_contents(path: &std::path::Path, key: &str) -> Vec<u8> {
+  let key = bytes32(key).unwrap();
+  let sealed = std::fs::read(crate::files::background_path(path)).unwrap();
+  crate::file::open(crate::file::Kind::Scan, &crate::file::With::Key(&key), &sealed)
+    .unwrap()
+    .0
+    .to_vec()
+}
+
+/// Whether `contents` hold the transaction key or the recipient of
+/// [`built_with_secrets`].
+fn tells_of_the_send(contents: &[u8]) -> bool {
+  let holds = |what: &[u8]| contents.windows(what.len()).any(|w| w == what);
+  holds(&[0xab; 32]) || holds(b"RECIPIENT")
 }
 
 fn remove_with_copy(path: &std::path::Path) {
   crate::test_support::remove_wallet(path);
-  crate::test_support::remove_wallet(&crate::background::copy_path(path));
 }
 
 /// App Lock locks a node-mode wallet with background sync (background mode)
@@ -1963,6 +2118,7 @@ async fn a_send_published_while_the_wallet_locks_stays_the_main_wallets() {
   let chain = Arc::new(Mutex::new(Chain::default()));
   let port = serve(daemon(chain.clone())).await;
   let (w, path) = saving_wallet_with_copy(port);
+  let key = w.background_key().unwrap();
   let cell = WalletCell::new(Ok(w));
   let locker = cell.clone();
   chain.lock().unwrap().on_broadcast = Some(Box::new(move || {
@@ -1972,11 +2128,8 @@ async fn a_send_published_while_the_wallet_locks_stays_the_main_wallets() {
   let hash = hex::encode(tx.hash);
 
   let sent = cell.commit(&tx).await;
-  let copy = crate::background::copy_path(&path);
-  let in_copy = sent_in_file(&copy, "cache password", &hash);
-  let copy_text =
-    String::from_utf8(crate::file::read(&copy, "cache password").unwrap().0.to_vec()).unwrap();
-  let in_main_file = sent_in_file(&path, "test password", &hash);
+  let in_copy = copy_contents(&path, &key);
+  let in_main_file = sent_in_file(&path, &hash);
   cell.with(|w| w.stop_background_mode("test password")).unwrap();
   let after_unlock = cell
     .with(|w| {
@@ -1992,10 +2145,7 @@ async fn a_send_published_while_the_wallet_locks_stays_the_main_wallets() {
   assert_eq!(chain.lock().unwrap().broadcasts, 1);
   let expected = Some(("ab".repeat(32), vec![("RECIPIENT".to_owned(), 1)]));
   assert_eq!(in_main_file, expected, "saved in the main file before it went out");
-  // The copy knows of the send (its inputs are spent), as of every send, but
-  // not its key or where it went.
-  assert_eq!(in_copy, Some((String::new(), vec![])));
-  assert!(!copy_text.contains(&"ab".repeat(32)) && !copy_text.contains("RECIPIENT"));
+  assert!(!tells_of_the_send(&in_copy));
   assert_eq!(after_unlock, (expected, 1), "kept at unlock, and its input still reserved");
 }
 
@@ -2021,7 +2171,7 @@ async fn a_send_refused_while_the_wallet_locks_is_forgotten_at_unlock() {
   let in_background = cell.with(|w| Ok(w.data.sent.contains_key(&hash))).unwrap();
   cell.with(|w| w.stop_background_mode("test password")).unwrap();
   let after_unlock = cell.with(|w| Ok(w.data.sent.contains_key(&hash))).unwrap();
-  let in_main_file = sent_in_file(&path, "test password", &hash);
+  let in_main_file = sent_in_file(&path, &hash);
   remove_with_copy(&path);
 
   assert!(error.starts_with("transaction rejected"), "{error}");
@@ -2036,19 +2186,18 @@ async fn a_send_on_a_locked_wallet_never_goes_out() {
   let chain = Arc::new(Mutex::new(Chain::default()));
   let port = serve(daemon(chain.clone())).await;
   let (w, path) = saving_wallet_with_copy(port);
+  let key = w.background_key().unwrap();
   let cell = WalletCell::new(Ok(w));
   cell.with(|w| w.start_background_mode()).unwrap();
 
   let error = cell.commit(&built_with_secrets()).await.unwrap_err();
-  let copy = crate::background::copy_path(&path);
-  let copy_text =
-    String::from_utf8(crate::file::read(&copy, "cache password").unwrap().0.to_vec()).unwrap();
+  let in_copy = copy_contents(&path, &key);
   remove_with_copy(&path);
 
   assert_eq!(error.kind, crate::error::ErrorKind::NotConnected);
   assert!(error.message.starts_with(crate::http::NOT_CONNECTED), "{}", error.message);
   assert_eq!(chain.lock().unwrap().broadcasts, 0);
-  assert!(!copy_text.contains(&"ab".repeat(32)) && !copy_text.contains("RECIPIENT"));
+  assert!(!tells_of_the_send(&in_copy));
 }
 
 /// The app closes the wallet (App Lock in light-wallet mode or with no
@@ -2078,7 +2227,7 @@ async fn a_send_published_while_the_wallet_closes_is_saved_and_reported() {
   let status = dispatch("tx.status", &serde_json::json!({"tx": handle}));
   let error = dispatch("tx.error", &serde_json::json!({"tx": handle}));
   let gone = dispatch("wallet.height", &serde_json::json!({"wallet": wallet}));
-  let in_file = sent_in_file(&path, "test password", &hash);
+  let in_file = sent_in_file(&path, &hash);
   crate::test_support::remove_wallet(&path);
 
   assert_eq!(chain.lock().unwrap().broadcasts, 1);

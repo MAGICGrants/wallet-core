@@ -151,6 +151,16 @@ enum FhseVaultFailure {
   corrupt,
 }
 
+/// Security keys cannot be turned on yet: an update moved the wallet to new
+/// files, and the earlier version's, which the typed password may open by
+/// itself, are still needed until the user has seen that nothing is missing.
+class OldWalletFilesException implements Exception {
+  const OldWalletFilesException();
+
+  @override
+  String toString() => "OldWalletFilesException: the earlier version's files are not settled";
+}
+
 /// FHSE guarding the wallet password, for one wallet.
 ///
 /// **Before any key is enrolled** (the state onboarding leaves): the wallet
@@ -756,7 +766,13 @@ class FhseWalletGuard extends WalletPasswordGuard {
   /// On Linux and Windows the copy goes after every setup, with the older
   /// copies a cut-short write of `wallet.key` left beside it: each opens with
   /// the typed password alone, so none may outlast a key taking over.
+  ///
+  /// Files of an earlier version go first, where the typed password may open
+  /// them by itself ([WalletManager.dropOldFilesForSecurityKeys]); while they
+  /// are not settled this throws [OldWalletFilesException], having changed
+  /// nothing.
   static Future<void> engage(FhseSetup setup, WalletManager manager) async {
+    if (!await manager.dropOldFilesForSecurityKeys()) throw const OldWalletFilesException();
     // Safe to run again with the same setup when a later step failed.
     if (!setup.isCommitted) await setup.commit();
     final store = WalletPasswordStore.current;

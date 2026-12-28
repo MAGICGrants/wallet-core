@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:wallet_domain/wallet_domain.dart' show WalletFileException, WalletFileProblem;
 import 'package:wallet_monero/wallet_monero.dart';
 
 import 'oxide_ffi.dart';
@@ -7,13 +9,37 @@ import 'oxide_ffi.dart';
 /// Each method is one native call in a background isolate. Handles are plain
 /// integers the native side hands out.
 ///
-/// Not implemented by this proof of concept: seed passphrases, and opening
-/// wallet2 or LWSF wallet files.
+/// Not implemented by this proof of concept: seed passphrases. wallet2 and LWSF
+/// files are read once, to move a wallet over ([migrateWallet]), and never
+/// opened.
 class OxideMoneroBackend extends MoneroBackend {
   const OxideMoneroBackend();
 
+  /// The native library's one entry point; replaced in tests, which have no
+  /// library to call.
+  @visibleForTesting
+  static Future<Object?> Function(String method, Map<String, Object?> params) native =
+      OxideFfi.call;
+
   static Future<T> _call<T>(String method, Map<String, Object?> params) async =>
-      (await OxideFfi.call(method, params)) as T;
+      (await native(method, params)) as T;
+
+  /// A call about a wallet's files that has no wallet to ask afterwards: its
+  /// failure is the answer, and says what kind it is.
+  static Future<T> _files<T>(String method, Map<String, Object?> params) async {
+    try {
+      return await _call<T>(method, params);
+    } on OxideException catch (e) {
+      throw WalletFileException(
+        WalletFileProblem.fromWord(e.kind) ?? WalletFileProblem.other,
+        e.message,
+      );
+    }
+  }
+
+  static BigInt? _bigOrNull(Object? value) => value == null ? null : _big(value);
+
+  static List<String> _strings(Object? value) => (value as List<Object?>).cast<String>();
 
   static int _id(NativeHandle h) => h.id;
 
@@ -32,35 +58,88 @@ class OxideMoneroBackend extends MoneroBackend {
       _handle('manager.get', {'kind': kind == MoneroManagerKind.node ? 'node' : 'lws'});
 
   @override
-  Future<bool> walletExists(NativeHandle manager, String path) =>
-      _call('manager.wallet_exists', {'path': path});
-
-  /// The wallet file and its background copy, each with the files a save
-  /// writes before renaming one into place (`<file>.oxide-tmp`, and
-  /// `<file>.oxide-tmp-main` for the main wallet's saves of its background
-  /// copy) and the empty file an open wallet holds a lock on (`<file>.lock`),
-  /// so that a second copy of the app is refused the wallet.
-  ///
-  /// Also the files wallet2 keeps under the same names, for the wallet and for
-  /// its background copy: the keys file, the address file and the unfinished
-  /// save (`.keys`, `.address.txt`, `.new`). This backend neither reads nor
-  /// writes them, but an install that ran a wallet2 build may still have them,
-  /// and they hold keys.
-  @override
-  List<String> walletFiles(String path) {
-    final background = '$path.background';
-    return [
-      for (final file in [path, background]) ...[
-        file,
-        '$file.oxide-tmp',
-        '$file.oxide-tmp-main',
-        '$file.lock',
-        '$file.keys',
-        '$file.address.txt',
-        '$file.new',
-      ],
-    ];
+  Future<MoneroWalletPresence> probeWallet(String path) async {
+    final word = await _files<String>('manager.wallet_probe', {'path': path});
+    return MoneroWalletPresence.values.firstWhere(
+      (p) => p.word == word,
+      // Not "none": that would have the app offer to make a new wallet.
+      orElse: () => throw WalletFileException(WalletFileProblem.other, 'wallet_probe: $word'),
+    );
   }
+
+  @override
+  Future<void> deleteWallet(String path) =>
+      _files<Object?>('manager.delete_wallet', {'path': path});
+
+  @override
+  Future<void> setAsideWallet(String path) => _files<Object?>('manager.set_aside', {'path': path});
+
+  @override
+  Future<MoneroMigrationReport> migrateWallet(
+    NativeHandle manager, {
+    required String path,
+    required String password,
+    required MoneroMigrationSeed? seed,
+    required MoneroKnownState known,
+    int networkType = 0,
+  }) async {
+    final report = await _files<Map<String, Object?>>('wallet.migrate', {
+      'manager': _id(manager),
+      'path': path,
+      'password': password,
+      'network': networkType,
+      'seed': seed == null
+          ? null
+          : {
+              'kind': seed.kind,
+              'phrase': seed.phrase,
+              'bip39_root': seed.bip39Root,
+              'restore_height': seed.restoreHeight,
+            },
+      'known': {
+        'restore_height': known.restoreHeight,
+        'highest_subaddress': known.highestSubaddress,
+        'old_total': known.oldTotal?.toString(),
+        'old_txs': [
+          for (final tx in known.oldTxs) [tx.hash, tx.height],
+        ],
+        'sends': [
+          for (final send in known.sends)
+            {
+              'hash': send.hash,
+              'tx_key': send.txKey,
+              'destinations': [
+                for (final d in send.destinations) [d.address, d.amount.toString()],
+              ],
+              'fee': send.fee.toString(),
+              'timestamp': send.timestamp,
+            },
+        ],
+        'app_version': known.appVersion,
+      },
+    });
+    // Anything but a plain yes is a wallet that has not moved.
+    if (report['done'] != true) {
+      throw WalletFileException(
+        WalletFileProblem.fromWord(report['kind'] as String? ?? '') ?? WalletFileProblem.other,
+        report['error'] as String? ?? 'the wallet was not moved over',
+      );
+    }
+    return MoneroMigrationReport(
+      oldTotal: _bigOrNull(report['old_total']),
+      newTotal: _bigOrNull(report['new_total']),
+      matched: report['matched'] as bool?,
+      scanUsed: report['scan_used'] as bool,
+      notSent: _big(report['not_sent']),
+      otherAccounts: _big(report['other_accounts']),
+      unusedFiles: _strings(report['unused_files']),
+    );
+  }
+
+  /// The keys file; everything else in the wallet's folder is under a key made
+  /// from what is in it.
+  @override
+  List<String> passwordFiles(String path) => ['$path.mox/keys'];
 
   @override
   bool addressValid(String address, int networkType) =>
@@ -105,6 +184,8 @@ class OxideMoneroBackend extends MoneroBackend {
     required String password,
     required String path,
     int networkType = 0,
+    bool replace = false,
+    String? bip39Root,
   }) => _handle('wallet.restore_legacy', {
     'manager': _id(manager),
     'mnemonic': mnemonic,
@@ -113,6 +194,8 @@ class OxideMoneroBackend extends MoneroBackend {
     'password': password,
     'path': path,
     'network': networkType,
+    'replace': replace,
+    'bip39_root': bip39Root,
   });
 
   @override
@@ -126,6 +209,7 @@ class OxideMoneroBackend extends MoneroBackend {
     required bool newWallet,
     required int kdfRounds,
     int networkType = 0,
+    bool replace = false,
   }) => _handle('wallet.restore_polyseed', {
     'manager': _id(manager),
     'mnemonic': mnemonic,
@@ -135,6 +219,7 @@ class OxideMoneroBackend extends MoneroBackend {
     'password': password,
     'new_wallet': newWallet,
     'network': networkType,
+    'replace': replace,
   });
 
   @override
@@ -147,6 +232,45 @@ class OxideMoneroBackend extends MoneroBackend {
     'wallet': _id(wallet),
     ...more,
   };
+
+  @override
+  Future<WalletFileProblem?> walletErrorKind(NativeHandle wallet) async =>
+      WalletFileProblem.fromWord(await _call<String>('wallet.error_kind', _w(wallet)));
+
+  @override
+  Future<Set<MoneroOpenNote>> openNotes(NativeHandle wallet) async {
+    final words = _strings(await _call<Object?>('wallet.open_notes', _w(wallet)));
+    return {
+      for (final note in MoneroOpenNote.values)
+        if (words.contains(note.word)) note,
+    };
+  }
+
+  @override
+  Future<MoneroMigrationState?> migrationState(NativeHandle wallet) async {
+    final state = await _call<Map<String, Object?>?>('wallet.migration', _w(wallet));
+    if (state == null) return null;
+    return MoneroMigrationState(
+      oldTotal: _bigOrNull(state['old_total']),
+      matched: state['matched'] as bool?,
+      accepted: state['accepted'] as bool,
+      time: state['time'] as int,
+      unusedFiles: _strings(state['unused_files']),
+      notSent: _big(state['not_sent']),
+      otherAccounts: _big(state['other_accounts']),
+    );
+  }
+
+  @override
+  Future<void> acceptMigration(NativeHandle wallet) =>
+      _call<Object?>('wallet.accept_migration', _w(wallet));
+
+  @override
+  Future<bool> tidyLegacyFiles(
+    NativeHandle wallet, {
+    required String appVersion,
+    bool now = false,
+  }) => _call('wallet.tidy_legacy', _w(wallet, {'app_version': appVersion, 'now': now}));
 
   @override
   Future<String> walletErrorString(NativeHandle wallet) => _call('wallet.error', _w(wallet));
@@ -194,25 +318,31 @@ class OxideMoneroBackend extends MoneroBackend {
       blockChainHeight: s['height'] as int,
       balance: _big(s['balance']),
       unlockedBalance: _big(s['unlocked']),
+      notSent: _big(s['not_sent']),
     );
   }
 
-  // ----- Background sync (node mode): the view-only `<path>.background` copy -----
+  // ----- Background sync (node mode): the view-only copy -----
 
   @override
-  Future<bool> setupBackgroundSync(
+  Future<String?> setupBackgroundSync(
     NativeHandle wallet, {
     required MoneroBackgroundSyncType type,
     required String walletPassword,
-    required String backgroundCachePassword,
   }) => _call(
     'wallet.setup_background_sync',
-    _w(wallet, {
-      'type': type.value,
-      'wallet_password': walletPassword,
-      'cache_password': backgroundCachePassword,
-    }),
+    _w(wallet, {'type': type.value, 'wallet_password': walletPassword}),
   );
+
+  @override
+  Future<String?> backgroundKey(NativeHandle wallet) => _call('wallet.background_key', _w(wallet));
+
+  @override
+  Future<NativeHandle> openBackgroundWallet({
+    required String path,
+    required String key,
+    int networkType = 0,
+  }) => _handle('wallet.open_background', {'path': path, 'key': key, 'network': networkType});
 
   @override
   Future<MoneroBackgroundSyncType> getBackgroundSyncType(NativeHandle wallet) async =>
