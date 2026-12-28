@@ -1275,6 +1275,38 @@ class WalletUiLocalizationsEn extends WalletUiLocalizations {
   String get a11yOverHttps => 'Over HTTPS';
 
   @override
+  String get numberSeparatorsLabel => 'Decimal Separators';
+
+  @override
+  String get numberSeparatorsSheetSubtitle =>
+      'How amounts are displayed. You can type decimal separators in amount fields, but not digit separators.';
+
+  @override
+  String get decimalSeparatorLabel => 'Decimal Separator';
+
+  @override
+  String get digitSeparatorLabel => 'Digit Separator';
+
+  @override
+  String get separatorPoint => 'Point';
+
+  @override
+  String get separatorComma => 'Comma';
+
+  @override
+  String get separatorSpace => 'Space';
+
+  @override
+  String get separatorApostrophe => 'Apostrophe';
+
+  @override
+  String get separatorNone => 'None';
+
+  @override
+  String get sendAmountFormatError =>
+      'Please do not use digit group separators. You can change your decimal separator in display settings.';
+
+  @override
   String get trimDecimalsLabel => 'Trim Decimals';
 
   @override

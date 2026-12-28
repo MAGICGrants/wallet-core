@@ -156,8 +156,9 @@ const _monthlyHeights = <String, int>{
   "2025-12": 3555615,
 };
 
-/// Monero's genesis month. The table starts here, at height 0.
-final _genesis = DateTime(2014, 4);
+/// The first whole month of blocks. The genesis block is of 2014-04-18, and all
+/// of April 2014 is height 0: it is 13 days of blocks.
+final _firstWholeMonth = DateTime(2014, 5);
 
 /// Approximate block height at [date]. Never negative.
 ///
@@ -170,11 +171,9 @@ final _genesis = DateTime(2014, 4);
 ///    before April 2014 misses the table, falls into the extrapolation branch,
 ///    and gets projected backwards from the last known month: 2013-01-01
 ///    produced 264823, roughly November 2014. Now 0.
-///  - **Early April 2014 returned a negative height.** The first entry is
-///    height 0 and interpolating back one day's worth of blocks lands below
-///    zero. Now clamped to 0.
-///
-/// Both are present in Skylight and Spice.
+///  - **April 2014 returned heights as if it had blocks from the 1st.** They
+///    began on the 18th, the date both apps restore from for "I'm Not Sure": it
+///    gave 9728, skipping the first week. Now 0, as is the whole month.
 ///
 /// [networkType] other than mainnet (0) uses [_testNetworkHeightByDate]: the
 /// table above is mainnet's, and a mainnet height on testnet lands far from
@@ -182,7 +181,7 @@ final _genesis = DateTime(2014, 4);
 /// whole history.
 int getHeightByDate({required DateTime date, int networkType = 0}) {
   if (networkType != 0) return _testNetworkHeightByDate(date, networkType);
-  if (date.isBefore(_genesis)) return 0;
+  if (date.isBefore(_firstWholeMonth)) return 0;
 
   final key = '${date.year}-${date.month}';
   final heights = _monthlyHeights.values.toList(growable: false);

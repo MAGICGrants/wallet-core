@@ -29,6 +29,10 @@ class SettingsKeys {
   /// cleared with the saved rates.
   static const String trimDigits = 'trimDigits';
 
+  /// "Decimal Separators": a `DecimalSeparator` and a `DigitSeparator` name.
+  static const String decimalSeparator = 'decimalSeparator';
+  static const String digitSeparator = 'digitSeparator';
+
   /// How OpenAlias names are looked up: an `OpenAliasMode` name.
   static const String openAliasMode = 'openAliasMode';
   // The unit the send screen's amount was last typed in: `coin` or `fiat`.

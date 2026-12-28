@@ -4,7 +4,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/widgets.dart';
 import 'package:wallet_domain/wallet_domain.dart' show WalletManager;
 import 'package:wallet_fiat/wallet_fiat.dart' show FiatRateModel;
-import 'package:wallet_infra/wallet_infra.dart' show TorSettingsService;
+import 'package:wallet_infra/wallet_infra.dart' show NumberSeparators, TorSettingsService;
 
 /// The services a wallet app runs beside its screens, for its root State
 /// (after [WidgetsBindingObserver], which the app registers):
@@ -13,6 +13,8 @@ import 'package:wallet_infra/wallet_infra.dart' show TorSettingsService;
 ///   mode (before onboarding, nothing is chosen yet), fiat rates, and on a
 ///   desktop OS the incoming-transaction announcements, since there is no
 ///   background isolate there;
+/// * once there is a wallet: the number format it starts with is kept
+///   ([NumberSeparators.settle]);
 /// * back in front: a fiat fetch that failed is retried at once;
 /// * leaving for the background on a phone ([markIncomingTxsSeen]): what was on
 ///   screen counts as seen, so a background isolate does not announce it again.
@@ -23,6 +25,7 @@ mixin WalletAppServices<T extends StatefulWidget> on State<T>, WidgetsBindingObs
 
   bool _servicesStarted = false;
   WalletManager? _announcing;
+  WalletManager? _awaitingWallet;
   int _announcedTxCount = 0;
 
   /// Starts the services, once. With no wallet yet, fiat waits for onboarding
@@ -37,9 +40,26 @@ mixin WalletAppServices<T extends StatefulWidget> on State<T>, WidgetsBindingObs
     final fiat = appFiatRates..attachWalletManager(appWalletManager);
     if (walletExists) unawaited(fiat.startService());
 
+    // The number format starts by the language and the currency. With a wallet
+    // it is kept from here on, whatever becomes of those; without, onboarding is
+    // yet to ask for them, so once one is made.
+    if (walletExists) {
+      unawaited(NumberSeparators.settle());
+    } else {
+      _awaitingWallet = appWalletManager..addListener(_settleOnceMade);
+    }
+
     // From launch, wallet or not, so one made later is announced for too. The
     // first check seeds from the current time, so a restore's history is not.
     if (_desktopOS) _announcing = appWalletManager..addListener(_announceOnGrowth);
+  }
+
+  void _settleOnceMade() {
+    final manager = _awaitingWallet;
+    if (manager == null || manager.loadedWallets.isEmpty) return;
+    manager.removeListener(_settleOnceMade);
+    _awaitingWallet = null;
+    unawaited(NumberSeparators.settle());
   }
 
   /// Records the transactions on screen as seen, announcing nothing, so one the
@@ -71,6 +91,7 @@ mixin WalletAppServices<T extends StatefulWidget> on State<T>, WidgetsBindingObs
   @override
   void dispose() {
     _announcing?.removeListener(_announceOnGrowth);
+    _awaitingWallet?.removeListener(_settleOnceMade);
     super.dispose();
   }
 }

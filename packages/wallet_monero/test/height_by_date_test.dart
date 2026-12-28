@@ -3,13 +3,17 @@ import 'package:wallet_monero/wallet_monero.dart';
 
 void main() {
   group('bounds', () {
-    test('never returns a negative height', () {
-      // The first table entry is height 0; interpolating back one day's worth
-      // of blocks from it used to land below zero.
+    test('all of the genesis month is 0', () {
+      // Blocks began on the 18th, the date the apps restore from for "I'm Not
+      // Sure". It returned 9728, a week of blocks later; the 1st, below zero.
       for (var day = 1; day <= 30; day++) {
-        final h = getHeightByDate(date: DateTime(2014, 4, day));
-        expect(h, greaterThanOrEqualTo(0), reason: '2014-04-$day');
+        expect(getHeightByDate(date: DateTime(2014, 4, day)), 0, reason: '2014-04-$day');
       }
+      expect(getHeightByDate(date: DateTime(2014, 4, 30, 23, 59)), 0);
+    });
+
+    test('and the month after starts no later than its blocks did', () {
+      expect(getHeightByDate(date: DateTime(2014, 5)), inInclusiveRange(0, 18844));
     });
 
     test('pre-genesis dates are 0, not an arbitrary positive height', () {
@@ -31,11 +35,6 @@ void main() {
       ]) {
         expect(getHeightByDate(date: date), 0, reason: '$date');
       }
-    });
-
-    test('the genesis month itself starts at 0', () {
-      expect(getHeightByDate(date: DateTime(2014, 4)), 0);
-      expect(getHeightByDate(date: DateTime(2014, 4, 1)), 0);
     });
   });
 

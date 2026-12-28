@@ -1279,6 +1279,38 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get a11yOverHttps => 'Via HTTPS';
 
   @override
+  String get numberSeparatorsLabel => 'Separadores Decimais';
+
+  @override
+  String get numberSeparatorsSheetSubtitle =>
+      'Como os valores são exibidos. Você pode digitar separadores decimais nos campos de valor, mas não separadores de milhar.';
+
+  @override
+  String get decimalSeparatorLabel => 'Separador Decimal';
+
+  @override
+  String get digitSeparatorLabel => 'Separador de Milhar';
+
+  @override
+  String get separatorPoint => 'Ponto';
+
+  @override
+  String get separatorComma => 'Vírgula';
+
+  @override
+  String get separatorSpace => 'Espaço';
+
+  @override
+  String get separatorApostrophe => 'Apóstrofo';
+
+  @override
+  String get separatorNone => 'Nenhum';
+
+  @override
+  String get sendAmountFormatError =>
+      'Por favor, não use separadores de milhar. Você pode mudar o separador decimal nas configurações de exibição.';
+
+  @override
   String get trimDecimalsLabel => 'Reduzir Casas Decimais';
 
   @override

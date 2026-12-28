@@ -173,7 +173,7 @@ class _TxDetailsSheet extends StatelessWidget {
     );
     // A mempool tx has no block/timestamp; shown raw they read as 0 / 31 Dec 1969.
     final unconfirmed = labels.unconfirmed ?? 'Unconfirmed';
-    final heightText = tx.height <= 0 ? unconfirmed : NumberFormat('#,##0').format(tx.height);
+    final heightText = tx.height <= 0 ? unconfirmed : userNumber('${tx.height}');
     // Default (en) date symbols: initializeDateFormatting isn't wired.
     final dateText = tx.timestamp <= 0
         ? unconfirmed

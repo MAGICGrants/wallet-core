@@ -2,12 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:wallet_domain/wallet_domain.dart'
-    show CryptoWallet, WalletFileException, WalletFileProblem, baseUnitsToDecimalString;
+    show CryptoWallet, WalletFileException, WalletFileProblem;
 
 import '../design/brand.dart';
 import '../design/brand_button.dart';
 import '../design/warning_callout.dart';
 import '../l10n/wallet_ui_localizations.dart';
+import '../wallet/format.dart';
 
 /// What to tell the user about a wallet that did not open, in words of their
 /// own: the unlock screen when nothing opened, and a coin's home when only that
@@ -68,7 +69,7 @@ class _OpenProblemNote extends StatelessWidget {
 }
 
 String _amount(CryptoWallet wallet, BigInt baseUnits) =>
-    '${baseUnitsToDecimalString(baseUnits, wallet.baseUnitDecimals)} ${wallet.coinSymbol}';
+    formatExactAmount(baseUnits, wallet.baseUnitDecimals, symbol: wallet.coinSymbol);
 
 /// "1.5 XMR can't be sent from this app": one line, there for as long as
 /// [CryptoWallet.unsendableBaseUnits] is above zero. Those coins are in neither

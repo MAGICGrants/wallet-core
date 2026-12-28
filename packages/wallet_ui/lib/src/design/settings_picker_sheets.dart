@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:wallet_fiat/wallet_fiat.dart' show FiatCurrency, FiatRateModel, TrimDecimals;
+import 'package:wallet_infra/wallet_infra.dart'
+    show DecimalSeparator, DigitSeparator, NumberSeparators;
 
 import '../l10n/wallet_ui_localizations.dart';
 import '../wallet/format.dart';
 import 'brand.dart';
 import 'click_cursor.dart';
 import 'brand_button.dart';
+import 'brand_segmented.dart';
 import 'mode_select_card.dart';
 import 'radio_dot.dart';
 import 'section_header.dart';
@@ -281,6 +284,132 @@ class _TrimDecimalsSheetState extends State<_TrimDecimalsSheet> {
             ),
         ],
         if (note != null) ...[const SizedBox(height: 10), Text(note, style: BrandText.caption)],
+      ],
+    );
+  }
+}
+
+/// The Decimal Separators row's value: a number written with them.
+String numberSeparatorsValue(NumberSeparators separators) => userNumber('1234.56', separators);
+
+/// Decimal Separators picker: the decimal separator and the digit separator,
+/// each a [BrandSegmented], under a sample with both. The digit separators
+/// offered are those the decimal one leaves; one that is taken for the decimals
+/// changes places with it. Save applies both, and Cancel leaves them as they
+/// were.
+Future<void> showNumberSeparatorsSheet(
+  BuildContext context, {
+  required WalletUiLocalizations strings,
+  required FiatCurrency currency,
+  Color? iconBg,
+  Color? iconColor,
+}) async {
+  final picked = await showBrandSheet<NumberSeparators>(
+    context: context,
+    isScrollControlled: true,
+    builder: (_) => _NumberSeparatorsSheet(
+      strings: strings,
+      currency: currency,
+      iconBg: iconBg,
+      iconColor: iconColor,
+    ),
+  );
+  if (picked != null && picked != NumberSeparators.current) {
+    await NumberSeparators.choose(picked);
+  }
+}
+
+class _NumberSeparatorsSheet extends StatefulWidget {
+  final WalletUiLocalizations strings;
+  final FiatCurrency currency;
+  final Color? iconBg;
+  final Color? iconColor;
+
+  const _NumberSeparatorsSheet({
+    required this.strings,
+    required this.currency,
+    this.iconBg,
+    this.iconColor,
+  });
+
+  @override
+  State<_NumberSeparatorsSheet> createState() => _NumberSeparatorsSheetState();
+}
+
+class _NumberSeparatorsSheetState extends State<_NumberSeparatorsSheet> {
+  NumberSeparators _selected = NumberSeparators.current;
+
+  String _digitName(DigitSeparator separator) {
+    final s = widget.strings;
+    return switch (separator) {
+      DigitSeparator.comma => s.separatorComma,
+      DigitSeparator.point => s.separatorPoint,
+      DigitSeparator.space => s.separatorSpace,
+      DigitSeparator.apostrophe => s.separatorApostrophe,
+      DigitSeparator.none => s.separatorNone,
+    };
+  }
+
+  /// A row of choices under its name.
+  List<Widget> _choice(
+    String label,
+    List<String> names,
+    int selected,
+    ValueChanged<int> onSelect,
+  ) => [
+    const SizedBox(height: 18),
+    Semantics(container: true, child: SectionHeader(label: label)),
+    BrandSegmented(labels: names, selectedIndex: selected, onSelect: onSelect, byLabel: true),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.strings;
+    final digits = _selected.digitChoices;
+    return _PickerSheet(
+      icon: Icons.numbers_rounded,
+      labels: SettingsPickerLabels(
+        title: s.numberSeparatorsLabel,
+        subtitle: s.numberSeparatorsSheetSubtitle,
+        save: s.save,
+        cancel: s.cancel,
+      ),
+      onSave: () => Navigator.of(context).pop(_selected),
+      iconBg: widget.iconBg,
+      iconColor: widget.iconColor,
+      children: [
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: BrandColors.surfaceSunken,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              '${widget.currency.symbol}${userNumber('1234567.89', _selected)}',
+              style: BrandText.mono.copyWith(fontSize: 24, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ),
+        ..._choice(
+          s.decimalSeparatorLabel,
+          [
+            for (final separator in DecimalSeparator.values)
+              separator == DecimalSeparator.point ? s.separatorPoint : s.separatorComma,
+          ],
+          _selected.decimal.index,
+          (i) =>
+              setState(() => _selected = _selected.copyWith(decimal: DecimalSeparator.values[i])),
+        ),
+        ..._choice(
+          s.digitSeparatorLabel,
+          [for (final separator in digits) _digitName(separator)],
+          digits.indexOf(_selected.digit),
+          (i) => setState(() => _selected = _selected.copyWith(digit: digits[i])),
+        ),
       ],
     );
   }

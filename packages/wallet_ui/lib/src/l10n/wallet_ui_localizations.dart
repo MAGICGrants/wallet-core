@@ -2273,6 +2273,66 @@ abstract class WalletUiLocalizations {
   /// **'Over HTTPS'**
   String get a11yOverHttps;
 
+  /// Settings row, and the title of its sheet: the marks in the amounts the app shows. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Decimal Separators'**
+  String get numberSeparatorsLabel;
+
+  /// Under the title of the Decimal Separators sheet. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'How amounts are displayed. You can type decimal separators in amount fields, but not digit separators.'**
+  String get numberSeparatorsSheetSubtitle;
+
+  /// Section of the Decimal Separators sheet: the mark before the decimals. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Decimal Separator'**
+  String get decimalSeparatorLabel;
+
+  /// Section of the Decimal Separators sheet: the mark between groups of three digits. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Digit Separator'**
+  String get digitSeparatorLabel;
+
+  /// Choice in the Decimal Separators sheet: the mark in 0.05. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Point'**
+  String get separatorPoint;
+
+  /// Choice in the Decimal Separators sheet: the mark in 1,234. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Comma'**
+  String get separatorComma;
+
+  /// Choice in the Decimal Separators sheet: the (thin) mark in 1 234. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Space'**
+  String get separatorSpace;
+
+  /// Choice in the Decimal Separators sheet: the mark in 1'234. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Apostrophe'**
+  String get separatorApostrophe;
+
+  /// Choice in the Decimal Separators sheet: no mark between groups of digits, 1234.56.
+  ///
+  /// In en, this message translates to:
+  /// **'None'**
+  String get separatorNone;
+
+  /// Under the amount field, when a number has marks between groups of digits (1,234.56) or the decimal separator not chosen in settings. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Please do not use digit group separators. You can change your decimal separator in display settings.'**
+  String get sendAmountFormatError;
+
   /// Settings row under Price Display Settings, and the title of its sheet: hides the last digits of coin amounts worth less than a chosen fiat amount. Title Case.
   ///
   /// In en, this message translates to:

@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../design/brand.dart';
 import '../design/click_cursor.dart';
@@ -14,6 +13,7 @@ import '../design/mini_action_button.dart';
 import '../design/section_header.dart';
 import '../l10n/ui_strings.dart';
 import 'amount_entry_controller.dart';
+import 'amount_text.dart';
 import 'format.dart';
 
 /// Translated strings for [SendView]. Injected so the view stays
@@ -223,15 +223,6 @@ class SendView extends StatelessWidget {
 
   /// Spoken as it appears or changes (an invalid address, too little
   /// balance, an OpenAlias that would not resolve).
-  Widget _errorText(String text) => Padding(
-    padding: const EdgeInsets.only(top: 6, left: 4),
-    child: Semantics(
-      container: true,
-      liveRegion: true,
-      child: Text(text, style: BrandText.caption.copyWith(color: BrandColors.error)),
-    ),
-  );
-
   Widget _toCard(BuildContext context) {
     final strings = uiStringsOf(context);
     if (contactName != null) {
@@ -442,8 +433,18 @@ class SendView extends StatelessWidget {
   }
 }
 
+/// What is wrong with a field, under it, spoken as it appears.
+Widget _errorText(String text) => Padding(
+  padding: const EdgeInsets.only(top: 6, left: 4),
+  child: Semantics(
+    container: true,
+    liveRegion: true,
+    child: Text(text, style: BrandText.caption.copyWith(color: BrandColors.error)),
+  ),
+);
+
 /// The amount-entry card body: the amount field (with the fiat-symbol prefix and
-/// decimals-limited input), the tappable unit chip that swaps coin/fiat entry,
+/// decimals-limited input, and why it refuses a number), the tappable unit chip that swaps coin/fiat entry,
 /// MAX, the converted amount, and the available + rate line. Shared by
 /// [SendView] and the apps' desktop send forms so fiat entry renders
 /// identically. Renders the content only — wrap it in your own card container
@@ -483,6 +484,7 @@ class SendAmountCard extends StatelessWidget {
         ? null
         : '1 ${amount.coinSymbol} ≈ ${formatFiat(quote.rate, quote.currency)}';
     final fiatDecimals = quote?.currency.decimals ?? 0;
+    final refusedText = uiStringsOf(context)?.sendAmountFormatError;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -494,9 +496,9 @@ class SendAmountCard extends StatelessWidget {
                 amount: amount,
                 name: _fieldName(context, fiatEntry ? quote.currency.code : amount.coinSymbol),
                 prefix: fiatEntry ? quote.currency.symbol : '',
-                hint: fiatEntry
-                    ? (fiatDecimals == 0 ? '0' : '0.${'0' * fiatDecimals}')
-                    : '0.000000',
+                hint: userNumber(
+                  fiatEntry ? (fiatDecimals == 0 ? '0' : '0.${'0' * fiatDecimals}') : '0.000000',
+                ),
                 decimals: fiatEntry ? fiatDecimals : amount.coinDecimals,
               ),
             ),
@@ -532,6 +534,7 @@ class SendAmountCard extends StatelessWidget {
             ),
           ],
         ),
+        if (amount.refused && refusedText != null) _errorText(refusedText),
         if (converted != null) ...[
           const SizedBox(height: 9),
           // Tapping the other unit swaps to it, like the chip.
@@ -621,8 +624,10 @@ class SendAmountCard extends StatelessWidget {
   String? _convertedText() {
     final quote = amount.quote;
     if (quote == null) return null;
-    if (amount.isEmpty) return '';
-    if (amount.unit == AmountUnit.fiat) return '${amount.coinText} ${amount.coinSymbol}';
+    if (amount.isEmpty || amount.refused) return '';
+    if (amount.unit == AmountUnit.fiat) {
+      return formatExactAmount(amount.baseUnits, amount.coinDecimals, symbol: amount.coinSymbol);
+    }
     final minor = amount.fiatMinorUnits ?? BigInt.zero;
     final value = minor.toDouble() / math.pow(10, quote.currency.decimals);
     return '≈ ${formatFiat(value, quote.currency)}';
@@ -728,11 +733,7 @@ class _AmountField extends StatelessWidget {
                     controller: amount.field,
                     keyboardType: TextInputType.numberWithOptions(decimal: decimals > 0),
                     textInputAction: TextInputAction.done,
-                    inputFormatters: [
-                      FilteringTextInputFormatter.allow(
-                        RegExp(decimals > 0 ? '^\\d+(\\.\\d{0,$decimals})?' : r'^\d+'),
-                      ),
-                    ],
+                    inputFormatters: [AmountTextFormatter(decimals: decimals)],
                     style: style,
                     decoration: InputDecoration(
                       isCollapsed: true,
