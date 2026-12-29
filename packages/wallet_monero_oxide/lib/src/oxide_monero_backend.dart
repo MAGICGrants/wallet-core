@@ -407,6 +407,10 @@ class OxideMoneroBackend extends MoneroBackend {
       _call('wallet.address', _w(wallet, {'account': accountIndex, 'index': addressIndex}));
 
   @override
+  Future<String> paidAddress(NativeHandle wallet, {int accountIndex = 0, int addressIndex = 0}) =>
+      _call('wallet.paid_address', _w(wallet, {'account': accountIndex, 'index': addressIndex}));
+
+  @override
   Future<String> seed(NativeHandle wallet, {String seedOffset = ''}) =>
       _call('wallet.seed', _w(wallet, {'offset': seedOffset}));
 
@@ -535,6 +539,14 @@ class OxideMoneroBackend extends MoneroBackend {
 
   @override
   Future<String> pendingTxErrorString(NativeHandle tx) => _call('tx.error', _t(tx));
+
+  @override
+  Future<bool> stoppedByRefusedSend(NativeHandle tx) async =>
+      await _call<String>('tx.error_kind', _t(tx)) == 'refused_went_out';
+
+  @override
+  Future<void> toldOfRefusedSends(NativeHandle wallet) =>
+      _call<Object?>('wallet.told_of_refused', _w(wallet));
 
   @override
   Future<List<String>> pendingTxIds(NativeHandle tx) async =>

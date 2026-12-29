@@ -50,17 +50,10 @@ use crate::{
   feed::{self, unlock_height, Opened},
   http::Http,
   keys::{decompress, dpoint, hash_to_dscalar, mscalar, AccountKeys},
-  state::{count_outputs, worth_by_key, ChainTx, OutputKind, OwnedOutput, SpentBy},
+  node::window_for,
+  state::{count_outputs, worth_by_key, ChainTx, OutputKind, OwnedOutput, SpentBy, MAX_SUBADDRESS},
   wallet::{Session, Wallet},
 };
-
-/// Subaddresses the server is asked to scan beyond the highest handed out:
-/// node mode's lookahead, and the minor lookahead lwsf asked for (wallet2's
-/// 200). lwsf also asked for 50 accounts; this wallet has one, so the request
-/// is for account 0 alone, which a server's cap (monero-lws's
-/// `--max-subaddresses`, on accounts times subaddresses) allows more easily.
-/// A server that refuses it still gets the request again without one.
-const SUBADDRESS_LOOKAHEAD: u32 = crate::node::SUBADDRESS_LOOKAHEAD;
 
 /// Monero's `CRYPTONOTE_MAX_BLOCK_NUMBER`: `unlock_time`s below it are block
 /// heights.
@@ -147,6 +140,18 @@ fn open_commitment(
   Ok(mask)
 }
 
+/// Which subaddress the server says an output was paid to, unless it is past
+/// [`MAX_SUBADDRESS`]: the wallet hands out none there, asks for none to be
+/// scanned, and does not name its address. One that is merely higher than this
+/// device knows of is kept: another with the same seed can have handed it out.
+pub(crate) fn within_limit(recipient: Option<AddressMeta>) -> Result<AddressMeta> {
+  let meta = recipient.unwrap_or_default();
+  if meta.min_i > MAX_SUBADDRESS {
+    return Err(Error::msg("an output to a subaddress no wallet reaches"));
+  }
+  Ok(meta)
+}
+
 /// What an output's key opens to, checked: `(shared secret, key offset, output
 /// key, key image)`. The key image needs the spend key, so a view-only wallet
 /// gets `None` and still keeps every output it can open.
@@ -183,13 +188,19 @@ pub(crate) fn open_output(
 /// refresh only checks the stream is still open and current (`feed.rs`), and
 /// otherwise opens it again, which brings the whole history once more.
 pub async fn sync(cell: &Session<'_>, client: &LwsClient) -> Result<()> {
+  // The subaddresses the server is asked to scan: node mode's window, which goes
+  // as far beyond the highest handed out as lwsf asked for (wallet2's 200). lwsf
+  // also asked for 50 accounts; this wallet has one, so the request is for
+  // account 0 alone, which a server's cap (monero-lws's `--max-subaddresses`, on
+  // accounts times subaddresses) allows more easily. A server that refuses it
+  // still gets the request again without one.
   let (address, view_key, logged_in, generated_locally, lookahead, current) = cell.with(|w| {
     Ok((
       w.keys.address(0, 0)?.to_string(),
       Zeroizing::new(w.keys.secret_view_hex()),
       w.lws_logged_in,
       w.data.restore_height.is_none(),
-      w.data.max_subaddress.saturating_add(SUBADDRESS_LOOKAHEAD),
+      window_for(w.data.max_subaddress),
       w.lws_feed.as_ref().filter(|feed| feed.is_current(&w.data)).map(|feed| feed.awaiting_rescan),
     ))
   })?;
@@ -324,11 +335,9 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
   let mut spent_by_tx: BTreeMap<String, u64> = BTreeMap::new();
   for tx in &txs.transactions {
     for spend in &tx.spent_outputs {
-      let meta = spend.sender.unwrap_or_default();
-      let Ok((.., Some(image))) = open_output(keys, &spend.tx_pub_key, spend.out_index, meta, None)
-      else {
-        continue;
-      };
+      let opened = within_limit(spend.sender)
+        .and_then(|meta| open_output(keys, &spend.tx_pub_key, spend.out_index, meta, None));
+      let Ok((.., Some(image))) = opened else { continue };
       if hex32(&spend.key_image).ok() == Some(image) && !spends.contains_key(&image) {
         spends
           .insert(image, (tx.hash.clone(), tx_heights.get(tx.hash.as_str()).copied().flatten()));
@@ -340,7 +349,7 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
 
   let mut outputs = Vec::with_capacity(outs.outputs.len());
   for out in &outs.outputs {
-    let meta = out.recipient.unwrap_or_default();
+    let Ok(meta) = within_limit(out.recipient) else { continue };
     let is_coinbase = coinbase.contains(out.tx_hash.as_str());
     // With no commitment it is a version 1 output, its amount in the open.
     let old = out.rct.as_deref().is_none_or(str::is_empty);
@@ -413,7 +422,7 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
       continue;
     }
     for out in &tx.receives {
-      let meta = out.recipient.unwrap_or_default();
+      let Ok(meta) = within_limit(out.recipient) else { continue };
       let opened = open_output(keys, &out.tx_pub_key, out.index, meta, Some(&out.public_key))
         .and_then(|(shared, _, key, _)| {
           open_commitment(out.rct.as_deref(), &shared, out.amount, false).map(|_| key)
@@ -468,9 +477,10 @@ fn apply(wallet: &mut Wallet, txs: AddressTxs, outs: UnspentOuts) -> Result<()> 
     wallet.data.restore_height = Some(txs.start_height);
   }
   wallet.lws_fees = Some((outs.per_byte_fee, outs.fee_mask, outs.fees));
-  // The server lists pool transactions too, so what it does not list is in
-  // neither the chain nor the pool.
-  wallet.data.settle_sent(crate::state::now(), chain_height, Some(&BTreeSet::new()));
+  // What the server knows of the pool is in its list too. Some know nothing of
+  // it, and do not say so, which is why a send that is not listed is given up on
+  // only once it has left every pool.
+  wallet.settle_sent(chain_height, Some(&BTreeSet::new()));
   Ok(())
 }
 
@@ -630,6 +640,33 @@ mod tests {
     assert_eq!(history[0]["isPending"], json!(true));
     assert_eq!(history[0]["direction"], json!(0));
     assert_eq!(history[0]["amount"], json!("70000"));
+  }
+
+  #[test]
+  fn an_output_past_the_last_subaddress_is_left_out() {
+    let mut w = wallet();
+    let hash = |i: u8| hex::encode([i; 32]);
+    let within = output_to(&w.keys, 1, MAX_SUBADDRESS);
+    let beyond = output_to(&w.keys, 2, MAX_SUBADDRESS + 1);
+    let image = |output: &Value| {
+      let meta = AddressMeta { maj_i: 0, min_i: MAX_SUBADDRESS + 1 };
+      let key = output["tx_pub_key"].as_str().unwrap();
+      hex::encode(open_output(&w.keys, key, 0, meta, None).unwrap().3.unwrap())
+    };
+    let spend = json!({
+      "amount": "2", "key_image": image(&beyond), "tx_pub_key": beyond["tx_pub_key"],
+      "out_index": 0, "sender": beyond["recipient"],
+    });
+    let txs = address_txs(json!([
+      {"hash": hash(1), "height": 900}, {"hash": hash(2), "height": 901},
+      {"hash": hash(3), "mempool": true, "receives": [output_to(&w.keys, 4, MAX_SUBADDRESS + 1)]},
+      {"hash": hash(4), "height": 902, "spent_outputs": [spend]},
+    ]));
+    let outs =
+      json!([unspent_output(&within, &hash(1), 900), unspent_output(&beyond, &hash(2), 901),]);
+    apply(&mut w, txs, unspent(outs)).unwrap();
+    assert_eq!((w.data.outputs.len(), w.data.balance()), (1, 1));
+    assert_eq!(w.data.txs.keys().collect::<Vec<_>>(), [&hash(1)]);
   }
 
   #[test]

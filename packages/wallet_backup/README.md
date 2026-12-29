@@ -23,8 +23,10 @@ move every backup to a new key and folder. The security-key (FHSE) seed is a sib
 same seed root, with its own domain string, not derived from `M`.
 
 The keys are derived at unlock (PBKDF2 for polyseed and BIP39, off the UI
-isolate), held in memory while the wallet is open, and wiped on a full lock.
-They are never written to disk.
+isolate), held in memory while the wallet is open, and wiped on a lock.
+They are never written to disk. A lock, a delete and turning the backup off take
+effect at once, whatever a location is doing: what was under way stops when it comes
+back. One call to a location counts as failed after two minutes.
 
 ## Files
 

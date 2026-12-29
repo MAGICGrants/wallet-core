@@ -37,7 +37,9 @@ class TxDetailsSheetLabels {
   final String copyHint;
 
   /// Shown in the status banner when the chain reports the transaction failed —
-  /// mined, fee spent, transfer did not happen.
+  /// mined, fee spent, transfer did not happen. Not for one that failed without
+  /// being in a block: that one was only given up on, and the sheet says so in
+  /// words of this package.
   ///
   /// Nullable, unlike its siblings, and that is deliberate. This package carries
   /// no localization of its own, so a *required* field would fail both apps'
@@ -156,8 +158,14 @@ class _TxDetailsSheet extends StatelessWidget {
   /// Status-banner text, or null when there is nothing to warn about. Falls
   /// back to English when the app has not supplied a string: see
   /// [TxDetailsSheetLabels.failed] for why that is the right trade here.
-  String? get _statusBanner => switch (tx.status) {
+  String? _statusBanner(BuildContext context) => switch (tx.status) {
     TxStatus.ok => null,
+    // In no block, so nothing shows that it failed: no server has it, which is
+    // not to say that nobody was paid.
+    TxStatus.failed when tx.height <= 0 =>
+      uiStringsOf(context)?.txDetailsNotSeen ??
+          'Your server has not seen this payment, so it was probably not sent. '
+              'Check with the recipient before you pay again.',
     TxStatus.failed => labels.failed ?? 'This transaction failed. The funds were not sent.',
     TxStatus.unknown =>
       labels.unknownStatus ??
@@ -169,7 +177,7 @@ class _TxDetailsSheet extends StatelessWidget {
     // Desktop: centered modal card (no drag handle, no bottom Close/SafeArea).
     final desktop = isDesktopModal;
     final incoming = tx.direction == txDirectionIncoming;
-    final statusBanner = _statusBanner;
+    final statusBanner = _statusBanner(context);
     final date = DateTime.fromMillisecondsSinceEpoch(tx.timestamp * 1000);
     final feeText = formatExactAmount(
       tx.feeBaseUnits,

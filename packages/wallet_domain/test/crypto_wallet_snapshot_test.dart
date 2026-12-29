@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_domain/wallet_domain.dart';
@@ -33,6 +34,26 @@ TxDetails _tx(String hash, {int timestamp = 1000, int height = 100, int confirma
       confirmations: confirmations,
       key: '',
     );
+
+class _SlowPbkdf2 extends FastTestPbkdf2 {
+  const _SlowPbkdf2();
+
+  @override
+  Future<Uint8List> derive({
+    required String password,
+    required Uint8List salt,
+    required int iterations,
+    required int keyLengthBytes,
+  }) async {
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    return super.derive(
+      password: password,
+      salt: salt,
+      iterations: iterations,
+      keyLengthBytes: keyLengthBytes,
+    );
+  }
+}
 
 void main() {
   late Directory tmp;
@@ -72,6 +93,34 @@ void main() {
     wallet.lifecycle.clear();
     return wallet;
   }
+
+  test('two saves at once: what the later one saves is what stays', () async {
+    final wallet = await readyWallet();
+    // The first takes its time over the key.
+    WalletFileCrypto.kdf = const _SlowPbkdf2();
+    addTearDown(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
+    // ignore: invalid_use_of_protected_member
+    wallet.cachePut('sends', 'none');
+    final first = wallet.persistCache();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    WalletFileCrypto.kdf = const FastTestPbkdf2();
+    // ignore: invalid_use_of_protected_member
+    wallet.cachePut('sends', 'one');
+    await wallet.persistCache();
+    await first;
+    expect((await WalletCacheStore.load('XMR', 'cache-pw'))['sends'], 'one');
+  });
+
+  test('a save that fails is still to be done', () async {
+    final wallet = await readyWallet();
+    // ignore: invalid_use_of_protected_member
+    wallet.cachePut('sends', 'one');
+    final away = tmp.renameSync('${tmp.path}_away');
+    await expectLater(wallet.persistCache(), throwsA(anything));
+    away.renameSync(tmp.path);
+    await wallet.persistCache();
+    expect((await WalletCacheStore.load('XMR', 'cache-pw'))['sends'], 'one');
+  });
 
   group('a session that starts with no server configured', () {
     // The guard below reads the address once, at hydration. A launch that comes

@@ -137,6 +137,37 @@ fn a_node_wallet_comes_over_whole_and_its_files_stay_as_they_were() {
   assert_eq!(failed, s.node.sends.iter().filter(|send| send.failed).count());
 }
 
+/// One that wallet2 found by scanning (each one from before a restore) has no
+/// recipients in its files, so the record says nothing of the amount. Nor does
+/// what the app hands over of it, which can be no more than its key.
+#[test]
+fn what_the_record_of_a_send_does_not_say_it_paid_the_chain_shows() {
+  // What the app hands over: nothing, its key, or whom it paid as well.
+  for (handed_over, said) in [(false, None), (true, None), (true, Some(77))] {
+    let s = Setup::new();
+    let without = |x: &&legacy::Send| x.mined.is_some() && x.destinations.is_empty();
+    let hash = hex::encode(s.node.sends.iter().find(without).unwrap().tx);
+    let mut request = s.request(Mode::Node);
+    if handed_over {
+      request.known.sends.push(KnownSend {
+        hash: hash.clone(),
+        tx_key: Zeroizing::new("5a".repeat(32)),
+        destinations: said.map(|amount| ("PAYEE".into(), amount)).into_iter().collect(),
+        fee: 0,
+        timestamp: 6,
+      });
+    }
+    assert!(migrate(&request).unwrap().scan_used);
+    let w = s.open(Mode::Node);
+    let tx = &w.data.txs[&hash];
+    let left = tx.spent - tx.received - tx.fee;
+    assert!(left > 0);
+    let history = w.history(false);
+    let shown = history.as_array().unwrap().iter().find(|t| t["hash"] == hash.as_str()).unwrap();
+    assert_eq!(shown["amount"], said.unwrap_or(left).to_string(), "{said:?}");
+  }
+}
+
 #[test]
 fn a_light_wallet_comes_over_without_a_scan() {
   let s = Setup::new().with_lws();

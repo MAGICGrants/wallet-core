@@ -28,9 +28,15 @@ pub const MAX_SUBADDRESS: u32 = 100_000;
 /// A send neither mined nor in the pool is given up on this long after it was
 /// sent: wallet2's `tx_propagation_timeout`.
 pub const FAILED_AFTER_SECS: u64 = 500;
-/// ... and only once this many blocks have passed since, because a
-/// light-wallet server's view of the pool can lag or be missing.
+/// ... and only once the scan has been over this many blocks since, and is
+/// within as many of the chain's end: a send can be in a block that a
+/// light-wallet server has yet to scan for the wallet.
 pub const FAILED_AFTER_BLOCKS: u64 = 10;
+/// How long nodes keep a transaction that is not mined in their pools: Monero's
+/// `CRYPTONOTE_MEMPOOL_TX_LIVETIME`. Light-wallet mode gives up on a send only
+/// then, as a server can run without a view of the pool and does not say so.
+pub const POOL_LIFETIME_SECS: u64 = 3 * DAY;
+const DAY: u64 = 24 * 60 * 60;
 /// How deep a send is when its signed transaction is no longer kept.
 pub const SETTLED_BLOCKS: u64 = 10;
 /// How long a server that took a send may not list it before that means
@@ -156,6 +162,13 @@ pub struct OwnedOutput {
   pub spend_candidates: Vec<SpendCandidate>,
 }
 
+impl OwnedOutput {
+  /// As a send that spends it keeps it ([`SentTx::inputs`]).
+  pub fn as_input(&self) -> Self {
+    Self { spent: None, burnt: false, spend_candidates: vec![], ..self.clone() }
+  }
+}
+
 /// One transaction that touched the wallet, as the chain shows it.
 #[derive(Clone, Default)]
 pub struct ChainTx {
@@ -190,6 +203,14 @@ pub struct SentTx {
   /// Given up on ([`WalletData::settle_sent`]): its inputs are spendable
   /// again and its change is not counted. Undone if it reappears.
   pub failed: bool,
+  /// Given up on because the server refused it, which is the server's word and
+  /// no proof that the payment is not in the network. The user was told that it
+  /// was refused, so the history leaves it out, unless it turns up after all.
+  pub refused: bool,
+  /// It was refused and turned up after all, which the user has yet to be told:
+  /// they may be about to pay again. Until then no other send is built
+  /// ([`crate::wallet::WalletCell::build`]).
+  pub untold: bool,
   /// When it was given up on, by this device's clock. Stored in place of the
   /// flag above.
   pub given_up_at: Option<u64>,
@@ -209,6 +230,13 @@ pub struct SentTx {
   pub signed: Vec<u8>,
   /// When a server last said that it had it: its word, and no more than that.
   pub taken_at: Option<u64>,
+  /// The outputs it spends, as the wallet knew them then: another send can have
+  /// to spend one of them ([`WalletData::unsettled`]), whatever a server says of
+  /// it by that time. Empty once it is settled either way
+  /// ([`WalletData::let_go_of_inputs`]), and in the background copy.
+  pub inputs: Vec<OwnedOutput>,
+  /// The server it was handed to ([`crate::wallet::Wallet::server`]), if known.
+  pub server: Option<[u8; 32]>,
   /// Entries a newer app wrote for this send, kept as they are.
   pub unknown: Unknown,
 }
@@ -223,6 +251,21 @@ impl SentTx {
   /// When it last went out, for how long to wait for it.
   fn last_out(&self) -> u64 {
     self.sent_at.max(self.taken_at.unwrap_or(0))
+  }
+
+  /// Whether it has been out for so long that no node's pool has it any more.
+  fn left_the_pools(&self, now: u64) -> bool {
+    now >= self.last_out().saturating_add(POOL_LIFETIME_SECS)
+  }
+
+  /// What it paid, if the record says: one taken over from an earlier app can
+  /// be no more than a transaction key.
+  pub fn paid(&self) -> Option<u64> {
+    (self.amount > 0 || !self.destinations.is_empty()).then_some(self.amount)
+  }
+
+  fn spends(&self, output: &OwnedOutput) -> bool {
+    self.key_images.contains(&output.key_image)
   }
 }
 
@@ -411,6 +454,7 @@ impl WalletData {
       *sent.tx_key = String::new();
       sent.destinations.clear();
       sent.signed = vec![];
+      sent.inputs.clear();
       sent.unknown.clear();
     }
     (copy.unknown_keys, copy.unknown_records) = (vec![], vec![]);
@@ -486,20 +530,85 @@ impl WalletData {
 
   /// Whether the scan has been over the block at `height`.
   fn has_covered(&self, height: u64) -> bool {
-    let start = match self.mode {
-      Mode::Node => self.restore_height,
-      Mode::Lws => self.lws.start_height,
-    };
-    start.is_some_and(|start| start <= height) && height < self.synced_height
+    // 0 is "seen mined, at a height not known".
+    height > 0
+      && self.scan_start().is_some_and(|start| start <= height)
+      && height < self.synced_height
   }
 
-  /// Key images spent by sent transactions the chain does not show yet.
+  /// The first block the scan looks at.
+  fn scan_start(&self) -> Option<u64> {
+    match self.mode {
+      Mode::Node => self.restore_height,
+      Mode::Lws => self.lws.start_height,
+    }
+  }
+
+  /// Whether the scan has found an output that `sent` spends. Without one it
+  /// says nothing of a send it does not list: a light-wallet server whose account
+  /// began later, or that scans no subaddresses, cannot tell that it is ours.
+  fn holds_an_input(&self, sent: &SentTx) -> bool {
+    self.outputs.iter().any(|output| sent.spends(output))
+  }
+
+  /// A send seen mined that the scan does not list, though it has been over its
+  /// block ([`Self::settle_sent`] keeps one whose inputs the scan does not have).
+  pub fn mined_unlisted(&self, sent: &SentTx) -> bool {
+    sent.mined_at.is_some_and(|height| self.has_covered(height))
+      && !self.txs.contains_key(&sent.hash)
+  }
+
+  /// Key images spent by sent transactions the chain does not show yet: those
+  /// waiting, and those seen mined, by a scan that has not got back to them.
   pub fn pending_key_images(&self) -> BTreeSet<&str> {
+    let shown = |sent: &SentTx| self.txs.get(&sent.hash).is_some_and(|tx| tx.height.is_some());
     self
       .sent
       .values()
-      .filter(|sent| self.awaiting(sent))
+      .filter(|sent| !sent.failed && !shown(sent))
       .flat_map(|sent| sent.key_images.iter().map(String::as_str))
+      .collect()
+  }
+
+  /// What each earlier send spends whose end is not known: refused, or given up
+  /// on because nothing showed it. A new send has to spend an output of each
+  /// (`send::select`). A server's refusal is its word, and so is that it does not
+  /// have a payment; whatever became of the first, the two can then never both
+  /// be mined.
+  ///
+  /// That ends when the first can no longer be mined: a mined transaction spent
+  /// one of its outputs, no node's pool has it any more, or one of its outputs
+  /// never was on the chain ([`Self::give_up_on_unknown_inputs`]). A later send
+  /// of ours that still stands and spends one rules it out as well. In
+  /// light-wallet mode the first two are a server's word: it can list a spend
+  /// that is not there, or keep the payment for longer than pools do.
+  ///
+  /// The outputs are the wallet's own copies, as a server can call one locked or
+  /// not list it. Where it lists one that can be sent at `chain_height`, that is
+  /// taken, as a reorganization can have moved it; and so is one of the same key
+  /// that is worth more, which spending the copy would lose.
+  pub fn unsettled(&self, now: u64, chain_height: u64) -> Vec<Vec<OwnedOutput>> {
+    let mined =
+      self.outputs.iter().filter(|o| o.spent.as_ref().is_some_and(|s| s.height.is_some()));
+    let standing = self.sent.values().filter(|sent| !sent.failed);
+    let ruled_out: BTreeSet<&str> = mined
+      .map(|o| o.key_image.as_str())
+      .chain(standing.flat_map(|sent| sent.key_images.iter().map(String::as_str)))
+      .collect();
+    let as_listed = |copy: &OwnedOutput| {
+      let listed = self.outputs.iter().find(|o| !o.burnt && o.key_image == copy.key_image);
+      let better = |o: &&OwnedOutput| {
+        o.amount > copy.amount
+          || (o.kind.is_sendable() && o.height.is_some() && o.unlock_height <= chain_height)
+      };
+      listed.filter(better).unwrap_or(copy).clone()
+    };
+    self
+      .sent
+      .values()
+      .filter(|sent| sent.failed && !sent.left_the_pools(now) && !sent.inputs.is_empty())
+      .filter(|sent| !sent.key_images.iter().any(|image| ruled_out.contains(image.as_str())))
+      .map(|sent| sent.inputs.iter().map(as_listed).collect())
       .collect()
   }
 
@@ -509,17 +618,26 @@ impl WalletData {
     self.sent.values().any(|sent| self.unmined(sent))
   }
 
-  /// Whether [`Self::settle_sent`] would give up on a send that nothing lists
-  /// (not failed yet, with both its time and its blocks passed), if it knew
-  /// the pool. Light-wallet mode's feed starts afresh to find out.
+  /// Whether [`Self::settle_sent`] would give up on a send that nothing lists,
+  /// if it knew the pool. Light-wallet mode's feed starts afresh to find out.
   pub fn sends_due_to_settle(&self, now: u64, chain_height: u64) -> bool {
-    self.sent.values().any(|sent| {
-      !sent.failed
-        && sent.mined_at.is_none()
-        && !self.txs.contains_key(&sent.hash)
-        && now >= sent.last_out().saturating_add(FAILED_AFTER_SECS)
-        && chain_height >= sent.sent_height.saturating_add(FAILED_AFTER_BLOCKS)
-    })
+    let waiting = |sent: &&SentTx| sent.mined_at.is_none();
+    self.sent.values().filter(waiting).any(|sent| self.overdue(sent, now, chain_height))
+  }
+
+  /// Whether nothing lists a send, and it has been out for long enough to give
+  /// up on it. Counted in blocks the scan has been over: those it has not say
+  /// nothing.
+  fn overdue(&self, sent: &SentTx, now: u64, chain_height: u64) -> bool {
+    let scanned = chain_height.min(self.synced_height);
+    !sent.failed
+      && !self.txs.contains_key(&sent.hash)
+      && scanned >= sent.sent_height.saturating_add(FAILED_AFTER_BLOCKS)
+      && scanned.saturating_add(FAILED_AFTER_BLOCKS) >= chain_height
+      && match self.mode {
+        Mode::Node => now >= sent.last_out().saturating_add(FAILED_AFTER_SECS),
+        Mode::Lws => sent.left_the_pools(now) && self.holds_an_input(sent),
+      }
   }
 
   /// After a successful sync, decide which unmined sends are given up on, as
@@ -528,71 +646,190 @@ impl WalletData {
   /// chain fails a send).
   ///
   /// - Mined, or in the pool (also: listed by a light-wallet server without
-  ///   a height): pending, even if given up on before.
-  /// - Seen mined before, by a scan that has not got back to that block:
-  ///   confirmed, and left as it is.
+  ///   a height): pending, even if refused or given up on before.
+  /// - Seen mined before, by a scan that has not got back to that block or does
+  ///   not have what it spends: confirmed, and left as it is.
   /// - One of its inputs spent on chain by another transaction: failed.
-  /// - Otherwise failed once [`FAILED_AFTER_SECS`] and [`FAILED_AFTER_BLOCKS`]
-  ///   have passed since it was sent, and it stays failed. The time starts
-  ///   again when a server takes it on being sent again.
+  /// - Otherwise failed once it has been out for [`FAILED_AFTER_SECS`] and
+  ///   [`FAILED_AFTER_BLOCKS`], and it stays failed. The time starts again when a
+  ///   server takes it on being sent again. In light-wallet mode the time is
+  ///   [`POOL_LIFETIME_SECS`], and only a scan that has one of its inputs counts.
   pub fn settle_sent(&mut self, now: u64, chain_height: u64, pool: Option<&BTreeSet<String>>) {
-    let spent_on_chain: BTreeMap<&str, &str> = self
+    // Sent under a height, or at a time, that was wrong: it would be waited for
+    // until the chain, or the clock, got there. A chain that ends before the
+    // wallet's own blocks is no measure, nor is a clock that is behind them.
+    let ahead = chain_height >= self.synced_height;
+    let blocks = self.txs.values().filter(|tx| tx.height.is_some());
+    let newest = blocks.map(|tx| tx.timestamp).max().unwrap_or(0);
+    let corrected = |at: u64| if now > newest && at > now.saturating_add(DAY) { now } else { at };
+    for sent in self.sent.values_mut().filter(|sent| sent.mined_at.is_none()) {
+      if ahead {
+        sent.sent_height = sent.sent_height.min(chain_height);
+      }
+      sent.sent_at = corrected(sent.sent_at);
+      sent.taken_at = sent.taken_at.map(corrected);
+    }
+    let spent_on_chain: BTreeMap<&str, (&str, u64)> = self
       .outputs
       .iter()
       .filter_map(|o| match &o.spent {
-        Some(SpentBy { tx, height: Some(_) }) if !o.key_image.is_empty() => {
-          Some((o.key_image.as_str(), tx.as_str()))
+        Some(SpentBy { tx, height: Some(height) }) if !o.key_image.is_empty() => {
+          Some((o.key_image.as_str(), (tx.as_str(), *height)))
         }
         _ => None,
       })
       .collect();
-    let gone: BTreeSet<String> = self
-      .sent
-      .values()
-      .filter(|sent| sent.mined_at.is_some_and(|height| self.has_covered(height)))
-      .map(|sent| sent.hash.clone())
-      .collect();
+    let hashes = |which: &dyn Fn(&SentTx) -> bool| -> BTreeSet<String> {
+      self.sent.values().filter(|sent| which(sent)).map(|sent| sent.hash.clone()).collect()
+    };
+    let waits = |hash: &str| {
+      self.txs.get(hash).is_some_and(|tx| tx.height.is_none())
+        || pool.is_some_and(|p| p.contains(hash))
+    };
+    // The scan has been over that block and it is not there: a reorganization
+    // took it out.
+    let gone = hashes(&|sent| {
+      sent.mined_at.is_some_and(|height| self.has_covered(height))
+        && (waits(&sent.hash) || self.mined_unlisted(sent) && self.holds_an_input(sent))
+    });
+    // In light-wallet mode the three days start again with that: it was a
+    // server's word that it was mined, and is one that it is not.
+    let taken_back = |hash: &str| self.mode == Mode::Lws && gone.contains(hash);
+    let overdue = hashes(&|sent| {
+      pool.is_some()
+        && (sent.mined_at.is_none() || gone.contains(&sent.hash))
+        && !taken_back(&sent.hash)
+        && self.overdue(sent, now, chain_height)
+    });
     for sent in self.sent.values_mut() {
       let listed = self.txs.get(&sent.hash);
       let mined = listed.is_some_and(|tx| tx.height.is_some());
       if let Some(height) = listed.and_then(|tx| tx.height) {
         sent.mined_at = Some(height);
       } else if gone.contains(&sent.hash) {
-        // The scan has been over that block and it is not there: a
-        // reorganization took it out.
         sent.mined_at = None;
       } else if sent.mined_at.is_some() {
         continue;
       }
       let in_pool = listed.is_some_and(|tx| tx.height.is_none())
         || pool.is_some_and(|p| p.contains(&sent.hash));
-      let conflicted = sent
+      let conflict = sent
         .key_images
         .iter()
-        .any(|ki| spent_on_chain.get(ki.as_str()).is_some_and(|tx| *tx != sent.hash));
-      sent.failed = if mined || in_pool {
-        false
-      } else if conflicted || sent.failed {
-        true
-      } else {
-        pool.is_some()
-          && now >= sent.last_out().saturating_add(FAILED_AFTER_SECS)
-          && chain_height >= sent.sent_height.saturating_add(FAILED_AFTER_BLOCKS)
-      };
-      sent.given_up_at = sent.failed.then(|| sent.given_up_at.unwrap_or(now));
-      if in_pool && sent.unanswered() {
-        // The attempt whose answer was lost had arrived.
+        .filter_map(|ki| spent_on_chain.get(ki.as_str()))
+        .find(|(tx, _)| *tx != sent.hash);
+      if in_pool && (sent.failed || sent.unanswered()) || taken_back(&sent.hash) {
+        // The attempt whose answer was lost, or that was refused, had arrived; or
+        // the wait starts again.
         sent.taken_at = Some(now);
       }
-      let settled =
-        sent.mined_at.is_some_and(|height| chain_height >= height.saturating_add(SETTLED_BLOCKS));
+      sent.failed = if mined || in_pool {
+        false
+      } else {
+        conflict.is_some() || sent.failed || overdue.contains(&sent.hash)
+      };
+      sent.untold = !sent.failed && (sent.untold || sent.refused);
+      sent.refused &= sent.failed;
+      sent.given_up_at = sent.failed.then(|| sent.given_up_at.unwrap_or(now));
+      let deep = |height: u64| chain_height >= height.saturating_add(SETTLED_BLOCKS);
+      let settled = sent.mined_at.is_some_and(deep);
       if settled || sent.failed {
         sent.signed = vec![];
+      }
+      if sent.failed && conflict.is_some_and(|(_, height)| deep(*height)) {
+        sent.inputs.clear();
+      } else if sent.inputs.is_empty() && !settled && !(sent.failed && sent.left_the_pools(now)) {
+        // Recorded without them, by an earlier version or an earlier app.
+        let spent = self.outputs.iter().filter(|o| !o.burnt && sent.spends(o));
+        sent.inputs = spent.map(OwnedOutput::as_input).collect();
       }
     }
     // Which output of a key counts depends on the sends given up on.
     if self.outputs.iter().any(|o| o.burnt) {
       self.settle_burnt();
+    }
+  }
+
+  /// The server refused the send `hash`: its inputs are free again, but for what
+  /// [`Self::unsettled`] says. False if a sync has found it meanwhile, in the
+  /// pool or a block: it went out, whatever the answer says.
+  pub fn refuse(&mut self, hash: &str, now: u64) -> bool {
+    let listed = self.txs.contains_key(hash);
+    let Some(sent) = self.sent.get_mut(hash) else { return true };
+    if listed || sent.mined_at.is_some() || sent.taken_at.is_some() {
+      return false;
+    }
+    (sent.failed, sent.refused, sent.given_up_at) = (true, true, Some(now));
+    sent.signed = vec![];
+    if self.outputs.iter().any(|o| o.burnt) {
+      self.settle_burnt();
+    }
+    true
+  }
+
+  /// Let go of what each send spends that is mined deep enough to be settled. The
+  /// wallet's own scan settles that; in light-wallet mode it takes two servers,
+  /// the one the send was handed to and `server`, as until then
+  /// [`Self::give_up_on_unknown_inputs`] can find that there was no such payment.
+  pub fn let_go_of_inputs(&mut self, server: Option<&[u8; 32]>, chain_height: u64) {
+    let own_scan = self.mode == Mode::Node;
+    for sent in self.sent.values_mut().filter(|sent| !sent.inputs.is_empty()) {
+      let mined = self.txs.get(&sent.hash).and_then(|tx| tx.height);
+      let settled = mined.is_some_and(|at| chain_height >= at.saturating_add(SETTLED_BLOCKS));
+      if settled && (own_scan || sent.server.as_ref() != server) {
+        sent.inputs.clear();
+      }
+    }
+  }
+
+  /// Give up on each send that spends an output `server` does not know, though
+  /// it would if there were such an output: it never was on the chain, so the
+  /// send cannot be mined. Another server than the one that the send was handed
+  /// to has to say so, or, in node mode, this wallet's own scan. Without this,
+  /// the wallet could pay with nothing but that output after the user has moved
+  /// on. One that waits, or that the first server called mined, is given up on
+  /// only when it has left every pool, as this is one server's word again.
+  ///
+  /// Known it would be if the scan goes from where the wallet began to the
+  /// chain's end, the output's block with it, and looked for its subaddress. A
+  /// light-wallet server need not scan any but the primary address, and does not
+  /// say so; one that lists an output no newer, to as high a subaddress, did.
+  pub fn give_up_on_unknown_inputs(&mut self, server: &[u8; 32], now: u64, chain_height: u64) {
+    let whole = self.scan_start().is_some_and(|start| self.restore_height.unwrap_or(0) >= start)
+      && self.synced_height.saturating_add(FAILED_AFTER_BLOCKS) >= chain_height;
+    if !whole {
+      return;
+    }
+    let looked_for = |input: &OwnedOutput| match self.mode {
+      Mode::Node => input.account == 0 && input.subaddress <= self.max_subaddress,
+      Mode::Lws => {
+        (input.account, input.subaddress) == (0, 0)
+          || self.outputs.iter().any(|o| {
+            o.account == input.account
+              && o.subaddress >= input.subaddress
+              && o.height.is_some_and(|height| input.height.is_some_and(|h| height <= h))
+          })
+      }
+    };
+    let made_up = |input: &OwnedOutput| {
+      input.height.is_some_and(|height| self.has_covered(height))
+        && looked_for(input)
+        && !self.outputs.iter().any(|o| o.key_image == input.key_image)
+    };
+    let hopeless: Vec<String> = self
+      .sent
+      .values()
+      .filter(|sent| sent.mined_at.is_none() || self.mined_unlisted(sent))
+      .filter(|sent| !self.txs.contains_key(&sent.hash))
+      .filter(|sent| sent.server.is_some_and(|its| its != *server))
+      .filter(|sent| sent.failed || sent.left_the_pools(now))
+      .filter(|sent| sent.inputs.iter().any(made_up))
+      .map(|sent| sent.hash.clone())
+      .collect();
+    for hash in hopeless {
+      let Some(sent) = self.sent.get_mut(&hash) else { continue };
+      (sent.failed, sent.given_up_at) = (true, Some(sent.given_up_at.unwrap_or(now)));
+      (sent.signed, sent.inputs, sent.mined_at) = (vec![], vec![], None);
     }
   }
 
@@ -681,10 +918,11 @@ impl WalletData {
   pub fn balance(&self) -> u64 {
     let unspent = saturating_sum(self.unspent().iter().map(|o| o.amount));
     // Until mined: a light-wallet server lists the send while it is in the
-    // pool, but its change is not an output yet.
-    let pending_change =
-      saturating_sum(self.sent.values().filter(|sent| self.awaiting(sent)).map(|sent| sent.change));
-    unspent.saturating_add(pending_change)
+    // pool, but its change is not an output yet. Only of a send the scan knows
+    // something of: change of what is not in the balance is not either.
+    let known = |sent: &&SentTx| self.txs.contains_key(&sent.hash) || self.holds_an_input(sent);
+    let waiting = self.sent.values().filter(|sent| self.awaiting(sent)).filter(known);
+    unspent.saturating_add(saturating_sum(waiting.map(|sent| sent.change)))
   }
 
   pub fn unlocked_balance(&self, chain_height: u64) -> u64 {
@@ -942,6 +1180,7 @@ mod tests {
     assert_eq!((data.balance(), data.txs["a"].received, data.txs["b"].received), (0, 5, 0));
 
     let pool = BTreeSet::new();
+    data.synced_height = 120 + FAILED_AFTER_BLOCKS;
     data.settle_sent(FAILED_AFTER_SECS, 120 + FAILED_AFTER_BLOCKS, Some(&pool));
     assert!(data.sent["send"].failed);
     assert_eq!((data.balance(), data.txs["a"].received, data.txs["b"].received), (9, 5, 4));
@@ -978,9 +1217,32 @@ mod tests {
     data.restore_height = Some(200);
     data.synced_height = 5_000;
     assert_eq!(much_later(&mut data), (false, Some(121), 0));
-    // The scan has been over its block, and it is not there.
+    // The scan has been over its block, and it is not there. That says nothing
+    // while the scan does not have what it spends either.
     data.restore_height = Some(100);
-    assert_eq!(much_later(&mut data), (true, None, 0));
+    assert_eq!(much_later(&mut data), (false, Some(121), 0));
+    data.outputs = vec![output("a", 5, 100)];
+    assert_eq!(much_later(&mut data), (true, None, 5));
+  }
+
+  /// A scan that starts again finds the output before it gets to the payment
+  /// that spent it.
+  #[test]
+  fn what_a_mined_send_spent_is_not_offered_again_while_a_scan_repeats() {
+    let (spend, view) = (Zeroizing::new("01".repeat(32)), Zeroizing::new("02".repeat(32)));
+    let mut data = WalletData::new(1, Mode::Node, Some(spend), view, SeedRecord::None, Some(100));
+    data.outputs = vec![output("a", 5, 100)];
+    data.sent = send(120, false);
+    data.sent.get_mut("send").unwrap().mined_at = Some(121);
+    data.synced_height = 111;
+    data.settle_sent(FAILED_AFTER_SECS * 10, 5_000, Some(&BTreeSet::new()));
+    assert_eq!((data.balance(), data.unlocked(5_000).len()), (0, 0));
+    assert!(!data.sent["send"].failed);
+    // A height that is not known (0) is never one the scan has been over.
+    data.sent.get_mut("send").unwrap().mined_at = Some(0);
+    (data.restore_height, data.synced_height) = (Some(0), 5_000);
+    data.settle_sent(FAILED_AFTER_SECS * 10, 5_000, Some(&BTreeSet::new()));
+    assert_eq!((data.sent["send"].mined_at, data.balance()), (Some(0), 0));
   }
 
   #[test]

@@ -57,6 +57,8 @@ struct Pending {
   wallet: Arc<WalletCell>,
   built: Option<BuiltTx>,
   error: String,
+  /// Why it was not built, as the word the app acts on; empty if it was.
+  kind: &'static str,
   committed: bool,
   /// A commit is under way: the transaction may be going out. Closing the
   /// wallet leaves the handle registered until it ends, so the app can still
@@ -224,16 +226,16 @@ fn close(id: u64, store: bool) -> bool {
 /// the handle says so in its error. Checked under the registry's lock, which
 /// `close` takes to unregister the wallet before it drops them.
 pub(crate) fn file_built(w: Arc<WalletCell>, built: Result<BuiltTx>) -> u64 {
-  let (built, error) = match built {
-    Ok(b) => (Some(b), String::new()),
-    Err(e) => (None, e.message),
+  let (built, error, kind) = match built {
+    Ok(b) => (Some(b), String::new(), ""),
+    Err(e) => (None, e.message, e.kind.word()),
   };
   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
   let mut registry = registry();
   let open = registry.wallets.values().any(|cell| Arc::ptr_eq(cell, &w));
   let (built, error) =
     if open { (built, error) } else { (None, "the wallet was closed".to_owned()) };
-  let pending = Pending { wallet: w, built, error, committed: false, committing: false };
+  let pending = Pending { wallet: w, built, error, kind, committed: false, committing: false };
   registry.pending.insert(id, Arc::new(Mutex::new(pending)));
   id
 }
@@ -604,6 +606,10 @@ fn wallet_method(method: &str, name: &str, params: &Value) -> Result<Value> {
       let (account, index) = (p_u32(params, "account")?, p_u32(params, "index")?);
       w()?.with(|w| Ok(json!(w.address(account, index)?)))
     }
+    "paid_address" => {
+      let (account, index) = (p_u32(params, "account")?, p_u32(params, "index")?);
+      w()?.with(|w| Ok(json!(w.paid_address(account, index)?)))
+    }
     "seed" => {
       let offset = p_secret(params, "offset")?;
       w()?.with(|w| Ok(Value::String(core::mem::take(&mut *w.legacy_seed(&offset)?))))
@@ -646,6 +652,7 @@ fn wallet_method(method: &str, name: &str, params: &Value) -> Result<Value> {
       let with_keys = p_bool(params, "with_tx_keys")?;
       w()?.with(|w| Ok(w.history(with_keys)))
     }
+    "told_of_refused" => w()?.with(|w| w.told_of_refused()).map(|()| Value::Null),
     "lacks" => Ok(json!(RUNTIME.block_on(w()?.lacks(p_str(params, "txid")?))?)),
     "resend" => Ok(json!(RUNTIME.block_on(w()?.resend(p_str(params, "txid")?))?.word())),
     "tx_key" => {
@@ -695,6 +702,7 @@ fn tx_call(method: &str, name: &str, params: &Value) -> Result<Value> {
     }
     "fee" => with_pending(params, |p| json!(p.built.as_ref().map_or(0, |b| b.fee).to_string())),
     "error" => with_pending(params, |p| json!(p.error)),
+    "error_kind" => with_pending(params, |p| json!(p.kind)),
     "ids" => with_pending(params, |p| {
       json!(p.built.as_ref().map(|b| vec![hex::encode(b.hash)]).unwrap_or_default())
     }),
@@ -749,9 +757,8 @@ fn commit(params: &Value) -> Result<Value> {
 }
 
 /// The methods that handle the spend key, a seed, a password or a file key,
-/// or put a wallet together ([`Wallet::assemble`]); a fee estimate copies the
-/// spend key out for a build. Each runs on a thread of its own, whose stack is
-/// wiped before it exits ([`secret::on_clean_thread`]).
+/// or put a wallet together ([`Wallet::assemble`]). Each runs on a thread of its
+/// own, whose stack is wiped before it exits ([`secret::on_clean_thread`]).
 fn handles_secrets(method: &str) -> bool {
   matches!(
     method,
@@ -840,6 +847,7 @@ pub(crate) fn register_built(cell: Arc<WalletCell>, built: BuiltTx) -> (u64, u64
     wallet: cell,
     built: Some(built),
     error: String::new(),
+    kind: "",
     committed: false,
     committing: false,
   };
@@ -885,6 +893,17 @@ mod tests {
     }
     assert!(dispatch("wallet.nonsense", &json!({}))
       .is_err_and(|e| e.message.starts_with("unknown method")));
+  }
+
+  /// How far the Dart side hands out subaddresses, and follows payments to
+  /// them, is as far as they are named and scanned for here.
+  #[test]
+  fn the_dart_side_knows_the_same_subaddress_limits() {
+    let source = include_str!("../../../wallet_monero/lib/src/consts.dart");
+    let last = crate::state::MAX_SUBADDRESS;
+    assert!(source.contains(&format!("maxSubaddressIndex = {last};")));
+    let lookahead = crate::node::window_for(0);
+    assert!(source.contains(&format!("subaddressLookahead = {lookahead};")));
   }
 
   fn node_wallet(path: &Path) -> NewWallet {
@@ -1026,13 +1045,21 @@ mod tests {
       change: 0,
       destinations: vec![],
       key_images: vec![],
+      inputs: vec![],
       tx_key: Zeroizing::new("ab".repeat(32)),
     };
     let ids = |tx: u64| dispatch("tx.ids", &json!({"tx": tx})).unwrap();
 
+    // One that was not built says why, in the word that the Dart side acts on.
+    let word = ErrorKind::RefusedWentOut.word();
+    let stopped = file_built(cell.clone(), Err(Error::new(ErrorKind::RefusedWentOut, "why")));
+    assert_eq!(dispatch("tx.error_kind", &json!({"tx": stopped})).unwrap(), json!(word));
+    assert!(include_str!("../../lib/src/oxide_monero_backend.dart").contains(&format!("'{word}'")));
+
     // While the wallet is open, kept.
     let kept = file_built(cell.clone(), Ok(built()));
     assert_eq!(ids(kept), json!([hex::encode([0x5e; 32])]));
+    assert_eq!(dispatch("tx.error_kind", &json!({"tx": kept})).unwrap(), json!(""));
     assert!(close(id, false));
     // Built from it, finished after the close: not kept, and said why.
     let late = file_built(cell, Ok(built()));

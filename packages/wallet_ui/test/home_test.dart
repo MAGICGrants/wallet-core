@@ -797,6 +797,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => null,
         securityKeysOn: () async => false,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);
@@ -815,6 +816,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => true,
         securityKeysOn: () async => true,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);
@@ -845,6 +847,7 @@ void main() {
       final later = SecurityChecklist(
         autoBackupOn: () async => true,
         securityKeysOn: () async => true,
+        serversOnTor: () => true,
         clock: () => _now.add(const Duration(days: 200)),
       );
       addTearDown(later.dispose);
@@ -852,10 +855,29 @@ void main() {
       expect(later.steps![SecurityStep.verifySeed], isFalse);
     });
 
+    test('Tor being on is not enough while a server is reached without it', () async {
+      var serversOnTor = false;
+      final checklist = SecurityChecklist(
+        autoBackupOn: () async => true,
+        securityKeysOn: () async => true,
+        serversOnTor: () => serversOnTor,
+        clock: () => _now,
+      );
+      addTearDown(checklist.dispose);
+      await checklist.refresh();
+      expect(TorSettingsService.sharedInstance.torMode, TorMode.builtIn);
+      expect(checklist.steps![SecurityStep.tor], isFalse);
+
+      serversOnTor = true;
+      await checklist.refresh();
+      expect(checklist.steps![SecurityStep.tor], isTrue);
+    });
+
     test('a step that cannot be read is left out, not shown undone', () async {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => throw StateError('no service'),
         securityKeysOn: () async => false,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);
@@ -867,6 +889,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => true,
         securityKeysOn: () async => true,
+        serversOnTor: () => true,
         canVerifySeed: () async => false,
         clock: () => _now,
       );
@@ -881,6 +904,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => true,
         securityKeysOn: () async => true,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);
@@ -892,6 +916,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => false,
         securityKeysOn: () async => false,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);

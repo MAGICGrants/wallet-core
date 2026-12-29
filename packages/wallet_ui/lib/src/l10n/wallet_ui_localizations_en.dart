@@ -699,6 +699,10 @@ class WalletUiLocalizationsEn extends WalletUiLocalizations {
   String get txDetailsFailed => 'This transaction failed. The funds were not sent.';
 
   @override
+  String get txDetailsNotSeen =>
+      'Your server has not seen this payment, so it was probably not sent. Check with the recipient before you pay again.';
+
+  @override
   String get txDetailsUnknownStatus =>
       'This transaction was not confirmed as sent. Check before sending again.';
 
@@ -835,6 +839,14 @@ class WalletUiLocalizationsEn extends WalletUiLocalizations {
   @override
   String get sendCoinsNotVerifiedError =>
       'Couldn\'t verify your funds with this server, so nothing was sent. Try again or use a different server.';
+
+  @override
+  String get sendRefusedPaymentWentOutError =>
+      'An earlier payment that your server had refused went out after all. Check your history before you pay again.';
+
+  @override
+  String get sendRefusedPaymentCoinGoneError =>
+      'Your server refused an earlier payment, but it may have gone out anyway. Check with the recipient before you pay again.';
 
   @override
   String get torSettingsTitle => 'Tor Settings';

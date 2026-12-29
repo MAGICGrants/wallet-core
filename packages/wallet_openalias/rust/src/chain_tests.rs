@@ -540,11 +540,11 @@ fn refuses_a_denial_taken_from_another_zone() {
 
 #[test]
 fn refuses_a_foreign_denial_spanning_the_name() {
-    // The gap in hickory 0.26.3 (2026-10-20 audit, L-16): attacker.com. signs
-    // an NSEC over a name in its own zone, so hickory marks it Secure, and its
-    // next name spans N. With no SOA there is no zone to hold it to, and hickory
-    // takes it as proof that N does not exist, which is what moves the wallet
-    // from OA2 to OA1. Only the wallet's check stops this.
+    // The gap in hickory 0.26.3: attacker.com. signs an NSEC over a name in its
+    // own zone, so hickory marks it Secure, and its next name spans N. With no
+    // SOA there is no zone to hold it to, and hickory takes it as proof that N
+    // does not exist, which is what moves the wallet from OA2 to OA1. Only the
+    // wallet's check stops this.
     let (mut world, _example, attacker) = honest_world();
     nxdomain(&mut world.store, N, RecordType::TXT, spanning_nsec("a.attacker.com.", &attacker));
     assert_refused(lookup(world));

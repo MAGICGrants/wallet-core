@@ -158,6 +158,37 @@ class RestoreReport {
       failed.isEmpty && gaps.isEmpty && missingTails.isEmpty && conflictingPayments.isEmpty;
 }
 
+/// The session a task began in is over: the wallet was locked, closed or deleted
+/// while it waited. It ends the task there, and is a [StateError] as for a call
+/// with the backup not open.
+class _SessionEnded extends StateError {
+  _SessionEnded() : super('The backup is not open.');
+}
+
+/// A change file on its way to the local copy.
+class _NewFile {
+  _NewFile({
+    required this.folder,
+    required this.numbered,
+    required this.name,
+    required this.hashedName,
+    required this.body,
+    required this.bytes,
+  });
+
+  final String folder;
+
+  /// The device state as it is once this file's seq is used.
+  final List<int> numbered;
+  final String name;
+  final String hashedName;
+  final BackupFileBody body;
+  final Uint8List bytes;
+
+  /// Written to the local copy.
+  bool kept = false;
+}
+
 /// The result of importing a backup file.
 class ImportResult {
   const ImportResult({required this.added, required this.alreadyPresent, required this.failed});
@@ -222,6 +253,8 @@ class _DeviceState {
     'labelsJoined': labelsJoined,
   };
 
+  List<int> get encoded => utf8.encode(json.encode(toJson()));
+
   static _DeviceState? fromJson(Object? j) {
     if (j is! Map<String, dynamic> || j['v'] != 1) return null;
     try {
@@ -269,6 +302,7 @@ class MetadataBackupService extends ChangeNotifier
     this.paymentUploadDelay = const Duration(minutes: 10),
     this.pollInterval = const Duration(minutes: 5),
     this.watchDelay = const Duration(seconds: 3),
+    this.locationPatience = const Duration(minutes: 2),
     this.observeLifecycle = true,
     Future<List<String>?> Function()? readContacts,
     Future<void> Function(Map<String, Contact?> changes)? applyContactChanges,
@@ -310,6 +344,12 @@ class MetadataBackupService extends ChangeNotifier
   /// sync starts, so a burst of changes (a sync app copying many files) is
   /// read in one go.
   final Duration watchDelay;
+
+  /// How long one call to a location may take. One that stalls longer (a network
+  /// drive that went away, a provider that stopped answering) counts as failed
+  /// and is asked again at the next sync, so the others still get their turn. A
+  /// file it writes after all does no harm: locations never overwrite one.
+  final Duration locationPatience;
   final bool observeLifecycle;
   final Future<List<String>?> Function() _readContacts;
   final Future<void> Function(Map<String, Contact?>) _applyContacts;
@@ -359,7 +399,20 @@ class MetadataBackupService extends ChangeNotifier
   final Map<String, StreamSubscription<void>> _watches = {};
   Timer? _watchTimer;
   bool _observing = false;
+
+  /// The number of the session. [close], and turning the backup off, end one at
+  /// once by moving it on ([_endWork]): they wait for nothing, since a location
+  /// can stall for as long as it likes and a lock must not. What was waiting
+  /// then stops as it comes back ([_still]), before it can touch what is there
+  /// by then.
+  int _session = 0;
   Future<void> _chain = Future.value();
+
+  /// Ends the wait of each caller whose task has not finished ([_serial]).
+  final Set<void Function()> _unanswered = {};
+
+  /// The last step on this device's own files ([_onDisk]), under way or done.
+  Future<void> _disk = Future.value();
   DateTime? _lastSync;
   String? _lastError;
   RestoreReport? _lastRestore;
@@ -444,14 +497,18 @@ class MetadataBackupService extends ChangeNotifier
     bool reportRestore = false,
   }) async {
     if (enabled) {
+      final wasOn = await isEnabled();
       for (final id in locations) {
         _enabled[id] = true;
         await SharedPreferencesService.set<bool>(enabledKey(id), true);
       }
       _on = true;
       await SharedPreferencesService.set<bool>(enabledPrefKey, true);
-      await _serial(() async {
-        if (isOpen && _state == null) await _activate(restored: reportRestore);
+      await _quietly(() async {
+        // What is left of the last time it was on is no base for this one.
+        if (isOpen && _state == null) {
+          await _still(_activate(restored: reportRestore || !wasOn));
+        }
       });
       notifyListeners();
       if (_active) {
@@ -469,16 +526,35 @@ class MetadataBackupService extends ChangeNotifier
       _enabled[id] = false;
       await SharedPreferencesService.set<bool>(enabledKey(id), false);
     }
-    await _serial(() async {
-      final folder = _folder;
-      if (folder != null) {
-        await _local.deleteFolder(folder);
-        final state = await _stateFile();
-        if (await state.exists()) await state.delete();
-      }
-      _deactivate();
-    });
+    // An open under way goes on: with the backup off it is only the keys, which
+    // turning it on again needs. It asks no location, so it is not long.
+    if (!isOpen) await _opening;
+    // Not behind a sync a location holds up, nor cut short by a lock: what is
+    // under way ends here, and the copy goes.
+    _endWork();
+    _deactivate();
+    await _deleteOwnFiles();
     notifyListeners();
+  }
+
+  /// Deletes the local copy and the device state, also behind a lock, which has
+  /// taken the folder's name: there is only ever the one wallet's. The
+  /// directories themselves stay, as the app set them up: iOS was told to leave
+  /// the state's out of the phone's own backups.
+  Future<void> _deleteOwnFiles() async {
+    try {
+      await _onDisk(() async {
+        for (final root in {(await _localRoot()).path, (await _stateRoot()).path}) {
+          final dir = Directory(root);
+          if (!await dir.exists()) continue;
+          for (final entry in await dir.list().toList()) {
+            await entry.delete(recursive: true);
+          }
+        }
+      });
+    } on _SessionEnded {
+      // Locked meanwhile. They went all the same.
+    }
   }
 
   Future<bool> isLocationEnabled(String id) async =>
@@ -495,10 +571,14 @@ class MetadataBackupService extends ChangeNotifier
     _enabled[id] = enabled;
     await SharedPreferencesService.set<bool>(enabledKey(id), enabled);
     if (!enabled && !await _anyLocationEnabled()) {
-      await _serial(() async {
-        final state = _state;
-        if (state != null) await _leaveContactSync(state);
-      });
+      // Before anything asked for from here on, but the caller does not wait for
+      // it: a location that does not answer may be what is being turned off.
+      unawaited(
+        _quietly(() async {
+          final state = _state;
+          if (state != null) await _still(_leaveContactSync(state));
+        }),
+      );
     }
     _locationStatus[id] = LocationStatus(id: id, enabled: enabled);
     if (!enabled) await _watches.remove(id)?.cancel();
@@ -510,14 +590,14 @@ class MetadataBackupService extends ChangeNotifier
   /// this session learned about the old place is dropped, and the new one is
   /// read in full and given every file it lacks.
   Future<void> locationChanged(String id) async {
-    await _serial(() async {
+    await _quietly(() async {
       _rejected.remove(id);
       _retrying.remove(id);
       _failed.removeWhere((f) => f.locationId == id);
       _awaiting.remove(id);
       _uploadChecked.remove(id);
-      await _watches.remove(id)?.cancel();
-      _locationStatus[id] = LocationStatus(id: id, enabled: await isLocationEnabled(id));
+      unawaited(_watches.remove(id)?.cancel());
+      _locationStatus[id] = LocationStatus(id: id, enabled: await _still(isLocationEnabled(id)));
     });
     notifyListeners();
     if (await isLocationEnabled(id)) unawaited(sync());
@@ -530,16 +610,18 @@ class MetadataBackupService extends ChangeNotifier
   Future<List<LocationProbe>> findBackups() => _serial(() async {
     final folder = _folder;
     if (!isOpen || folder == null) throw StateError('The backup is not open.');
-    return [for (final c in _locations) await _probe(c.location, folder)];
+    return [for (final c in _locations) await _still(_probe(c.location, folder))];
   });
 
   Future<LocationProbe> _probe(BackupLocation location, String folder) async {
     try {
-      if (!await location.isAvailable()) {
+      if (!await _ask(location.isAvailable)) {
         return LocationProbe(id: location.id, available: false, files: 0);
       }
-      final files = (await location.list(folder)).length;
+      final files = (await _ask(() => location.list(folder))).length;
       return LocationProbe(id: location.id, available: true, files: files);
+    } on _SessionEnded {
+      rethrow;
     } catch (e) {
       log(LogLevel.warn, '[Backup] Location ${location.id}: $e');
       return LocationProbe(id: location.id, available: false, files: 0);
@@ -555,8 +637,9 @@ class MetadataBackupService extends ChangeNotifier
   Future<int> filesIn(String id) => _serial(() async {
     final folder = _folder;
     if (!isOpen || folder == null) return 0;
-    return (await _probe(_locations.firstWhere((c) => c.location.id == id).location, folder)).files;
-  });
+    final location = _locations.firstWhere((c) => c.location.id == id).location;
+    return (await _still(_probe(location, folder))).files;
+  }).catchError((Object _) => 0, test: (e) => e is _SessionEnded);
 
   /// Deletes this wallet's files from [id], e.g. the iCloud copy: the only
   /// way a location's files are ever deleted. The local copy and every other
@@ -564,12 +647,13 @@ class MetadataBackupService extends ChangeNotifier
   Future<void> deleteFromLocation(String id) => _serial(() async {
     final folder = _folder;
     if (folder == null) return;
-    await _locations.firstWhere((c) => c.location.id == id).location.deleteFolder(folder);
+    final location = _locations.firstWhere((c) => c.location.id == id).location;
+    await _ask(() => location.deleteFolder(folder));
     _rejected.remove(id);
     _retrying.remove(id);
     _awaiting.remove(id);
     _uploadChecked.remove(id);
-    _locationStatus[id] = LocationStatus(id: id, enabled: await isLocationEnabled(id));
+    _locationStatus[id] = LocationStatus(id: id, enabled: await _still(isLocationEnabled(id)));
     notifyListeners();
   });
 
@@ -587,6 +671,8 @@ class MetadataBackupService extends ChangeNotifier
     }
     try {
       await _open(seed, wallets: wallets, restored: restored);
+    } on _SessionEnded {
+      // Locked before it was open. The next unlock opens it.
     } finally {
       if (_restoreDone?.isCompleted == false) _restoreDone!.complete(_lastRestore);
     }
@@ -607,31 +693,14 @@ class MetadataBackupService extends ChangeNotifier
       return;
     }
 
-    final m = await SeedSecret.derive(seed, SeedPurpose.metadata);
-    final keys = BackupKeys.fromMetadataRoot(m);
-    m.fillRange(0, m.length, 0);
-    final folder = BackupNames.folder(keys);
-
-    await _serial(() async {
-      // The same wallet again (a re-open after a connection change): keep the
-      // state, just sync.
-      if (isOpen && folder == _folder && !restored) {
-        keys.wipe();
-        _wallets = wallets;
-        return;
-      }
-      _resetSession();
-      _keys = keys;
-      _folder = folder;
-      _wallets = wallets;
-      _availability = BackupAvailability.opening;
-      notifyListeners();
-
-      // Off: only the keys, so the user can turn it on from here. Nothing is
-      // read or written until then.
-      if (await isEnabled()) await _activate(restored: restored);
-      _availability = BackupAvailability.open;
-    });
+    final opening = Completer<void>();
+    _opening = opening.future;
+    try {
+      if (!await _takeKeys(seed, wallets: wallets, restored: restored)) return;
+    } finally {
+      opening.complete();
+      if (identical(_opening, opening.future)) _opening = null;
+    }
 
     if (!_active) {
       notifyListeners();
@@ -641,26 +710,90 @@ class MetadataBackupService extends ChangeNotifier
     await sync(reportRestore: restored);
   }
 
+  /// The part of an [open] that gives the session its keys, while it runs.
+  Future<void>? _opening;
+
+  /// Derives the keys of [seed] and makes them this session's. False when a
+  /// lock came first.
+  Future<bool> _takeKeys(
+    SeedSource seed, {
+    required List<CryptoWallet> wallets,
+    required bool restored,
+  }) async {
+    final session = _session;
+    final m = await SeedSecret.derive(seed, SeedPurpose.metadata);
+    // A lock during the derivation found no keys to take. None are made of it.
+    if (session != _session) {
+      m.fillRange(0, m.length, 0);
+      return false;
+    }
+    final keys = BackupKeys.fromMetadataRoot(m);
+    m.fillRange(0, m.length, 0);
+    final folder = BackupNames.folder(keys);
+
+    // Until the session has them, nothing else wipes them.
+    var held = false;
+    try {
+      await _serial(() async {
+        held = await _install(keys, folder, wallets: wallets, restored: restored);
+      });
+    } finally {
+      if (!held && !identical(_keys, keys)) keys.wipe();
+    }
+    return true;
+  }
+
+  /// Makes [keys] this session's, and loads what being on needs. False when the
+  /// session has the same ones already.
+  Future<bool> _install(
+    BackupKeys keys,
+    String folder, {
+    required List<CryptoWallet> wallets,
+    required bool restored,
+  }) async {
+    // The same wallet again (a re-open after a connection change): keep the
+    // state, just sync.
+    if (isOpen && folder == _folder && !restored) {
+      _wallets = wallets;
+      return false;
+    }
+    _resetSession();
+    _keys = keys;
+    _folder = folder;
+    _wallets = wallets;
+    _availability = BackupAvailability.opening;
+    notifyListeners();
+
+    // Off: only the keys, so the user can turn it on from here. Nothing is
+    // read or written until then.
+    if (await _still(isEnabled())) await _still(_activate(restored: restored));
+    _availability = BackupAvailability.open;
+    return true;
+  }
+
   /// Loads (or starts) the device state and the local copy: what being on
   /// needs. A restore always starts a new device id; so does a first run.
   Future<void> _activate({required bool restored}) async {
-    _state = restored ? null : await _loadState();
+    // After a write the last session left under way, so what is read is whole.
+    await _still(_disk);
+    _state = restored ? null : await _still(_loadState());
     if (_state == null) {
       // A restore or a first run joins the backup's address book; no earlier
       // base carries over.
       _state = _DeviceState.fresh();
       await _saveState();
     }
-    await _loadLocalCopy();
+    await _still(_loadLocalCopy());
   }
 
+  /// At once, whatever is under way: the keys are wiped before this returns, and
+  /// a location that does not answer holds nothing up ([_session]).
   @override
   Future<void> close() async {
     _stopTimers();
-    await _serial(() async {
-      _resetSession();
-      _availability = BackupAvailability.closed;
-    });
+    _endWork();
+    _resetSession();
+    _availability = BackupAvailability.closed;
     notifyListeners();
   }
 
@@ -677,12 +810,7 @@ class MetadataBackupService extends ChangeNotifier
     for (final c in _locations) {
       await SharedPreferencesService.remove(enabledKey(c.location.id));
     }
-    await _serial(() async {
-      for (final root in {(await _localRoot()).path, (await _stateRoot()).path}) {
-        final dir = Directory(root);
-        if (await dir.exists()) await dir.delete(recursive: true);
-      }
-    });
+    await _deleteOwnFiles();
   }
 
   @override
@@ -701,8 +829,8 @@ class MetadataBackupService extends ChangeNotifier
     _historyDebounce?.cancel();
     _historyDebounce = Timer(const Duration(seconds: 2), () {
       unawaited(
-        _serial(() async {
-          if (await _recordPaymentsFromHistory()) await _upload();
+        _quietly(() async {
+          if (await _still(_recordPaymentsFromHistory())) await _still(_upload());
           notifyListeners();
         }),
       );
@@ -726,8 +854,8 @@ class MetadataBackupService extends ChangeNotifier
         if (_merged.hasPayment(txid)) return;
         final record = _paymentRecord(txid, accountIndex, fee, recipients, txKey);
         if (record == null) return;
-        await _writeChange([(_) => record], payment: true);
-        await _upload();
+        await _still(_writeChange([(_) => record], payment: true));
+        await _still(_upload());
         notifyListeners();
       }).catchError((Object e) {
         log(LogLevel.warn, '[Backup] Payment record not written: $e');
@@ -755,7 +883,10 @@ class MetadataBackupService extends ChangeNotifier
   /// Lists every enabled location, merges what is new, applies remote
   /// address-book changes, records new payments, and uploads what each
   /// location lacks.
-  Future<void> sync({bool reportRestore = false}) => _serial(() async {
+  Future<void> sync({bool reportRestore = false}) =>
+      _quietly(() => _sync(reportRestore: reportRestore));
+
+  Future<void> _sync({required bool reportRestore}) async {
     if (!_active) return;
     final failedBefore = _failed.length;
     final listings = <String, Set<String>>{};
@@ -765,20 +896,25 @@ class MetadataBackupService extends ChangeNotifier
     // against the whole backup.
     var readAll = true;
     var syncing = false;
+    // Not asked a second time in one sync.
+    final stalled = <String>{};
     for (final config in _locations) {
       final id = config.location.id;
-      if (!await isLocationEnabled(id)) continue;
+      if (!await _still(isLocationEnabled(id))) continue;
       syncing = true;
       try {
-        listings[id] = await _ingest(config);
+        listings[id] = await _still(_ingest(config));
         final read = _locationStatus[id];
         if (read?.available != true || read?.lastError != null) readAll = false;
+      } on _SessionEnded {
+        rethrow;
       } catch (e) {
         readAll = false;
+        if (e is TimeoutException) stalled.add(id);
         _setLocationError(id, e);
       }
     }
-    await _checkDeviceIdClash();
+    await _still(_checkDeviceIdClash());
 
     // Both merges apply an imported file the same way, so the flag is read
     // once for both.
@@ -786,28 +922,34 @@ class MetadataBackupService extends ChangeNotifier
     _importToApply = false;
     var contactsRestored = 0;
     try {
-      contactsRestored = await _syncContacts(
-        backupRead: readAll,
-        syncing: syncing,
-        imported: imported,
+      contactsRestored = await _still(
+        _syncContacts(backupRead: readAll, syncing: syncing, imported: imported),
       );
+    } on _SessionEnded {
+      rethrow;
     } catch (e) {
       _lastError = 'Address book: $e';
       log(LogLevel.warn, '[Backup] Address book sync failed: $e');
     }
     var labelsRestored = 0;
     try {
-      labelsRestored = await _syncLabels(backupRead: readAll, syncing: syncing, imported: imported);
+      labelsRestored = await _still(
+        _syncLabels(backupRead: readAll, syncing: syncing, imported: imported),
+      );
+    } on _SessionEnded {
+      rethrow;
     } catch (e) {
       _lastError ??= 'Address labels: $e';
       log(LogLevel.warn, '[Backup] Address label sync failed: $e');
     }
     try {
-      await _recordPaymentsFromHistory();
+      await _still(_recordPaymentsFromHistory());
+    } on _SessionEnded {
+      rethrow;
     } catch (e) {
       log(LogLevel.warn, '[Backup] Payment scan failed: $e');
     }
-    await _upload(listings: listings);
+    await _still(_upload(listings: listings, stalled: stalled));
     _watchLocations();
 
     _lastSync = _clock();
@@ -825,20 +967,20 @@ class MetadataBackupService extends ChangeNotifier
       );
     }
     notifyListeners();
-  });
+  }
 
   /// Reads every file at a location this device has not seen. Returns the
   /// names listed, for the upload step.
   Future<Set<String>> _ingest(BackupLocationConfig config) async {
     final location = config.location;
     final id = location.id;
-    if (!await location.isAvailable()) {
+    if (!await _ask(location.isAvailable)) {
       _locationStatus[id] = LocationStatus(id: id, enabled: true, available: false);
       return {};
     }
     final keys = _keys!;
     final folder = _folder!;
-    final names = (await location.list(folder)).toSet();
+    final names = (await _ask(() => location.list(folder))).toSet();
     final known = _hashedNames.values.toSet();
     final rejected = _rejected[id] ??= {};
 
@@ -848,7 +990,12 @@ class MetadataBackupService extends ChangeNotifier
       if (!BackupNames.isHashedName(name)) continue; // not ours
       final Uint8List? bytes;
       try {
-        bytes = await location.read(folder, name);
+        bytes = await _ask(() => location.read(folder, name));
+      } on _SessionEnded {
+        rethrow;
+      } on TimeoutException {
+        // Not answering at all: the rest would each wait as long.
+        rethrow;
       } on BackupFileTooLarge {
         // No backup file is this large: rejected like a malformed one, never
         // read into memory, and the rest are read.
@@ -887,17 +1034,18 @@ class MetadataBackupService extends ChangeNotifier
         rejected.add(name);
       }
       if (!_merged.containsFile(plain)) {
-        await _local.create(folder, plain, bytes);
+        await _keepLocally(folder, plain, bytes);
         _hashedNames[plain] = BackupNames.hashed(keys, plain);
         _merged.add(plain, body);
       }
     }
+    final bytes = location is FolderLocation ? await _ask(location.totalBytes) : null;
     _locationStatus[id] = LocationStatus(
       id: id,
       enabled: true,
       available: true,
       fileCount: names.length,
-      bytes: location is FolderLocation ? await location.totalBytes() : null,
+      bytes: bytes,
       lastUpload: _locationStatus[id]?.lastUpload,
       lastError: readError == null ? null : 'A backup file could not be read: $readError',
     );
@@ -951,26 +1099,28 @@ class MetadataBackupService extends ChangeNotifier
     required bool imported,
   }) async {
     final state = _state!;
+    final folder = _folder!;
     _contactsSyncing = syncing;
     if (!syncing) {
-      await _leaveContactSync(state);
-      final local = await _localContacts();
+      await _still(_leaveContactSync(state));
+      final local = await _still(_localContacts());
       if (local == null) return 0;
       if (!imported) {
         _addressBookSize = local.length;
         return 0;
       }
-      final applied = await _applyMerged(local);
-      _addressBookSize = (await _localContacts())?.length ?? local.length;
+      final applied = await _still(_applyMerged(local));
+      _addressBookSize = (await _still(_localContacts()))?.length ?? local.length;
       return applied;
     }
     final joining = !state.contactsJoined;
     if (joining && !backupRead) return 0; // join against the whole backup, later
-    final local = await _localContacts();
+    final local = await _still(_localContacts());
     if (local == null) return 0; // unreadable: change nothing, try next time
     final lastSeen = state.contactBase;
 
-    final writes = <BackupRecord Function(int lamport)>[];
+    // What this device has to say, by contact id.
+    final writes = <String, BackupRecord Function(int lamport)>{};
     final deviceId = state.deviceId;
     BackupRecord version(Contact c, int lamport) => ContactRecord(
       id: c.id,
@@ -981,7 +1131,7 @@ class MetadataBackupService extends ChangeNotifier
     );
     if (joining) {
       for (final c in local.values) {
-        if (!_merged.contactVersions.containsKey(c.id)) writes.add((l) => version(c, l));
+        if (!_merged.contactVersions.containsKey(c.id)) writes[c.id] = (l) => version(c, l);
       }
     } else {
       for (final c in local.values) {
@@ -990,42 +1140,49 @@ class MetadataBackupService extends ChangeNotifier
         final mergedFp = merged == null || merged.deleted
             ? null
             : _fingerprint(merged.name, merged.addresses);
-        if (lastSeen[c.id] != fp && mergedFp != fp) writes.add((l) => version(c, l));
+        if (lastSeen[c.id] != fp && mergedFp != fp) writes[c.id] = (l) => version(c, l);
       }
       for (final id in lastSeen.keys) {
         if (local.containsKey(id)) continue;
         final merged = _merged.contactVersions[id];
         if (merged != null && merged.deleted) continue;
-        writes.add(
-          (lamport) => ContactRecord.deletion(id: id, lamport: lamport, deviceId: deviceId),
-        );
+        writes[id] = (lamport) =>
+            ContactRecord.deletion(id: id, lamport: lamport, deviceId: deviceId);
       }
     }
-    if (writes.isNotEmpty) await _writeChange(writes);
-    final changes = _mergedChanges(local);
-    final stored = await _storeChanges(changes);
-
-    // The new base is what the address book now holds: the merged state,
-    // except for changes that were not stored. For those it still holds what it
-    // did, and so must the base: a contact the base has and the address book
-    // lacks would be recorded as deleted here, and an older version as an edit
-    // made here, undoing the change everywhere. Left out, they are applied
-    // again by the next sync.
+    // What this device writes wins, having the highest clock; the rest of what
+    // differs is a change made elsewhere.
+    final changes = _mergedChanges(local)..removeWhere((id, _) => writes.containsKey(id));
     final base = {for (final v in _merged.contacts) v.id: _fingerprint(v.name, v.addresses)};
-    if (!stored) {
-      for (final id in changes.keys) {
-        final mine = local[id];
-        if (mine == null) {
-          base.remove(id);
-        } else {
-          base[id] = _fingerprint(mine.name, mine.addresses);
-        }
+    void keepMine(String id) {
+      final mine = local[id];
+      if (mine == null) {
+        base.remove(id);
+      } else {
+        base[id] = _fingerprint(mine.name, mine.addresses);
       }
     }
-    state
-      ..contactBase = base
-      ..contactsJoined = true;
-    await _saveState();
+
+    writes.keys.forEach(keepMine);
+    final files = _newFiles(writes.values.toList());
+    // One step: a lock between the files and the new base would have the next
+    // session take what was written here for news, and bring back a contact
+    // deleted since.
+    final stored = await _write(files, () async {
+      final stored = await _storeChanges(changes);
+      // The new base is what the address book now holds: the merged state,
+      // except for changes that were not stored. For those it still holds what
+      // it did, and so must the base: a contact the base has and the address
+      // book lacks would be recorded as deleted here, and an older version as an
+      // edit made here, undoing the change everywhere. Left out, they are
+      // applied again by the next sync.
+      if (!stored) changes.keys.forEach(keepMine);
+      state
+        ..contactBase = base
+        ..contactsJoined = true;
+      await _writeState(folder, state.encoded);
+      return stored;
+    });
     return stored ? changes.values.whereType<Contact>().length : 0;
   }
 
@@ -1039,7 +1196,7 @@ class MetadataBackupService extends ChangeNotifier
 
   /// The address book, by id; null when it cannot be read.
   Future<Map<String, Contact>?> _localContacts() async {
-    final stored = await _readContacts();
+    final stored = await _still(_readContacts());
     if (stored == null) return null;
     return {
       for (final e in stored)
@@ -1069,7 +1226,7 @@ class MetadataBackupService extends ChangeNotifier
   /// changes could not be stored.
   Future<int> _applyMerged(Map<String, Contact> local) async {
     final changes = _mergedChanges(local);
-    return await _storeChanges(changes) ? changes.values.whereType<Contact>().length : 0;
+    return await _still(_storeChanges(changes)) ? changes.values.whereType<Contact>().length : 0;
   }
 
   /// Stores [changes] in the address book. False when they were not stored
@@ -1124,28 +1281,30 @@ class MetadataBackupService extends ChangeNotifier
     required bool imported,
   }) async {
     final state = _state!;
+    final folder = _folder!;
     if (!syncing) {
       // The base went with the address book's ([_leaveContactSync]).
-      final local = await _localLabels();
+      final local = await _still(_localLabels());
       if (local == null) return 0;
       if (!imported) {
         _labelStoreSize = local.length;
         return 0;
       }
       final changes = _mergedLabelChanges(local);
-      final applied = await _storeLabelChanges(changes)
+      final applied = await _still(_storeLabelChanges(changes))
           ? changes.values.whereType<AddressLabel>().length
           : 0;
-      _labelStoreSize = (await _localLabels())?.length ?? local.length;
+      _labelStoreSize = (await _still(_localLabels()))?.length ?? local.length;
       return applied;
     }
     final joining = !state.labelsJoined;
     if (joining && !backupRead) return 0; // join against the whole backup, later
-    final local = await _localLabels();
+    final local = await _still(_localLabels());
     if (local == null) return 0; // unreadable: change nothing, try next time
     final lastSeen = state.labelBase;
 
-    final writes = <BackupRecord Function(int lamport)>[];
+    // What this device has to say, by `COIN:address`.
+    final writes = <String, BackupRecord Function(int lamport)>{};
     final deviceId = state.deviceId;
     BackupRecord version(AddressLabel l, int lamport) => AddressLabelRecord(
       coin: l.coin,
@@ -1156,54 +1315,55 @@ class MetadataBackupService extends ChangeNotifier
     );
     if (joining) {
       for (final l in local.values) {
-        if (!_merged.labelVersions.containsKey(l.key)) writes.add((lamport) => version(l, lamport));
+        if (!_merged.labelVersions.containsKey(l.key)) writes[l.key] = (n) => version(l, n);
       }
     } else {
       for (final l in local.values) {
         final fp = _labelFingerprint(l.label);
         final merged = _merged.labelVersions[l.key];
         final mergedFp = merged == null || merged.deleted ? null : _labelFingerprint(merged.label);
-        if (lastSeen[l.key] != fp && mergedFp != fp) writes.add((lamport) => version(l, lamport));
+        if (lastSeen[l.key] != fp && mergedFp != fp) writes[l.key] = (n) => version(l, n);
       }
       for (final key in lastSeen.keys) {
         if (local.containsKey(key)) continue;
         final merged = _merged.labelVersions[key];
         if (merged != null && merged.deleted) continue;
         final (coin, address) = _splitLabelKey(key);
-        writes.add(
-          (lamport) => AddressLabelRecord.deletion(
-            coin: coin,
-            address: address,
-            lamport: lamport,
-            deviceId: deviceId,
-          ),
+        writes[key] = (lamport) => AddressLabelRecord.deletion(
+          coin: coin,
+          address: address,
+          lamport: lamport,
+          deviceId: deviceId,
         );
       }
     }
-    if (writes.isNotEmpty) await _writeChange(writes);
-    final changes = _mergedLabelChanges(local);
-    final stored = await _storeLabelChanges(changes);
-
-    // As for the address book: the new base is the merged state, except where
-    // changes were not stored, where it stays what the labels still hold.
+    // As for the address book, the files, the labels and the new base in one step.
+    final changes = _mergedLabelChanges(local)..removeWhere((key, _) => writes.containsKey(key));
     final base = {for (final v in _merged.labels) v.key: _labelFingerprint(v.label)};
-    if (!stored) {
-      for (final key in changes.keys) {
-        final mine = local[key];
-        if (mine == null) {
-          base.remove(key);
-        } else {
-          base[key] = _labelFingerprint(mine.label);
-        }
+    void keepMine(String key) {
+      final mine = local[key];
+      if (mine == null) {
+        base.remove(key);
+      } else {
+        base[key] = _labelFingerprint(mine.label);
       }
     }
-    // The address book's merge has just saved the state, so it is saved again
-    // only when the labels changed it: most syncs have no label news.
-    final changed = !state.labelsJoined || !mapEquals(state.labelBase, base);
-    state
-      ..labelBase = base
-      ..labelsJoined = true;
-    if (changed) await _saveState();
+
+    writes.keys.forEach(keepMine);
+    final files = _newFiles(writes.values.toList());
+    final stored = await _write(files, () async {
+      final stored = await _storeLabelChanges(changes);
+      if (!stored) changes.keys.forEach(keepMine);
+      // The address book's merge has just saved the state, so it is saved again
+      // only when the labels changed it: most syncs have no label news.
+      if (!state.labelsJoined || !mapEquals(state.labelBase, base)) {
+        state
+          ..labelBase = base
+          ..labelsJoined = true;
+        await _writeState(folder, state.encoded);
+      }
+      return stored;
+    });
     return stored ? changes.values.whereType<AddressLabel>().length : 0;
   }
 
@@ -1212,7 +1372,7 @@ class MetadataBackupService extends ChangeNotifier
 
   /// The labels, by `COIN:address`; null when they cannot be read.
   Future<Map<String, AddressLabel>?> _localLabels() async {
-    final stored = await _readLabels();
+    final stored = await _still(_readLabels());
     if (stored == null) return null;
     return {for (final l in stored) l.key: l};
   }
@@ -1292,7 +1452,7 @@ class MetadataBackupService extends ChangeNotifier
       }
     }
     if (writes.isEmpty) return false;
-    await _writeChange(writes, payment: true);
+    await _still(_writeChange(writes, payment: true));
     return true;
   }
 
@@ -1377,17 +1537,47 @@ class MetadataBackupService extends ChangeNotifier
 
   // ----- Writing -----
 
-  /// Writes [builders] as one or more change files: the seq is
-  /// saved before the file is written, the file goes to the local copy
-  /// (temporary name, flushed, renamed), and then to every location on the
-  /// next upload. Each builder gets the file's Lamport clock.
+  /// Writes [builders] as one or more change files, which go to every location
+  /// on the next upload. Each builder gets the file's Lamport clock.
   Future<void> _writeChange(
     List<BackupRecord Function(int lamport)> builders, {
     bool payment = false,
   }) async {
+    await _write(_newFiles(builders), () async {}, payment: payment);
+  }
+
+  /// Writes [files] to the local copy, and then does [rest], as one step on the
+  /// disk. The files that were written are part of the backup from
+  /// then on, also when something after them fails (a full disk): the base has
+  /// them already, and without them the next sync would take what they say for
+  /// something still to undo.
+  Future<T> _write<T>(
+    List<_NewFile> files,
+    Future<T> Function() rest, {
+    bool payment = false,
+  }) async {
+    final state = _state;
+    try {
+      return await _onDisk(() async {
+        await _keep(files);
+        return rest();
+      });
+    } finally {
+      // Not in a session that began since: it reads them from the disk.
+      if (state != null && identical(_state, state)) _took(files, state, payment: payment);
+    }
+  }
+
+  /// The change files that hold [builders], numbered and sealed. Nothing is
+  /// written yet ([_keep]).
+  List<_NewFile> _newFiles(List<BackupRecord Function(int lamport)> builders) {
+    final folder = _folder!;
+    final state = _state!;
+    final keys = _keys!;
+    final seen = _merged.seenExcept(toHex(state.deviceId));
+    final files = <_NewFile>[];
     var i = 0;
     while (i < builders.length) {
-      final state = _state!;
       final lamport = max(state.lamport, _merged.maxLamport) + 1;
       final records = <BackupRecord>[];
       var size = 0;
@@ -1411,24 +1601,54 @@ class MetadataBackupService extends ChangeNotifier
       state
         ..nextSeq = seq + 1
         ..lamport = lamport;
-      await _saveState();
-
       final body = BackupFileBody(
         deviceId: state.deviceId,
         seq: seq,
         lamport: lamport,
         created: _clock().millisecondsSinceEpoch ~/ 1000,
-        seen: _merged.seenExcept(toHex(state.deviceId)),
+        seen: seen,
         records: records,
       );
-      final bytes = sealBackupFile(_keys!, body);
       final plain = BackupNames.change(state.deviceId, seq);
-      await _local.create(_folder!, plain, bytes);
-      _hashedNames[plain] = BackupNames.hashed(_keys!, plain);
-      _merged.add(plain, body);
+      files.add(
+        _NewFile(
+          folder: folder,
+          numbered: state.encoded,
+          name: plain,
+          hashedName: BackupNames.hashed(keys, plain),
+          body: body,
+          bytes: sealBackupFile(keys, body),
+        ),
+      );
+    }
+    return files;
+  }
+
+  /// Writes [files] to the local copy, each after the seq it uses is saved, so
+  /// a crash never reuses one. Part of one [_onDisk] step: a lock that came
+  /// between a number and its file would leave a gap, which every device reads
+  /// as a change it is missing, for good.
+  Future<void> _keep(List<_NewFile> files) async {
+    for (final f in files) {
+      await _writeState(f.folder, f.numbered);
+      await _local.create(f.folder, f.name, f.bytes);
+      f.kept = true;
+    }
+  }
+
+  /// Makes those of [files] that were kept part of the backup, to upload.
+  void _took(List<_NewFile> files, _DeviceState state, {required bool payment}) {
+    for (final f in files) {
+      if (!f.kept) {
+        // The numbers after it were never used.
+        state.nextSeq = f.body.seq + 1;
+        return;
+      }
+      _hashedNames[f.name] = f.hashedName;
+      _merged.add(f.name, f.body);
       if (payment) {
         final delayMs = paymentUploadDelay.inMilliseconds;
-        _notBefore[plain] = _clock().add(
+        _notBefore[f.name] = _clock().add(
           Duration(milliseconds: delayMs <= 0 ? 0 : _random.nextInt(delayMs + 1)),
         );
       }
@@ -1436,8 +1656,12 @@ class MetadataBackupService extends ChangeNotifier
   }
 
   /// Uploads every local file a location lacks (self-healing).
-  /// [listings] reuses names already listed this sync.
-  Future<void> _upload({Map<String, Set<String>> listings = const {}}) async {
+  /// [listings] reuses names already listed this sync; a location in [stalled]
+  /// did not answer in it and waits for the next.
+  Future<void> _upload({
+    Map<String, Set<String>> listings = const {},
+    Set<String> stalled = const {},
+  }) async {
     final folder = _folder;
     if (folder == null) return;
     final now = _clock();
@@ -1446,13 +1670,13 @@ class MetadataBackupService extends ChangeNotifier
     for (final config in _locations) {
       final location = config.location;
       final id = location.id;
-      if (!await isLocationEnabled(id)) continue;
+      if (stalled.contains(id) || !await _still(isLocationEnabled(id))) continue;
       try {
-        if (!await location.isAvailable()) {
+        if (!await _ask(location.isAvailable)) {
           _locationStatus[id] = LocationStatus(id: id, enabled: true, available: false);
           continue;
         }
-        final there = listings[id] ?? (await location.list(folder)).toSet();
+        final there = listings[id] ?? (await _ask(() => location.list(folder))).toSet();
         var pending = 0;
         var uploaded = 0;
         for (final e in _hashedNames.entries) {
@@ -1463,10 +1687,10 @@ class MetadataBackupService extends ChangeNotifier
             if (nextDue == null || due.isBefore(nextDue)) nextDue = due;
             continue;
           }
-          final bytes = await _local.read(folder, e.key);
+          final bytes = await _still(_local.read(folder, e.key));
           if (bytes == null) continue;
           try {
-            await location.create(folder, e.value, bytes);
+            await _ask(() => location.create(folder, e.value, bytes));
           } on BackupNameConflict {
             // Different bytes under this file's name: another instance wrote
             // as this device. Never overwritten; the device id check starts a
@@ -1488,10 +1712,11 @@ class MetadataBackupService extends ChangeNotifier
         if (_uploadChecked.add(id)) (_awaiting[id] ??= {}).addAll(there);
         final awaiting = _awaiting[id] ?? {};
         for (final name in awaiting.toList()) {
-          final up = await location.isUploaded(folder, name);
+          final up = await _ask(() => location.isUploaded(folder, name));
           if (up == null || up) awaiting.remove(name);
         }
 
+        final used = location is FolderLocation ? await _ask(location.totalBytes) : null;
         final previous = _locationStatus[id];
         _locationStatus[id] = LocationStatus(
           id: id,
@@ -1500,11 +1725,13 @@ class MetadataBackupService extends ChangeNotifier
           fileCount: there.length,
           pendingUploads: pending,
           awaitingConfirmation: awaiting.length,
-          bytes: location is FolderLocation ? await location.totalBytes() : previous?.bytes,
+          bytes: used ?? previous?.bytes,
           lastUpload: uploaded > 0 ? now : previous?.lastUpload,
           // What this sync's read found stays shown until a read finds none.
           lastError: previous?.lastError,
         );
+      } on _SessionEnded {
+        rethrow;
       } catch (e) {
         _setLocationError(id, e);
       }
@@ -1514,8 +1741,8 @@ class MetadataBackupService extends ChangeNotifier
     if (nextDue != null) {
       _delayTimer = Timer(nextDue.difference(now) + const Duration(seconds: 1), () {
         unawaited(
-          _serial(() async {
-            await _upload();
+          _quietly(() async {
+            await _still(_upload());
             notifyListeners();
           }),
         );
@@ -1548,10 +1775,12 @@ class MetadataBackupService extends ChangeNotifier
       final folder = _requireOpen();
       final files = <Uint8List>[];
       for (final plain in _hashedNames.keys) {
-        final bytes = await _local.read(folder, plain);
+        final bytes = await _still(_local.read(folder, plain));
         if (bytes != null) files.add(bytes);
       }
-      if (!await _anyLocationEnabled()) files.addAll(await _addressBookSnapshot());
+      if (!await _still(_anyLocationEnabled())) {
+        files.addAll(await _still(_addressBookSnapshot()));
+      }
       return BackupBundle.encode(files);
     });
   }
@@ -1570,19 +1799,19 @@ class MetadataBackupService extends ChangeNotifier
   /// device id of their own, so this device's own sequence has no gap where
   /// they would be.
   Future<List<Uint8List>> _addressBookSnapshot() async {
-    final local = await _localContacts();
-    final labels = await _localLabels();
+    final local = await _still(_localContacts());
+    final labels = await _still(_localLabels());
     if (local == null && labels == null) return const [];
     final state = _state!;
     final deviceId = randomBytes(16);
     // Kept, so the next file's snapshot is the newer one. Also in the
     // preferences: with no location on, the device state goes with the copy
     // once the file is saved.
-    final saved = await SharedPreferencesService.get<int>(exportLamportPrefKey) ?? 0;
+    final saved = await _still(SharedPreferencesService.get<int>(exportLamportPrefKey)) ?? 0;
     final lamport = max(max(state.lamport, saved), _merged.maxLamport) + 1;
     state.lamport = lamport;
     await _saveState();
-    await SharedPreferencesService.set<int>(exportLamportPrefKey, lamport);
+    await _still(SharedPreferencesService.set<int>(exportLamportPrefKey, lamport));
     final records = <BackupRecord>[
       if (local != null) ...[
         for (final c in local.values)
@@ -1678,7 +1907,7 @@ class MetadataBackupService extends ChangeNotifier
           present++;
           continue;
         }
-        await _local.create(folder, plain, bytes);
+        await _keepLocally(folder, plain, bytes);
         _hashedNames[plain] = BackupNames.hashed(_keys!, plain);
         _merged.add(plain, body);
         added++;
@@ -1688,8 +1917,12 @@ class MetadataBackupService extends ChangeNotifier
     if (result.added == 0 && result.alreadyPresent == 0 && result.failed > 0) {
       throw const FormatException('This backup file belongs to a different wallet.');
     }
-    _importToApply = true;
-    await sync(reportRestore: true);
+    // A lock that ends it is an error here: nothing would have been applied.
+    await _serial(() async {
+      _requireOpen();
+      _importToApply = true;
+      await _still(_sync(reportRestore: true));
+    });
     return result;
   }
 
@@ -1726,10 +1959,14 @@ class MetadataBackupService extends ChangeNotifier
 
   late final FolderLocation _local = FolderLocation('local', _localRoot);
 
-  Future<File> _stateFile() async => File('${(await _stateRoot()).path}/${_folder!}.state');
+  Future<File> _stateFile(String folder) async =>
+      File('${(await _stateRoot()).path}/$folder.state');
+
+  Future<void> _keepLocally(String folder, String name, Uint8List bytes) =>
+      _onDisk(() => _local.create(folder, name, bytes));
 
   Future<_DeviceState?> _loadState() async {
-    final f = await _stateFile();
+    final f = await _stateFile(_folder!);
     if (!await f.exists()) return null;
     try {
       return _DeviceState.fromJson(json.decode(await f.readAsString()));
@@ -1738,14 +1975,19 @@ class MetadataBackupService extends ChangeNotifier
     }
   }
 
-  /// Written before every file it numbers, so a crash never reuses a seq.
-  Future<void> _saveState() async {
-    final f = await _stateFile();
+  Future<void> _saveState() {
+    final folder = _folder!;
+    final encoded = _state!.encoded;
+    return _onDisk(() => _writeState(folder, encoded));
+  }
+
+  Future<void> _writeState(String folder, List<int> encoded) async {
+    final f = await _stateFile(folder);
     await f.parent.create(recursive: true);
     final tmp = File('${f.path}.${toHex(randomBytes(4))}.tmp');
     final raf = await tmp.open(mode: FileMode.writeOnly);
     try {
-      await raf.writeFrom(utf8.encode(json.encode(_state!.toJson())));
+      await raf.writeFrom(encoded);
       await raf.flush();
     } finally {
       await raf.close();
@@ -1758,9 +2000,9 @@ class MetadataBackupService extends ChangeNotifier
   Future<void> _loadLocalCopy() async {
     final folder = _folder!;
     final keys = _keys!;
-    for (final name in await _local.list(folder)) {
+    for (final name in await _still(_local.list(folder))) {
       if (!BackupNames.isPlainName(name)) continue;
-      final bytes = await _local.read(folder, name);
+      final bytes = await _still(_local.read(folder, name));
       if (bytes == null) continue;
       try {
         final body = openBackupFile(keys, bytes);
@@ -1882,17 +2124,78 @@ class MetadataBackupService extends ChangeNotifier
     if (state == AppLifecycleState.resumed && isOpen) unawaited(sync());
   }
 
+  /// Ends every task, waiting or under way, and starts a queue of its own for
+  /// what comes next ([_session]).
+  void _endWork() {
+    _session++;
+    _chain = Future.value();
+    final unanswered = _unanswered.toList();
+    _unanswered.clear();
+    for (final end in unanswered) {
+      end();
+    }
+  }
+
   /// Runs [task] after every task before it, so syncs, writes and uploads
-  /// never interleave.
+  /// never interleave. A [close] meanwhile ends the wait for it with
+  /// [_SessionEnded]; the task itself stops at its next step.
   Future<T> _serial<T>(Future<T> Function() task) {
-    final result = _chain.then((_) => task());
-    _chain = result.then(
-      (_) {},
+    final session = _session;
+    final answer = Completer<T>();
+    void end() {
+      if (!answer.isCompleted) answer.completeError(_SessionEnded());
+    }
+
+    _unanswered.add(end);
+    final run = _chain.then((_) {
+      if (session != _session) throw _SessionEnded();
+      return task();
+    });
+    _chain = run.then(
+      (value) {
+        _unanswered.remove(end);
+        if (!answer.isCompleted) answer.complete(value);
+      },
       onError: (Object e, StackTrace st) {
-        log(LogLevel.warn, '[Backup] $e');
+        _unanswered.remove(end);
+        if (e is! _SessionEnded) log(LogLevel.warn, '[Backup] $e');
+        if (!answer.isCompleted) answer.completeError(e, st);
       },
     );
+    return answer.future;
+  }
+
+  /// [_serial] for work whose caller has nothing to learn from a [close]: it
+  /// just ends.
+  Future<void> _quietly(Future<void> Function() task) =>
+      _serial(task).catchError((Object _) {}, test: (e) => e is _SessionEnded);
+
+  /// Waits for [work], part of a task. Throws [_SessionEnded] instead of its
+  /// result when the session it began in is over. Every wait in a task goes
+  /// through here, so none of it runs in a session it does not belong to.
+  Future<T> _still<T>(Future<T> work) async {
+    final session = _session;
+    final T result;
+    try {
+      result = await work;
+    } catch (_) {
+      if (session != _session) throw _SessionEnded();
+      rethrow;
+    }
+    if (session != _session) throw _SessionEnded();
     return result;
+  }
+
+  /// One call to a location, for no longer than [locationPatience].
+  Future<T> _ask<T>(Future<T> Function() call) => _still(call().timeout(locationPatience));
+
+  /// One step on this device's own files, always finished once asked for, a
+  /// [close] or not, and after every one before it. So [write] uses nothing of
+  /// the session but what it was given: that can be over by then.
+  Future<T> _onDisk<T>(Future<T> Function() write) {
+    final run = _disk.then((_) => write());
+    _disk = run.then((_) {}, onError: (Object _) {});
+    return _still(run);
   }
 
   @override

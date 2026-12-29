@@ -103,6 +103,7 @@ fn full(mode: Mode) -> (WalletData, AccountKeys) {
     payment_id: "ff".repeat(8),
     ..Default::default()
   };
+  let sent = SentTx { untold: true, ..sent };
   let given_up = SentTx {
     hash: hex_of(0xb2),
     tx_key: Zeroizing::new(hex_of(0x73)),
@@ -110,6 +111,10 @@ fn full(mode: Mode) -> (WalletData, AccountKeys) {
     amount: 5,
     failed: true,
     given_up_at: Some(99),
+    refused: true,
+    untold: false,
+    inputs: vec![output(&keys, &hex_of(0xa5), 5, 13), output(&keys, &hex_of(0xa6), 6, 14)],
+    server: Some([0x5e; 32]),
     key_per_destination: true,
     key_images: vec![hex_of(0x33)],
     ..sent.clone()
@@ -191,6 +196,14 @@ fn everything_goes_in_and_comes_out() {
     let locks = |d: &WalletData| d.outputs.iter().map(|o| o.unlock_height).collect::<Vec<_>>();
     assert_eq!(locks(&again)[..2], locks(&data)[..2]);
     assert!(again.sent[&hex_of(0xb2)].failed && !again.sent[&hex_of(0xb1)].failed);
+    let (sent, back) = (&data.sent[&hex_of(0xb2)], &again.sent[&hex_of(0xb2)]);
+    assert_eq!((back.refused, back.server), (true, sent.server));
+    assert!(again.sent[&hex_of(0xb1)].untold && !back.untold);
+    let kept = |s: &SentTx| -> Vec<_> {
+      let field = |o: &OwnedOutput| (o.key_offset.clone(), o.mask.clone(), o.key_image.clone());
+      s.inputs.iter().map(|o| (o.global_index, o.amount, o.height, field(o))).collect()
+    };
+    assert_eq!(kept(back), kept(sent));
     assert_eq!(again.migration, data.migration);
     assert_eq!(again.node.next_ringct_index, data.node.next_ringct_index);
     remove_wallet(&base);
@@ -400,6 +413,19 @@ fn entries_a_newer_app_added_survive_a_save() {
   assert_eq!(last.unknown_records, later);
   assert_eq!(last.sent[&hex_of(0xb1)].unknown, later);
   remove_wallet(&base);
+}
+
+/// An earlier version does not know that a send was refused: it keeps the word
+/// for it ([`Unknown`]), and what it makes of the send meanwhile stands.
+#[test]
+fn a_refused_send_an_earlier_version_found_mined_is_no_longer_refused() {
+  let (mut data, _) = full(Mode::Node);
+  let sent = data.sent.get_mut(&hex_of(0xb2)).unwrap();
+  (sent.given_up_at, sent.mined_at) = (None, Some(1_060));
+  let mut again = data.clone();
+  decode_records(&with_saves(&data, 1, &encode_records(&data).unwrap()), &mut again).unwrap();
+  let back = &again.sent[&hex_of(0xb2)];
+  assert_eq!((back.refused, back.failed, back.mined_at), (false, false, Some(1_060)));
 }
 
 #[test]

@@ -53,7 +53,10 @@ enum CommitOutcome {
   /// The server has it, by its word.
   taken,
 
-  /// The server refused it: nothing moved.
+  /// The server refused it, by its word. The backend has the next payment spend
+  /// one of the same outputs, so that one of the two rules the other out; and if
+  /// this one turns up after all, it says so before it builds another
+  /// ([MoneroBackend.stoppedByRefusedSend]).
   refused,
 
   /// Nothing went out: there was no connection, or the wallet was locked.
@@ -308,6 +311,8 @@ abstract class MoneroBackend {
     bool replace = false,
   });
 
+  /// Drops the wallet and wipes its keys, whatever else is under way on it: those
+  /// calls fail. A lock relies on it, since it cannot wait for a server.
   Future<bool> closeWallet(NativeHandle manager, NativeHandle wallet, {required bool store});
 
   // ----- Wallet -----
@@ -442,6 +447,10 @@ abstract class MoneroBackend {
   /// connection state.
   Future<bool> refresh(NativeHandle wallet);
   Future<void> startRefresh(NativeHandle wallet);
+
+  /// Stops the scan [startRefresh] keeps going, and ends at once every other
+  /// call of this wallet that waits for a server, a payment being built too,
+  /// which then fail. Not a broadcast.
   Future<void> pauseRefresh(NativeHandle wallet);
   Future<void> setAutoRefreshInterval(NativeHandle wallet, int millis);
 
@@ -461,7 +470,13 @@ abstract class MoneroBackend {
   Future<BigInt> balance(NativeHandle wallet, {int accountIndex = 0});
   Future<BigInt> unlockedBalance(NativeHandle wallet, {int accountIndex = 0});
 
+  /// An address to be paid to: the scan covers it from here on.
   Future<String> address(NativeHandle wallet, {int accountIndex = 0, int addressIndex = 0});
+
+  /// The address that a payment in the history came to. Unlike [address], naming
+  /// it need not make the wallet scan any further.
+  Future<String> paidAddress(NativeHandle wallet, {int accountIndex = 0, int addressIndex = 0}) =>
+      address(wallet, accountIndex: accountIndex, addressIndex: addressIndex);
 
   Future<String> seed(NativeHandle wallet, {String seedOffset = ''});
   Future<String> getPolyseed(NativeHandle wallet, {String passphrase = ''});
@@ -550,6 +565,14 @@ abstract class MoneroBackend {
   /// For people and the log. How a commit ended is its [CommitOutcome], and is
   /// not to be read out of this.
   Future<String> pendingTxErrorString(NativeHandle tx);
+
+  /// Whether [tx] was not built because a send that was refused went out after
+  /// all, and the user has not been told ([toldOfRefusedSends]).
+  Future<bool> stoppedByRefusedSend(NativeHandle tx);
+
+  /// The user has been told of the refused sends that went out after all: others
+  /// are built again. Until then every build stops, after a restart too.
+  Future<void> toldOfRefusedSends(NativeHandle wallet);
 
   /// The pending transaction's ids, available before it is committed. More
   /// than one when the backend split the payment into several transactions.

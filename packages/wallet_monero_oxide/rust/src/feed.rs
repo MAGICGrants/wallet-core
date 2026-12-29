@@ -35,9 +35,9 @@
 //!
 //! - a pool transaction has been listed for [`STALE_POOL_BLOCKS`] blocks
 //!   (nothing says when one leaves the pool unmined);
-//! - a send of ours is due to be given up on (`settle_sent`): only a
-//!   `tx_sync` lists one waiting in the pool, so only after one is it
-//!   known not to be there;
+//! - a send of ours is due to be given up on (`settle_sent`, three days after
+//!   it went out): only a `tx_sync` lists one waiting in the pool, so only
+//!   after one is it known not to be there;
 //! - the restore height is below the account's start (a rescan request,
 //!   made on the next `tx_sync`).
 //!
@@ -69,7 +69,7 @@ use crate::{
   error::{Error, Result},
   http::{FeedSocket, Http},
   keys::AccountKeys,
-  lws_sync::{hex32, open_output, MAX_BLOCK_NUMBER},
+  lws_sync::{hex32, open_output, within_limit, MAX_BLOCK_NUMBER},
   state::{count_outputs, worth_by_key, ChainTx, OutputKind, OwnedOutput, SpentBy, WalletData},
   wallet::{Session, Wallet, WalletCell},
 };
@@ -172,7 +172,7 @@ fn check(keys: &AccountKeys, out: &FeedReceive, coinbase: bool) -> Result<Receiv
     }
     Some(OutputId::Legacy { .. }) => (Some(0), true),
   };
-  let meta = out.recipient.unwrap_or_default();
+  let meta = within_limit(out.recipient)?;
   let (_, offset, key, key_image) =
     open_output(keys, &out.tx_pub_key, out.index, meta, Some(&out.public_key))?;
   let mask = if old {
@@ -478,8 +478,8 @@ fn derive(wallet: &mut Wallet, view: &View, pool_known: bool) {
   if data.restore_height.is_none() {
     data.restore_height = Some(view.start_height);
   }
-  data.settle_sent(crate::state::now(), chain_height, pool_known.then_some(&BTreeSet::new()));
   wallet.daemon_height = chain_height;
+  wallet.settle_sent(chain_height, pool_known.then_some(&BTreeSet::new()));
 }
 
 // ----- The connection -----

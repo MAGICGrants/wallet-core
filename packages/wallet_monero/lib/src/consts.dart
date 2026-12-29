@@ -15,6 +15,14 @@ class MoneroConsts {
   /// Ring size used when building a transaction.
   static const mixinCount = 15;
 
+  /// The highest subaddress index of account 0 the backend hands out and scans
+  /// for: its `MAX_SUBADDRESS`.
+  static const maxSubaddressIndex = 100000;
+
+  /// How many subaddresses beyond the highest known one the backend looks for
+  /// payments to: its `SUBADDRESS_LOOKAHEAD`, and wallet2's.
+  static const subaddressLookahead = 200;
+
   /// Mainnet, in the numbering the backend takes (wallet2's `NetworkType`).
   static const mainnetNetworkType = 0;
 

@@ -351,7 +351,28 @@ class WalletManager with ChangeNotifier {
   ///
   /// App Lock alone only covers the screen; this is the lock that takes the
   /// key out of memory.
-  Future<void> fullyLock() async {
+  Future<void> fullyLock() => _locking(_fullyLock);
+
+  /// How many locks there have been: whoever waits for something can tell
+  /// afterwards whether one came meanwhile.
+  int get lockCount => _locks;
+
+  /// The lock under way, if any ([_openWalletFiles]).
+  Future<void>? _lockInFlight;
+
+  Future<void> _locking(Future<void> Function() lock) {
+    final locked = lock();
+    final before = _lockInFlight;
+    final settled = locked.then((_) {}, onError: (Object _) {});
+    late final Future<void> under;
+    under = (before == null ? settled : Future.wait([before, settled])).whenComplete(() {
+      if (identical(_lockInFlight, under)) _lockInFlight = null;
+    });
+    _lockInFlight = under;
+    return locked;
+  }
+
+  Future<void> _fullyLock() async {
     // A security-key upgrade or a move from an earlier version's files finishes
     // first ([_filesInFlight]). Only then an await: with none under way, the
     // password goes before this yields.
@@ -364,8 +385,8 @@ class WalletManager with ChangeNotifier {
     _locks++;
     _password = null;
     WalletPasswordStore.current.endSession();
-    await _closeBackup();
-    await _closeWallets();
+    // Side by side: nothing of one may keep a key of the other in memory.
+    await Future.wait([_closeBackup(), _closeWallets()]);
     notifyListeners();
   }
 
@@ -386,7 +407,9 @@ class WalletManager with ChangeNotifier {
   /// full lock with security keys on, when Continuous Sync keeps the app
   /// running (otherwise [fullyLock] closes everything). The next open with the
   /// password ([unlockSpend], [openWalletFilesAndSync]) takes the keys back.
-  Future<void> lockSpend() async {
+  Future<void> lockSpend() => _locking(_lockSpend);
+
+  Future<void> _lockSpend() async {
     // As in [fullyLock]: work on the files under way finishes first.
     final files = _filesInFlight;
     if (files != null) await files;
@@ -395,8 +418,8 @@ class WalletManager with ChangeNotifier {
     _locks++;
     _password = null;
     WalletPasswordStore.current.endSession();
-    await _closeBackup();
     await Future.wait([
+      _closeBackup(),
       for (final w in _wallets.values)
         w.enterViewOnly().catchError((Object e) {
           log(LogLevel.warn, 'locking the spend wallet failed: $e', coin: w.coinSymbol);
@@ -490,12 +513,22 @@ class WalletManager with ChangeNotifier {
   Future<bool> loadStoredPassword() async {
     // Never in an unattended run: it checks in with view-only material.
     if (isUnattendedRun) return false;
+    final locks = _locks;
     await _settleInterruptedRestore();
     if (await isPasswordGuarded()) return false;
     final stored = await WalletPasswordStore.current.readCopy();
-    if (stored == null) return false;
+    // Not back into memory behind a lock that came meanwhile.
+    if (stored == null || _locks != locks) return false;
     _setPassword(stored, _PasswordSource.generated);
     return true;
+  }
+
+  /// The wallet password for work that goes on by itself: the one in memory, or
+  /// else the kept copy. Null once a lock has taken it, until the user is back.
+  Future<String?> _passwordForWork() async {
+    final locked = _locks > 0 && !AppSession.isUnlocked;
+    if (_password == null && !locked) await loadStoredPassword();
+    return _password;
   }
 
   // ----- Lifecycle across all wallets -----
@@ -552,8 +585,10 @@ class WalletManager with ChangeNotifier {
 
     if (password != null) setWalletPassword(password);
 
+    final locks = _locks;
     await loadCachedDisplayState();
-    if (displayOnly) return;
+    // A lock came meanwhile: the password is not fetched again behind it.
+    if (displayOnly || _locks != locks) return;
 
     if (_password == null && !await loadStoredPassword()) {
       log(LogLevel.warn, '[WalletManager] openAll called without a password');
@@ -625,11 +660,42 @@ class WalletManager with ChangeNotifier {
 
   Future<void>? _openWalletFilesInFlight;
 
+  /// [_locks] as [_openWalletFilesInFlight] began.
+  int _openedAtLocks = 0;
+
   /// How many times [fullyLock] or [lockSpend] has dropped the password. An
   /// open that finds it moved since it began knows a lock landed meanwhile.
   int _locks = 0;
 
-  Future<void> _openWalletFiles() => _openWalletFilesInFlight ??= _openWalletFilesOnce();
+  /// Opens the wallets, joining an open under way.
+  ///
+  /// Not one that a lock has landed in: the lock waits for what it opened, and
+  /// closes it again ([CryptoWallet.takingKeys]). An unlock right after waits
+  /// for both, and then opens.
+  Future<void> _openWalletFiles() async {
+    while (true) {
+      final lock = _lockInFlight;
+      final open = _openWalletFilesInFlight;
+      if (lock != null) {
+        await lock;
+      } else if (open == null) {
+        break;
+      } else if (_openedAtLocks == _locks) {
+        return open;
+      } else {
+        try {
+          await open;
+        } catch (_) {}
+      }
+    }
+    _openedAtLocks = _locks;
+    late final Future<void> opening;
+    opening = _openWalletFilesOnce().whenComplete(() {
+      if (identical(_openWalletFilesInFlight, opening)) _openWalletFilesInFlight = null;
+    });
+    _openWalletFilesInFlight = opening;
+    return opening;
+  }
 
   /// Asked before this app opens its wallet files with the password, so
   /// nothing else in the process holds them: on Android, the Continuous Sync
@@ -672,108 +738,103 @@ class WalletManager with ChangeNotifier {
     } catch (e) {
       log(LogLevel.warn, '[WalletManager] Could not claim the wallet files: $e');
     }
-    try {
-      // Wallets left view-only by [lockSpend] take their keys back first,
-      // before the seed is read: a send right after an unlock waits on exactly
-      // this ([CryptoWallet.leaveViewOnly]).
-      final leaving = {
+    // A lock came during the wait. Nothing is open yet, and nothing opens.
+    if (_locks != locks) return;
+    // Wallets left view-only by [lockSpend] take their keys back first,
+    // before the seed is read: a send right after an unlock waits on exactly
+    // this ([CryptoWallet.leaveViewOnly]).
+    final leaving = {
+      for (final w in _visibleWallets)
+        if (w.isViewOnly) w: w.leaveViewOnly(password),
+    };
+    // An upgrade to security keys the app did not live to finish is kept or
+    // put back before anything else touches the files.
+    await _settleGuardUpgrade(password, locks: locks);
+    // Then a wallet still in an earlier version's files is moved over, and
+    // the upgrade to security keys waits for the next launch: a wallet is
+    // never moved and re-keyed in one go, so whichever of the two is cut
+    // short finds the other's files whole.
+    final migrating = await _migrationDue();
+    // Set while a restore has replaced the stored seed but not yet every
+    // coin's files ([restoreAll]).
+    final finishingRestore = await WalletPasswordStore.current.hasPrevious();
+    // One that is due copies the files, before any wallet file is opened: on
+    // Windows an open Monero wallet locks its keys file.
+    final upgrading =
+        !migrating &&
+        !finishingRestore &&
+        await _guardUpgradeDue() &&
+        await _backUpForGuardUpgrade();
+    var storedSeed = await _loadStoredSeed();
+    final restoring = finishingRestore ? storedSeed : null;
+
+    // Fan out so per-wallet opens (each in its own isolate or FFI thread)
+    // overlap. A failure in one wallet must not cancel the others.
+    Future<void> openEach() async {
+      _openProblems.clear();
+      await Future.wait([
         for (final w in _visibleWallets)
-          if (w.isViewOnly) w: w.leaveViewOnly(password),
-      };
-      // An upgrade to security keys the app did not live to finish is kept or
-      // put back before anything else touches the files.
-      await _settleGuardUpgrade();
-      // Then a wallet still in an earlier version's files is moved over, and
-      // the upgrade to security keys waits for the next launch: a wallet is
-      // never moved and re-keyed in one go, so whichever of the two is cut
-      // short finds the other's files whole.
-      final migrating = await _migrationDue();
-      // Set while a restore has replaced the stored seed but not yet every
-      // coin's files ([restoreAll]).
-      final finishingRestore = await WalletPasswordStore.current.hasPrevious();
-      // One that is due copies the files, before any wallet file is opened: on
-      // Windows an open Monero wallet locks its keys file.
-      final upgrading =
-          !migrating &&
-          !finishingRestore &&
-          await _guardUpgradeDue() &&
-          await _backUpForGuardUpgrade();
-      var storedSeed = await _loadStoredSeed();
-      final restoring = finishingRestore ? storedSeed : null;
-
-      // Fan out so per-wallet opens (each in its own isolate or FFI thread)
-      // overlap. A failure in one wallet must not cancel the others.
-      Future<void> openEach() async {
-        _openProblems.clear();
-        await Future.wait([
-          for (final w in _visibleWallets)
-            leaving.containsKey(w)
-                ? _afterLeavingViewOnly(w, leaving[w]!, storedSeed)
-                : _openOneWallet(w, storedSeed, finishingRestore: restoring != null),
-        ]);
-        _setOpenProblem();
-      }
-
-      if (migrating && _locks != locks) {
-        // A lock landed first and took the password. Nothing has begun.
-        log(
-          LogLevel.info,
-          '[WalletManager] A lock came first; the wallet moves at the next unlock',
-        );
-        return;
-      }
-      // No await since the check: from here a lock waits for the move.
-      final opening = openEach();
-      if (migrating) _filesInFlight = opening;
-      try {
-        await opening;
-      } finally {
-        if (migrating) _filesInFlight = null;
-      }
-      if (restoring != null) await _finishRestoreIfWhole(restoring.seed);
-      // With logging on, once per process: how long a key derivation
-      // takes here, to choose the iteration counts from real numbers.
-      unawaited(WalletFileCrypto.logDerivationTimes());
-
-      if (upgrading && (_locks != locks || _openProblems.isNotEmpty)) {
-        // A lock landed while the wallets opened, before the upgrade began,
-        // and took the password it would move from. The wallets stay under
-        // that password for the rest of the session, so copies left marked
-        // would be put back at the next launch over everything it writes.
-        // Nothing was re-keyed: they go now, and the upgrade is due again at
-        // the next launch. The same when a wallet did not open: it would keep
-        // the old password.
-        log(LogLevel.info, '[WalletManager] The security-key upgrade waits for the next launch');
-        try {
-          await GuardUpgradeFiles.cancel();
-        } catch (e) {
-          log(LogLevel.error, '[WalletManager] Could not delete the upgrade copies: $e');
-        }
-      } else if (upgrading) {
-        // No await since the check: from here a lock waits for the upgrade.
-        final upgrade = _upgradeToGuard(storedSeed, from: password);
-        _filesInFlight = upgrade;
-        try {
-          switch (await upgrade) {
-            case _GuardUpgrade.kept:
-              storedSeed = await _loadStoredSeed();
-            case _GuardUpgrade.putBack:
-              await openEach();
-            case _GuardUpgrade.notDue:
-              break;
-          }
-        } finally {
-          _filesInFlight = null;
-        }
-      }
-
-      // Not opened again behind a lock that landed meanwhile; an unlock since
-      // then has put the password back and opens it as usual.
-      if (storedSeed != null && _password != null) _openBackup(storedSeed.seed);
-      await applyViewOnlySetting();
-    } finally {
-      _openWalletFilesInFlight = null;
+          leaving.containsKey(w)
+              ? _afterLeavingViewOnly(w, leaving[w]!, storedSeed, locks: locks)
+              : _openOneWallet(w, storedSeed, locks: locks, finishingRestore: restoring != null),
+      ]);
+      _setOpenProblem(locked: _locks != locks);
     }
+
+    if (migrating && _locks != locks) {
+      // A lock landed first and took the password. Nothing has begun.
+      log(LogLevel.info, '[WalletManager] A lock came first; the wallet moves at the next unlock');
+      return;
+    }
+    // No await since the check: from here a lock waits for the move.
+    final opening = openEach();
+    if (migrating) _filesInFlight = opening;
+    try {
+      await opening;
+    } finally {
+      if (migrating) _filesInFlight = null;
+    }
+    if (restoring != null) await _finishRestoreIfWhole(restoring.seed);
+    // With logging on, once per process: how long a key derivation
+    // takes here, to choose the iteration counts from real numbers.
+    unawaited(WalletFileCrypto.logDerivationTimes());
+
+    if (upgrading && (_locks != locks || _openProblems.isNotEmpty)) {
+      // A lock landed while the wallets opened, before the upgrade began,
+      // and took the password it would move from. The wallets stay under
+      // that password for the rest of the session, so copies left marked
+      // would be put back at the next launch over everything it writes.
+      // Nothing was re-keyed: they go now, and the upgrade is due again at
+      // the next launch. The same when a wallet did not open: it would keep
+      // the old password.
+      log(LogLevel.info, '[WalletManager] The security-key upgrade waits for the next launch');
+      try {
+        await GuardUpgradeFiles.cancel();
+      } catch (e) {
+        log(LogLevel.error, '[WalletManager] Could not delete the upgrade copies: $e');
+      }
+    } else if (upgrading) {
+      // No await since the check: from here a lock waits for the upgrade.
+      final upgrade = _upgradeToGuard(storedSeed, from: password);
+      _filesInFlight = upgrade;
+      try {
+        switch (await upgrade) {
+          case _GuardUpgrade.kept:
+            storedSeed = await _loadStoredSeed();
+          case _GuardUpgrade.putBack:
+            await openEach();
+          case _GuardUpgrade.notDue:
+            break;
+        }
+      } finally {
+        _filesInFlight = null;
+      }
+    }
+
+    // Not opened again behind a lock that landed meanwhile; an unlock since
+    // then opens it as usual.
+    if (storedSeed != null && _locks == locks && _password != null) _openBackup(storedSeed.seed);
+    await applyViewOnlySetting();
   }
 
   /// Whether opening the wallets moves one over from an earlier version's files
@@ -795,10 +856,10 @@ class WalletManager with ChangeNotifier {
   }
 
   /// [openProblem], once every wallet was tried: only when none is open, and
-  /// not behind a lock that took the password meanwhile. A coin with nothing
-  /// to open and no stored seed that opened counts as missing.
-  void _setOpenProblem() {
-    final locked = _password == null;
+  /// not when a lock came meanwhile ([locked]), which leaves them untried or
+  /// closed again. A coin with nothing to open and no stored seed that opened
+  /// counts as missing.
+  void _setOpenProblem({required bool locked}) {
     if (locked) _openProblems.clear();
     _openProblem = locked || _visibleWallets.any((w) => w.isLoaded)
         ? null
@@ -812,16 +873,19 @@ class WalletManager with ChangeNotifier {
   Future<void> _afterLeavingViewOnly(
     CryptoWallet w,
     Future<bool> leaving,
-    ({SeedSource seed, RestorePoint from})? storedSeed,
-  ) async {
+    ({SeedSource seed, RestorePoint from})? storedSeed, {
+    required int locks,
+  }) async {
     if (await leaving) return;
+    // Behind a lock too: how far it got is not known. Only opening it again
+    // waits for the next unlock.
     log(LogLevel.warn, 'Keys not taken back in place; reopening.', coin: w.coinSymbol);
     try {
       await w.close();
     } catch (e) {
       log(LogLevel.warn, 'close failed: $e', coin: w.coinSymbol);
     }
-    await _openOneWallet(w, storedSeed);
+    await _openOneWallet(w, storedSeed, locks: locks);
   }
 
   /// The persisted original mnemonic for the reveal-seed screen, or null when
@@ -842,8 +906,8 @@ class WalletManager with ChangeNotifier {
   /// Re-runs the open path for one wallet, after a connection change that needs
   /// the wallet rebuilt for a different server kind (Monero LWS↔node).
   Future<void> reopenWallet(String coinSymbol) async {
-    if (_password == null) await loadStoredPassword();
-    if (_password == null) return;
+    final locks = _locks;
+    if (await _passwordForWork() == null) return;
 
     final w = getWallet(coinSymbol);
     if (w == null) return;
@@ -852,7 +916,7 @@ class WalletManager with ChangeNotifier {
     // address) are picked up by the following load() without reopening.
     if (!await w.needsRebuildForCurrentConnection()) return;
 
-    await _openOneWallet(w, await _loadStoredSeed());
+    await _openOneWallet(w, await _loadStoredSeed(), locks: locks);
   }
 
   /// Applies a change to the background-sync setting the app has already
@@ -870,8 +934,7 @@ class WalletManager with ChangeNotifier {
   /// are logged and swallowed: a wallet that cannot configure background sync
   /// still syncs in the foreground.
   Future<void> applyBackgroundSyncSettingAll() async {
-    if (_password == null) await loadStoredPassword();
-    final password = _password;
+    final password = await _passwordForWork();
     if (password == null) {
       log(LogLevel.warn, '[WalletManager] no password; background sync setting not applied');
       return;
@@ -885,13 +948,52 @@ class WalletManager with ChangeNotifier {
     ]);
   }
 
+  /// Saves the server of [coinSymbol], for it and for every coin that uses the
+  /// same one ([CryptoWallet.sharesConnectionWith]), such as the tokens on its
+  /// chain. All of them have it before this first waits for the disk.
+  ///
+  /// Connects nothing; [applyConnectionChange] comes next.
+  Future<void> saveConnection(
+    String coinSymbol, {
+    required String address,
+    required String proxyPort,
+    required bool useTor,
+    String connectionType = '',
+  }) async {
+    final saved = getWallet(coinSymbol);
+    if (saved == null) return;
+    for (final w in _wallets.values.where(saved.sharesConnectionWith)) {
+      w.setConnection(
+        address: address,
+        proxyPort: proxyPort,
+        useTor: useTor,
+        connectionType: connectionType,
+      );
+    }
+    await saved.persistCurrentConnection();
+  }
+
+  /// [saveConnection] for the optional explorer. An empty [address] removes it.
+  Future<void> saveExplorerConnection(
+    String coinSymbol, {
+    required String address,
+    required String proxyPort,
+    required bool useTor,
+  }) async {
+    final saved = getWallet(coinSymbol);
+    if (saved == null) return;
+    for (final w in _wallets.values.where(saved.sharesConnectionWith)) {
+      w.setExplorerConnection(address: address, proxyPort: proxyPort, useTor: useTor);
+    }
+    await saved.persistExplorerConnection();
+  }
+
   /// Applies a connection change the app has already set + persisted: rebuilds
   /// the wallet for a new server kind if needed (Monero LWS↔node), then syncs.
   /// Unlike [reopenWallet] this always reconnects, so plain tweaks (Tor, SSL,
   /// address) take effect too.
   Future<void> applyConnectionChange(String coinSymbol) async {
-    if (_password == null) await loadStoredPassword();
-    final password = _password;
+    final password = await _passwordForWork();
     if (password == null) return;
 
     final w = getWallet(coinSymbol);
@@ -900,12 +1002,28 @@ class WalletManager with ChangeNotifier {
     await w.applyConnectionChange(password: password);
   }
 
+  /// Opens [w], unless a lock has come since [locks]. One that comes while it
+  /// opens waits for it, and closes it again ([CryptoWallet.takingKeys]).
+  ///
   /// [finishingRestore] only with a [storedSeed]: a restore replaced it, and
   /// may not have got as far as this coin's files.
   Future<void> _openOneWallet(
     CryptoWallet w,
     ({SeedSource seed, RestorePoint from})? storedSeed, {
+    required int locks,
     bool finishingRestore = false,
+  }) async {
+    if (_locks != locks) return;
+    await w.takingKeys(
+      () => _openWithPassword(w, storedSeed, locks: locks, finishingRestore: finishingRestore),
+    );
+  }
+
+  Future<void> _openWithPassword(
+    CryptoWallet w,
+    ({SeedSource seed, RestorePoint from})? storedSeed, {
+    required int locks,
+    required bool finishingRestore,
   }) async {
     // Coins whose daemon connect needs no wallet state can handshake in the
     // shadow of the file open, so the sync that follows already has a socket.
@@ -916,6 +1034,7 @@ class WalletManager with ChangeNotifier {
     // Decrypt the cache now the password is available; covers the typed unlock,
     // where loadCachedDisplayState ran before there was one.
     await _hydrateWalletCache(w);
+    if (_locks != locks) return;
 
     try {
       // The user chose a new wallet over this one, and the app was killed
@@ -933,7 +1052,7 @@ class WalletManager with ChangeNotifier {
     } catch (e) {
       log(LogLevel.error, 'Failed to open: $e', coin: w.coinSymbol);
       _openProblems[w.coinSymbol.toUpperCase()] = _problemOf(e);
-      if (storedSeed == null || _password == null) return;
+      if (storedSeed == null || _locks != locks || _password == null) return;
 
       // The stored seed opened with this same password, so the password is
       // right and the seed is this wallet's. Only then is anything done about
@@ -1040,8 +1159,7 @@ class WalletManager with ChangeNotifier {
 
   void openWalletFilesAndSync() {
     unawaited(() async {
-      if (_password == null) await loadStoredPassword();
-      if (_password == null) return;
+      if (await _passwordForWork() == null) return;
       await _openWalletFiles();
       syncInBackground();
     }());
@@ -1062,8 +1180,7 @@ class WalletManager with ChangeNotifier {
   Future<void> bootstrap() async {
     await loadCachedDisplayState();
     if (loadedWallets.isEmpty) {
-      if (_password == null) await loadStoredPassword();
-      if (_password != null) await _openWalletFiles();
+      if (await _passwordForWork() != null) await _openWalletFiles();
     }
     syncInBackground();
   }
@@ -1526,20 +1643,22 @@ class WalletManager with ChangeNotifier {
     _useFileCost(typed: _passwordSource == _PasswordSource.typed);
   }
 
-  /// An upgrade the app did not live to finish: kept when the password in
-  /// memory (from the kept copy) opens the guard's record, which only the new
-  /// one does; put back from the copies otherwise.
-  Future<void> _settleGuardUpgrade() async {
+  /// An upgrade the app did not live to finish: kept when [password] (from the
+  /// kept copy) opens the guard's record, which only the new one does; put back
+  /// from the copies otherwise.
+  ///
+  /// [password] is the one this open began with, not the one in memory: a lock
+  /// takes that, and an upgrade that was kept would look like one that was not.
+  Future<void> _settleGuardUpgrade(String password, {required int locks}) async {
     // Never under an open wallet, which would write over what is put back.
     if (_wallets.values.any((w) => w.isLoaded)) return;
     if (!await GuardUpgradeFiles.inProgress()) return;
     final guard = passwordGuard;
-    final password = _password;
-    final kept = guard != null && password != null && await guard.keptUnder(password);
+    final kept = guard != null && await guard.keptUnder(password);
     try {
       if (kept) {
         await GuardUpgradeFiles.discard();
-        _setPassword(password, _PasswordSource.guard);
+        if (_locks == locks) _setPassword(password, _PasswordSource.guard);
         log(LogLevel.info, '[WalletManager] Finished an interrupted security-key upgrade');
       } else {
         await GuardUpgradeFiles.restore();
@@ -1616,14 +1735,18 @@ class WalletManager with ChangeNotifier {
   /// or that could not delete every file (Windows, while something has one
   /// open), is finished at the next start, and the wallet is gone meanwhile.
   /// Throws, with nothing deleted, only when the mark cannot be written.
-  Future<void> deleteAll({List<String> extraPrefKeys = const []}) async {
+  ///
+  /// A lock as well: an open under way opens nothing more, or would make a
+  /// wallet again from the seed it has read.
+  Future<void> deleteAll({List<String> extraPrefKeys = const []}) => _locking(() async {
     final files = _filesInFlight;
     if (files != null) await files;
     await WalletDeletion.begin(prefKeys: extraPrefKeys);
     AppSession.lock();
+    _locks++;
     await _at('delete marked');
     await _delete();
-  }
+  });
 
   /// Finishes a delete the app did not live to end; true when there is none
   /// left. [forNewWallet] also when only things that cannot bring the old

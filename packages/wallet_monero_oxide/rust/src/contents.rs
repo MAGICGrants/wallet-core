@@ -40,6 +40,10 @@
 //!          ? 11 amount, where the destinations do not add up to it
 //!          ? 12 height it was seen mined at, 0 if not known
 //!          ? 13 when a server last said it had it (with 8 and without 13: none has)
+//!          ? 14 1, if it was given up on because the server refused it
+//!          ? 15 [* output] what it spends, until it is settled
+//!          ? 16 the server it was handed to: BLAKE2b-256 of its address
+//!          ? 17 1, if the user was told it was refused, and not yet that it went out
 //!
 //! scan     0 mode: 0 node, 1 light-wallet server   1 network
 //!          2 private view key   3 public spend key
@@ -236,7 +240,11 @@ fn put_send(e: &mut Enc, sent: &SentTx) -> Result<()> {
     + usize::from(sent.mined_at.is_some())
     + usize::from(paid != sent.amount)
     + usize::from(!sent.signed.is_empty())
-    + usize::from(sent.taken_at.is_some());
+    + usize::from(sent.taken_at.is_some())
+    + usize::from(sent.refused)
+    + usize::from(!sent.inputs.is_empty())
+    + usize::from(sent.server.is_some())
+    + usize::from(sent.untold);
   map(e, 7 + optional + sent.unknown.len());
   key(e, 0);
   array(e, 2);
@@ -285,7 +293,65 @@ fn put_send(e: &mut Enc, sent: &SentTx) -> Result<()> {
   if let Some(at) = sent.taken_at {
     key(e, 13).u64(at).expect(WRITES);
   }
+  if sent.refused {
+    key(e, 14).u8(1).expect(WRITES);
+  }
+  if !sent.inputs.is_empty() {
+    key(e, 15);
+    array(e, sent.inputs.len());
+    for input in &sent.inputs {
+      put_output(e, input, false, "")?;
+    }
+  }
+  if let Some(server) = &sent.server {
+    key(e, 16).bytes(server).expect(WRITES);
+  }
+  if sent.untold {
+    key(e, 17).u8(1).expect(WRITES);
+  }
   put_unknown(e, &sent.unknown);
+  Ok(())
+}
+
+/// An output, of a miner's transaction or not, with its payment ID.
+fn put_output(e: &mut Enc, output: &OwnedOutput, coinbase: bool, payment_id: &str) -> Result<()> {
+  let time_locked = output.kind == OutputKind::TimeLocked;
+  map(
+    e,
+    11 + usize::from(!output.kind.is_sendable())
+      + usize::from(time_locked)
+      + usize::from(!payment_id.is_empty()),
+  );
+  key(e, 0);
+  put_hash(e, &output.tx)?;
+  key(e, 1).u64(output.index_in_tx).expect(WRITES);
+  key(e, 2);
+  put_or_null(e, (output.kind != OutputKind::Old).then_some(output.global_index));
+  key(e, 3).u64(output.amount).expect(WRITES);
+  key(e, 4);
+  put_or_null(e, output.height);
+  key(e, 5).u8(u8::from(coinbase)).expect(WRITES);
+  key(e, 6);
+  array(e, 2);
+  e.u32(output.account).and_then(|e| e.u32(output.subaddress)).expect(WRITES);
+  key(e, 7);
+  put_hash(e, &output.output_key)?;
+  key(e, 8);
+  put_hash(e, &output.key_offset)?;
+  key(e, 9);
+  put_hash(e, &output.mask)?;
+  key(e, 10);
+  put_hash(e, &output.key_image)?;
+  if !output.kind.is_sendable() {
+    key(e, 11).u8(if time_locked { 2 } else { 1 }).expect(WRITES);
+  }
+  if time_locked {
+    key(e, 12).u64(output.time_lock).expect(WRITES);
+  }
+  if !payment_id.is_empty() {
+    key(e, 13);
+    put_hex(e, payment_id)?;
+  }
   Ok(())
 }
 
@@ -386,43 +452,7 @@ pub fn encode_scan(data: &WalletData, public_spend: &str) -> Result<(Vec<u8>, Ve
   for output in &data.outputs {
     let tx = data.txs.get(&output.tx);
     let payment_id = tx.map_or("", |t| t.payment_id.as_str());
-    let time_locked = output.kind == OutputKind::TimeLocked;
-    map(
-      e,
-      11 + usize::from(!output.kind.is_sendable())
-        + usize::from(time_locked)
-        + usize::from(!payment_id.is_empty()),
-    );
-    key(e, 0);
-    put_hash(e, &output.tx)?;
-    key(e, 1).u64(output.index_in_tx).expect(WRITES);
-    key(e, 2);
-    put_or_null(e, (output.kind != OutputKind::Old).then_some(output.global_index));
-    key(e, 3).u64(output.amount).expect(WRITES);
-    key(e, 4);
-    put_or_null(e, output.height);
-    key(e, 5).u8(u8::from(tx.is_some_and(|t| t.coinbase))).expect(WRITES);
-    key(e, 6);
-    array(e, 2);
-    e.u32(output.account).and_then(|e| e.u32(output.subaddress)).expect(WRITES);
-    key(e, 7);
-    put_hash(e, &output.output_key)?;
-    key(e, 8);
-    put_hash(e, &output.key_offset)?;
-    key(e, 9);
-    put_hash(e, &output.mask)?;
-    key(e, 10);
-    put_hash(e, &output.key_image)?;
-    if !output.kind.is_sendable() {
-      key(e, 11).u8(if time_locked { 2 } else { 1 }).expect(WRITES);
-    }
-    if time_locked {
-      key(e, 12).u64(output.time_lock).expect(WRITES);
-    }
-    if !payment_id.is_empty() {
-      key(e, 13);
-      put_hex(e, payment_id)?;
-    }
+    put_output(e, output, tx.is_some_and(|t| t.coinbase), payment_id)?;
   }
 
   // One in the pool is not kept: the next refresh lists it again, or it is a
@@ -787,11 +817,20 @@ fn decode_send(d: &mut Dec, hash_: String) -> Read<SentTx> {
       11 => amount = Some(n(d)?),
       12 => sent.mined_at = Some(n(d)?),
       13 => sent.taken_at = Some(n(d)?),
+      14 => sent.refused = flag(d)?,
+      15 => items(d, |d| {
+        sent.inputs.push(decode_output(d)?.0);
+        Ok(())
+      })?,
+      16 => sent.server = Some(d.bytes().map_err(bad)?.try_into().map_err(bad)?),
+      17 => sent.untold = flag(d)?,
       _ => return Ok(false),
     }
     Ok(true)
   })?;
   sent.failed = sent.given_up_at.is_some();
+  // A version that knows no refusals can have found it after all.
+  sent.refused &= sent.failed;
   let paid = || crate::state::saturating_sum(sent.destinations.iter().map(|(_, a)| *a));
   sent.amount = amount.unwrap_or_else(paid);
   Ok(sent)

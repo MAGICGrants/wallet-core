@@ -127,6 +127,29 @@ void main() {
       expect(calls, ['start']);
     });
 
+    test('a mode saved by another isolate counts after a reload, and stops Tor here', () async {
+      await settings.save(torMode: TorMode.builtIn);
+      await Future<void>.delayed(Duration.zero);
+      calls.clear();
+
+      // Written beneath this isolate's copy of the settings.
+      store.values[InfraPreferenceKeys.torMode] = 'external';
+      store.values[InfraPreferenceKeys.torSocksPort] = '9150';
+      await settings.ensureLoaded();
+      expect(settings.torMode, TorMode.builtIn, reason: 'loaded once');
+
+      await settings.reload();
+      expect(settings.torMode, TorMode.external);
+      expect((await settings.getProxy())?.port, 9150);
+      expect(calls, ['stop']);
+
+      calls.clear();
+      store.values[InfraPreferenceKeys.torMode] = 'disabled';
+      await settings.reload();
+      expect(await settings.getProxy(), isNull);
+      expect(calls, isEmpty, reason: 'there was no built-in Tor to stop');
+    });
+
     test('ensureConnected starts no Tor for an external proxy or none', () async {
       await SharedPreferencesService.set<String>(InfraPreferenceKeys.torMode, 'external');
       expect(await settings.ensureConnected(), isTrue, reason: 'the proxy is the user\'s');

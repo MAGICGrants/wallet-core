@@ -34,7 +34,8 @@ abstract class MetadataBackup {
   /// that it is unavailable and returns.
   Future<void> open(SeedSource seed, {required List<CryptoWallet> wallets, bool restored = false});
 
-  /// Forgets the keys. The wallet is locked or closing.
+  /// Forgets the keys, at once: the wallet is locked or closing, and does not
+  /// wait for a storage location that is not answering.
   Future<void> close();
 
   /// The wallet is being deleted: removes every local copy (including

@@ -104,6 +104,42 @@ void main() {
     expect(proxy.connectionHeaders, everyElement('keep-alive'));
   });
 
+  test('ended, the request under way fails, and nothing is sent any more', () async {
+    // Opens the tunnel, and never answers what comes through it.
+    final silent = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(silent.close);
+    var connections = 0;
+    var requested = 0;
+    silent.listen((socket) {
+      connections++;
+      var step = 0;
+      socket.listen((_) {
+        switch (step++) {
+          case 0:
+            socket.add([0x05, 0x00]);
+          case 1:
+            socket.add([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+          default:
+            requested++;
+        }
+      }, onError: (Object _) {});
+    });
+    final connection = SocksHttpConnection((host: InternetAddress.loopbackIPv4, port: silent.port));
+    final asked = connection.request('POST', 'http://node.test:8545/', body: '{}');
+    final failed = expectLater(asked, throwsA(anything));
+    while (requested == 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+
+    connection.end();
+    await failed.timeout(const Duration(seconds: 1));
+    await expectLater(
+      connection.request('POST', 'http://node.test:8545/', body: '{}'),
+      throwsA(isA<RequestNotSentException>()),
+    );
+    expect(connections, 1);
+  });
+
   test('a server that closes the connection gets a new tunnel next time', () async {
     final proxy = await _KeepAliveProxy.start(closeAfter: 2);
     addTearDown(proxy.close);

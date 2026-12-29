@@ -1361,6 +1361,12 @@ abstract class WalletUiLocalizations {
   /// **'This transaction failed. The funds were not sent.'**
   String get txDetailsFailed;
 
+  /// In the details of a payment that was given up on: it is in no block. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your server has not seen this payment, so it was probably not sent. Check with the recipient before you pay again.'**
+  String get txDetailsNotSeen;
+
   /// No description provided for @txDetailsUnknownStatus.
   ///
   /// In en, this message translates to:
@@ -1612,6 +1618,18 @@ abstract class WalletUiLocalizations {
   /// In en, this message translates to:
   /// **'Couldn\'t verify your funds with this server, so nothing was sent. Try again or use a different server.'**
   String get sendCoinsNotVerifiedError;
+
+  /// Text of a warning sheet when the user sends again after a payment that the server had said it refused turned out to be sent. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'An earlier payment that your server had refused went out after all. Check your history before you pay again.'**
+  String get sendRefusedPaymentWentOutError;
+
+  /// Text of a warning sheet when the user sends again after a payment that the server had said it refused, and the wallet cannot make sure that only one of the two goes through. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your server refused an earlier payment, but it may have gone out anyway. Check with the recipient before you pay again.'**
+  String get sendRefusedPaymentCoinGoneError;
 
   /// No description provided for @torSettingsTitle.
   ///

@@ -265,9 +265,7 @@ fn sent_from(send: &legacy::Send) -> SentTx {
     failed: send.failed,
     given_up_at: send.failed.then(now),
     payment_id: hexed(&send.payment_id),
-    signed: vec![],
-    taken_at: None,
-    unknown: vec![],
+    ..Default::default()
   }
 }
 

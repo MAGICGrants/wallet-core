@@ -95,7 +95,7 @@ const MAX_SCAN_THREADS: usize = 16;
 /// Subaddresses scanned for beyond the highest one handed out or paid, as
 /// wallet2's minor lookahead. A payment found to one moves the window on, so
 /// a restored wallet finds subaddresses handed out one by one.
-pub const SUBADDRESS_LOOKAHEAD: u32 = 200;
+const SUBADDRESS_LOOKAHEAD: u32 = 200;
 /// The most transaction hashes a pool listing may hold (a hash is 64 hex
 /// characters plus quotes and a comma).
 const POOL_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
@@ -315,8 +315,8 @@ impl SubaddressScanner {
   }
 
   /// Register subaddresses up to [`SUBADDRESS_LOOKAHEAD`] beyond `highest`,
-  /// and never beyond that past [`MAX_SUBADDRESS`]: a payer reaching for the
-  /// window's edge block after block could otherwise grow it without end.
+  /// and none past [`MAX_SUBADDRESS`]: a payer reaching for the window's edge
+  /// block after block could otherwise grow it without end.
   fn cover(&mut self, highest: u32) {
     let wanted = window_for(highest);
     for index in self.window + 1..=wanted {
@@ -664,9 +664,10 @@ fn payment_id_hex(id: Option<PaymentId>) -> String {
 }
 
 /// The subaddresses scanned for when `highest` is the highest handed out or
-/// paid.
-fn window_for(highest: u32) -> u32 {
-  highest.min(MAX_SUBADDRESS).saturating_add(SUBADDRESS_LOOKAHEAD)
+/// paid. None past the last the wallet hands out, whose address it would not
+/// name.
+pub(crate) fn window_for(highest: u32) -> u32 {
+  highest.saturating_add(SUBADDRESS_LOOKAHEAD).min(MAX_SUBADDRESS)
 }
 
 fn bytes32(hex_str: &str) -> Option<[u8; 32]> {
@@ -1334,7 +1335,7 @@ pub async fn sync(cell: &crate::wallet::Session<'_>, daemon: &Daemon) -> Result<
     let _ = update_pool(cell, daemon, listed, &control).await;
   }
   cell.with(|w| {
-    w.data.settle_sent(crate::state::now(), chain_height, pool.as_ref());
+    w.settle_sent(chain_height, pool.as_ref());
     Ok(())
   })
 }

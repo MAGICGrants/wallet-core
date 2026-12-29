@@ -17,7 +17,11 @@ import 'package:wallet_infra/wallet_infra.dart';
 /// `substring` per line: two full copies of everything pending, per chunk and
 /// per line, which is quadratic in the size of a frame.
 class _FakeElectrumServer {
-  _FakeElectrumServer._(this._server);
+  _FakeElectrumServer._(this._server, {required this.reads});
+
+  /// Whether it reads what it is sent. One that does not leaves it with the
+  /// sender, as a network that is gone does.
+  final bool reads;
 
   final ServerSocket _server;
   final List<Socket> _clients = [];
@@ -28,11 +32,12 @@ class _FakeElectrumServer {
   /// The first client socket, once something connects.
   Future<Socket> get client => _connected.future;
 
-  static Future<_FakeElectrumServer> start() async {
+  static Future<_FakeElectrumServer> start({bool reads = true}) async {
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final fake = _FakeElectrumServer._(server);
+    final fake = _FakeElectrumServer._(server, reads: reads);
     server.listen((socket) {
       fake._clients.add(socket);
+      if (!reads) return;
       // Drain requests; this server answers on the test's schedule, not the
       // client's.
       socket.listen((_) {}, onError: (Object _) {}, cancelOnError: false);
@@ -72,6 +77,69 @@ void main() {
 
   Future<void> connect() =>
       client.connect(host: InternetAddress.loopbackIPv4.address, port: server.port);
+
+  test('a close ends the calls under way at once, and a connect under way', () async {
+    await connect();
+    final ended = expectLater(client.ping(), throwsA(isA<ElectrumDisconnectException>()));
+    await server.client;
+    unawaited(client.close());
+    await ended.timeout(const Duration(seconds: 1));
+
+    final connecting = expectLater(connect(), throwsA(isA<ElectrumDisconnectException>()));
+    await pumpEventQueue(times: 1);
+    await client.close();
+    await connecting;
+    expect(client.isConnected, isFalse);
+
+    await connect();
+    expect(client.isConnected, isTrue);
+  });
+
+  test('the close of a dead connection leaves the next one alone', () async {
+    final dead = await _FakeElectrumServer.start(reads: false);
+    addTearDown(dead.stop);
+    await client.connect(host: InternetAddress.loopbackIPv4.address, port: dead.port);
+    // More than fits on the way: the close waits for it in vain.
+    final large = ['a' * (24 * 1024 * 1024)];
+    unawaited(client.callBatchTolerant([BatchRpc('x', large)]).then((_) {}, onError: (_) {}));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    var closed = false;
+    final closing = client.close().then((_) => closed = true);
+    await connect();
+    expect(closed, isFalse);
+    var ended = false;
+    unawaited(client.ping().then((_) {}, onError: (_) => ended = true));
+    await closing;
+    await pumpEventQueue();
+    expect(client.isConnected, isTrue);
+    expect(ended, isFalse, reason: 'a call under way on the new one');
+  });
+
+  group('a server that takes the connection and never ends the TLS handshake', () {
+    Future<void> secure() =>
+        client.connect(host: InternetAddress.loopbackIPv4.address, port: server.port, useSsl: true);
+
+    test('is given up on after a while', () async {
+      ElectrumClient.connectLimit = const Duration(milliseconds: 200);
+      addTearDown(() => ElectrumClient.connectLimit = const Duration(seconds: 10));
+      await expectLater(
+        secure().timeout(const Duration(seconds: 2), onTimeout: () => fail('still waiting')),
+        throwsA(isA<TimeoutException>()),
+      );
+      await connect();
+      expect(client.isConnected, isTrue, reason: 'and the next connect does not wait for it');
+    });
+
+    test('is given up on at once by a close', () async {
+      final connecting = expectLater(secure(), throwsA(isA<ElectrumDisconnectException>()));
+      await server.client;
+      await client.close();
+      await connecting.timeout(const Duration(seconds: 1));
+      await connect();
+      expect(client.isConnected, isTrue);
+    });
+  });
 
   group('framing', () {
     test('a reply split across TCP segments is assembled', () async {

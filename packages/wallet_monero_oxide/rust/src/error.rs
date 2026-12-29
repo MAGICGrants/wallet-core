@@ -35,6 +35,9 @@ pub enum ErrorKind {
   /// The server has yet to approve a rescan. All it has for now is applied, and
   /// the connection stands.
   AwaitingApproval,
+  /// An earlier send, of which the user was told that it was refused, went out
+  /// after all. No other is built before they hear of it.
+  RefusedWentOut,
   /// The server, proxy or CA bundle changed, or refreshing was paused, while
   /// this was under way ([`crate::wallet::Session`]): it was dropped, and
   /// says nothing about the connection there is now.
@@ -42,8 +45,9 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-  /// The word the Dart layer acts on (`wallet.error_kind`). Only what an open,
-  /// a restore or a migration can end in has one of its own.
+  /// The word the Dart layer acts on (`wallet.error_kind`, `tx.error_kind`). Only
+  /// what an open, a restore, a migration or a build can end in has one of its
+  /// own.
   pub fn word(self) -> &'static str {
     match self {
       ErrorKind::AlreadyOpen => "already_open",
@@ -55,6 +59,7 @@ impl ErrorKind {
       ErrorKind::Io => "io",
       ErrorKind::LegacyUnreadable => "legacy_unreadable",
       ErrorKind::Mismatch => "mismatch",
+      ErrorKind::RefusedWentOut => "refused_went_out",
       ErrorKind::Other
       | ErrorKind::NotConnected
       | ErrorKind::Status(_)

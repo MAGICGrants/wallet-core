@@ -15,7 +15,9 @@ export 'ethereum_rpc_api.dart' show EthReceipt, EthereumRpcException, EthTokenSt
 /// shared by every client of it (the coin and its tokens): through Tor when a
 /// SOCKS port is configured ([SocksHttpConnection]), otherwise a direct
 /// [HttpClient]. A broadcast alone opens its own connection, so that "never
-/// sent" stays distinguishable from "sent, no reply". Reads go in batches
+/// sent" stays distinguishable from "sent, no reply": on a kept one the server
+/// may have closed it already, and that shows only after the request is written.
+/// Reads go in batches
 /// ([accountAt], [tokenAt]), and the head and an account at a block are shared
 /// between the clients of an endpoint. Responses are **not** all small; `eth_getBlockByNumber`
 /// returns the block's whole txid array, tens of kilobytes on a full block, and
@@ -79,7 +81,7 @@ class _Endpoint {
 
   void close() {
     _http?.close(force: true);
-    _socks?.close();
+    _socks?.end();
     _memo.clear();
   }
 }
@@ -136,6 +138,15 @@ class EthereumRpcClient implements EthereumRpcApi {
   }
 
   @override
+  void disconnect() {
+    // The connection is shared with the coin's tokens, or its chain's coin. One
+    // that still uses it opens another at its next read.
+    if (_url != null) _endpoints.remove('$_url|${_socksPort ?? ''}')?.close();
+    _url = null;
+    _socksPort = null;
+  }
+
+  @override
   bool get isConfigured => _url != null && _url!.isNotEmpty;
 
   @override
@@ -144,7 +155,8 @@ class EthereumRpcClient implements EthereumRpcApi {
   String _configuredUrl() {
     final url = _url;
     if (url == null || url.isEmpty) {
-      throw EthereumRpcException('RPC URL not configured');
+      // Nothing leaves without an endpoint, which a broadcast has to know.
+      throw const RequestNotSentException('RPC URL not configured');
     }
     return url;
   }
@@ -277,7 +289,6 @@ class EthereumRpcClient implements EthereumRpcApi {
     final client = shared ?? HttpClient();
     HttpClientRequest? req;
     try {
-      final HttpClientResponse resp;
       try {
         final pending = client.postUrl(Uri.parse(url));
         req = await pending.timeout(
@@ -289,14 +300,16 @@ class EthereumRpcClient implements EthereumRpcApi {
             throw TimeoutException('connect', timeout);
           },
         );
-        req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
-        req.write(body);
-        resp = await req.close().timeout(timeout);
       } catch (e) {
-        // Failed before the request was transmitted (connect/write/close): the
-        // server never saw it, so nothing was sent. See RequestNotSentException.
+        // No connection, so nothing was sent. See RequestNotSentException.
         throw RequestNotSentException(e);
       }
+      req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+      req.write(body);
+      // From here on the server may have the request: `close` completes with the
+      // answer's headers, not when the bytes have gone. A failure is passed on
+      // as it is, and a broadcast then counts as "sent, no answer".
+      final resp = await req.close().timeout(timeout);
       // `transform(utf8.decoder).join()` was unbounded: it reads whatever the
       // node sends, for as long as it sends it.
       final text = await readBoundedBody(resp, maxBytes: maxRpcResponseBytes, timeout: timeout);
@@ -391,6 +404,12 @@ class EthereumRpcClient implements EthereumRpcApi {
           : BigInt.zero,
       status: r['status'] != null ? _hexToInt(r['status']) : -1,
     );
+  }
+
+  @override
+  Future<bool> hasTransaction(String hash) async {
+    final r = await call('eth_getTransactionByHash', [hash]);
+    return r is Map<dynamic, dynamic> && '${r['hash']}'.toLowerCase() == hash.toLowerCase();
   }
 
   @override
@@ -502,14 +521,5 @@ class EthereumRpcClient implements EthereumRpcApi {
 
   static int _hexToInt(dynamic hex) => _hexToBigInt(hex).toInt();
 
-  static BigInt _hexToBigInt(dynamic hex) {
-    // The type, not the value: a malformed field here is server-controlled and
-    // this message reaches a log.
-    if (hex is! String) {
-      throw EthereumRpcException('Expected a hex string, got ${hex.runtimeType}');
-    }
-    final clean = hex.startsWith('0x') ? hex.substring(2) : hex;
-    if (clean.isEmpty) return BigInt.zero;
-    return BigInt.parse(clean, radix: 16);
-  }
+  static BigInt _hexToBigInt(dynamic hex) => parseHexQuantity(hex);
 }

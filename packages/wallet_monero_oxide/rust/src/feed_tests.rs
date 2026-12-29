@@ -37,7 +37,7 @@ use monero_wallet::address::Network;
 
 use super::*;
 use crate::{
-  state::{Mode, SeedRecord, SentTx},
+  state::{Mode, SeedRecord, SentTx, MAX_SUBADDRESS, POOL_LIFETIME_SECS},
   test_support::{random_keys, random_scalar, temp_path},
 };
 
@@ -444,6 +444,37 @@ fn a_reorganization_drops_what_was_mined_above_its_height_and_streams_on() {
   assert_eq!((output.height, output.global_index), (Some(992), 3));
 }
 
+/// The wallet hands out none past the last subaddress and could not name one.
+/// One merely higher than this device knows of is money all the same: another
+/// device with the same seed can have handed it out.
+fn an_output_past_the_last_subaddress_is_left_out_and_none_stops_the_history() {
+  let (mut w, path) = wallet();
+  crate::test_support::remove_wallet(&path);
+  let listed =
+    [(1, 1_000), (2, 60_000), (4, MAX_SUBADDRESS), (8, MAX_SUBADDRESS + 1), (16, u32::MAX)];
+  let paying = |mined: bool| {
+    let mut txs = vec![];
+    for (i, (amount, minor)) in (1u8..).zip(listed) {
+      let global_index = mined.then_some(u64::from(i));
+      let output = output_to(&w.keys, amount, minor, global_index);
+      txs.push(tx(&hex::encode([i; 32]), mined.then_some(900), vec![output], vec![]));
+    }
+    txs
+  };
+  let (mined, waiting) = (paying(true), paying(false));
+  for (txs, balance) in [(waiting, 0), (mined, 1 + 2 + 4)] {
+    feed(&mut w, tx_sync(100, 1_000, txs), &[]);
+    assert_eq!(w.data.balance(), balance);
+    let history = w.history(false);
+    let rows = history.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+      let index = row["subaddrIndex"].as_str().unwrap().parse().unwrap();
+      assert!(w.paid_address(0, index).is_ok(), "{index}");
+    }
+  }
+}
+
 fn what_only_a_fresh_history_settles_asks_for_one() {
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
@@ -464,25 +495,41 @@ fn what_only_a_fresh_history_settles_asks_for_one() {
   // A send nothing lists, due to be given up on.
   let (mut w, path) = wallet();
   crate::test_support::remove_wallet(&path);
-  feed(&mut w, tx_sync(100, 1_000, vec![]), &[]);
-  w.data.sent.insert(
-    "5e".repeat(32),
-    SentTx {
-      hash: "5e".repeat(32),
-      tx_key: Zeroizing::new(String::new()),
-      destinations: vec![],
-      amount: 1,
-      fee: 1,
-      change: 0,
-      sent_at: 0,
-      key_images: vec![],
-      sent_height: 992,
-      ..Default::default()
-    },
-  );
-  assert!(!wants(&w), "9 blocks since it was sent");
-  w.data.sent.get_mut(&"5e".repeat(32)).unwrap().sent_height = 991;
-  assert!(wants(&w), "10 blocks, and long enough ago");
+  let input = output_to(&w.keys, 5_000, 0, Some(1));
+  let image = key_image(&w.keys, &input);
+  let paid = tx(&"aa".repeat(32), Some(900), vec![input], vec![]);
+  feed(&mut w, tx_sync(100, 1_000, vec![paid.clone()]), &[]);
+  let hash = "5e".repeat(32);
+  let long_ago = crate::state::now() - POOL_LIFETIME_SECS;
+  let sent = SentTx {
+    hash: hash.clone(),
+    amount: 1,
+    fee: 1,
+    sent_at: long_ago,
+    key_images: vec![image],
+    sent_height: 991,
+    ..Default::default()
+  };
+  let mut due = |change: &dyn Fn(&mut SentTx)| {
+    let mut sent = sent.clone();
+    change(&mut sent);
+    w.data.sent.insert(hash.clone(), sent);
+    wants(&w)
+  };
+  assert!(!due(&|sent| sent.sent_height = 992), "9 blocks since it was sent");
+  assert!(!due(&|sent| sent.sent_at = long_ago + 60), "a pool can still have it");
+  assert!(!due(&|sent| sent.key_images = vec!["22".repeat(32)]), "not known to this server");
+  assert!(due(&|_| {}), "10 blocks, and long enough ago");
+  // The fresh history settles it, so that it is not asked for again.
+  feed(&mut w, tx_sync(100, 1_000, vec![paid.clone()]), &[]);
+  assert!(w.data.sent[&hash].failed && !wants(&w));
+
+  // Not while the server has blocks to scan that it could be in.
+  w.data.sent.insert(hash.clone(), sent);
+  let behind = tx_sync(100, 1_000, vec![paid])
+    .replace(r#""blockchain_height":1000"#, r#""blockchain_height":1011"#);
+  feed(&mut w, behind, &[]);
+  assert!(!w.data.sent[&hash].failed && !wants(&w));
   w.data.sent.clear();
   let late = |w: &Wallet| w.lws_feed.as_ref().unwrap().view.starts_late(&w.data);
   assert!(!wants(&w) && !late(&w));
@@ -1154,6 +1201,8 @@ async fn login_and_rescan_ask_for_200_subaddresses_beyond_the_highest_handed_out
   let second = server.next_feed().await;
   second.push(tx_sync(100, 1_000, vec![]));
   task.await.unwrap().unwrap();
+  // None past the last subaddress there is.
+  assert_eq!(crate::node::window_for(MAX_SUBADDRESS - 5), MAX_SUBADDRESS);
   let asked = json!({"maj_i": 1, "min_i": 207});
   assert_eq!(
     *lookaheads.lock().unwrap(),
@@ -1288,6 +1337,7 @@ in_both_formats!(
     a_repeated_output_key_is_burnt_and_outputs_not_sent_are_kept_apart,
     of_outputs_that_share_a_key_the_largest_counts,
     a_reorganization_drops_what_was_mined_above_its_height_and_streams_on,
+    an_output_past_the_last_subaddress_is_left_out_and_none_stops_the_history,
     what_only_a_fresh_history_settles_asks_for_one,
     messages_of_another_connection_or_type_are_not_applied,
     a_view_only_session_needs_the_primary_address_of_its_view_key,

@@ -259,6 +259,13 @@ async fn it_is_kept_until_it_is_settled() {
   let (_chain, cell, path) = wallet_and_node(&[]).await;
   let built = signed_offline();
   let hash = hex::encode(built.hash);
+  // The scan has what it spends, so a block without it means that it is not there.
+  cell
+    .with(|w| {
+      w.data.outputs = built.inputs.clone();
+      Ok(())
+    })
+    .unwrap();
   assert_eq!(cell.commit(&built).await, Outcome::Taken);
   let after = |chain_height: u64, mined: Option<u64>| {
     cell

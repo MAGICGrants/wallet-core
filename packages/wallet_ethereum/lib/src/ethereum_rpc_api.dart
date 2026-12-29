@@ -70,6 +70,24 @@ class EthereumRpcException implements Exception {
   String toString() => 'EthereumRpcException: $message';
 }
 
+/// A quantity as a node writes it: `0x` and hex digits, nothing else. A bare
+/// `0x` is zero, as some nodes write it.
+///
+/// `BigInt.parse` alone also takes a sign, and no quantity here can be
+/// negative: a price or a gas limit below zero would make the fee the user is
+/// shown another one than the fee that is signed.
+BigInt parseHexQuantity(Object? hex) {
+  // The type or the shape, never the value: a malformed field here is
+  // server-controlled and this message reaches a log.
+  if (hex is! String) {
+    throw EthereumRpcException('Expected a hex string, got ${hex.runtimeType}');
+  }
+  if (!_hexQuantity.hasMatch(hex)) throw EthereumRpcException('Malformed hex quantity');
+  return hex.length == 2 ? BigInt.zero : BigInt.parse(hex.substring(2), radix: 16);
+}
+
+final _hexQuantity = RegExp(r'^0x[0-9a-fA-F]*$');
+
 /// The JSON-RPC surface `EthereumChainWallet` actually uses.
 ///
 /// Same discipline as `ElectrumApi`: the seam is shaped by what the caller
@@ -81,6 +99,11 @@ abstract class EthereumRpcApi {
   /// Points the client at [url]. Called on every connect, so it must be
   /// idempotent and must replace any previous endpoint.
   void configure({required String url, int? socksPort});
+
+  /// Forgets the endpoint and its route, and ends the reads under way there,
+  /// which fail; not a broadcast. Until the next [configure] nothing is sent:
+  /// every call fails with a `RequestNotSentException`.
+  void disconnect();
 
   bool get isConfigured;
 
@@ -118,6 +141,9 @@ abstract class EthereumRpcApi {
 
   /// Null while the transaction is still pending.
   Future<EthReceipt?> getTransactionReceipt(String hash);
+
+  /// Whether the node has the transaction, in a block or waiting for one.
+  Future<bool> hasTransaction(String hash);
 
   /// [address]'s balance and mined nonce at [block], read together (one round
   /// trip, both at the same block). Every wallet on this endpoint asking for

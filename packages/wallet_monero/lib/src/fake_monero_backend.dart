@@ -1209,7 +1209,18 @@ class FakeMoneroBackend extends MoneroBackend {
   Future<BigInt> pendingTxFee(NativeHandle tx) async => pendingFee;
 
   @override
-  Future<String> pendingTxErrorString(NativeHandle tx) async => pendingError;
+  Future<String> pendingTxErrorString(NativeHandle tx) async =>
+      refusedSendWentOut ? 'a refused payment went out' : pendingError;
+
+  /// Every build stops, until the user is told, because of a refused send that
+  /// went out after all.
+  bool refusedSendWentOut = false;
+
+  @override
+  Future<bool> stoppedByRefusedSend(NativeHandle tx) async => refusedSendWentOut;
+
+  @override
+  Future<void> toldOfRefusedSends(NativeHandle wallet) async => refusedSendWentOut = false;
 
   /// What `pendingTxIds` answers.
   List<String> pendingIds = const [];

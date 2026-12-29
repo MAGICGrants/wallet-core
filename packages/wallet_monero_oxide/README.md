@@ -121,7 +121,16 @@ to keep monero-oxide's own rules wherever they apply:
   out (wallet2's lookahead), and a payment found to one moves the window on,
   so a restored wallet finds subaddresses handed out one per payment. Indexes
   stop at 100,000, so a payer reaching for the window's edge block after block
-  cannot make every sync register more and more of them.
+  cannot make every sync register more and more of them. Nothing is scanned for
+  beyond that, and an output a light-wallet server lists there is left out:
+  everything the history holds has an address. `MoneroWallet` moves its receive
+  address only as far as a restore from the phrase would find payments (in steps
+  of 200 at most), whatever is listed further ahead. Once synced, an index more
+  than 200 past what the history reaches goes back there, but never below one
+  that was reached with each index before it shown and paid. It opens on the
+  primary address if a saved one cannot be made. An address to be paid to is
+  always one the scan covers, a used one too (`wallet.address`). Naming that of a
+  listed payment does not widen the scan (`wallet.paid_address`).
 - **Reorganizations.** Outputs are bound to their blocks; the last 128 block
   hashes are kept, and everything above a fork point is discarded and
   rescanned.
@@ -151,24 +160,65 @@ to keep monero-oxide's own rules wherever they apply:
   since it was sent (or at once when one of its inputs is spent by another
   transaction): its inputs are spendable again, its change is no longer
   counted, and the history marks it failed. It is pending again if it
-  reappears. One seen mined before is not given up on, or shown as waiting,
-  while a scan that started again (or a light-wallet server's) has yet to reach
-  its block. Node mode asks for the pool's transaction hashes (all of them)
-  while a send is unmined, and at every sync at the tip (pool payments,
-  below); a light-wallet server lists pool transactions itself.
+  reappears. Only blocks the scan has been over count, up to the chain's end. A
+  height of sending that turns out to be ahead of the chain's is lowered to that,
+  and a time more than a day ahead of the clock to the clock's, unless that is
+  behind the newest block the wallet knows. Node mode asks for the pool's
+  transaction hashes (all of them) while a send is unmined, and at every sync at
+  the tip (pool payments, below).
+- **In light-wallet mode the wait is three days**, for which nodes keep a
+  transaction in their pools: a server lists pool transactions only if it
+  follows them, and does not say whether it does. And only a server that lists
+  one of the send's inputs is asked at all; one whose account began later, or
+  that scans no subaddresses, cannot know the send. In the same way, one seen
+  mined before stays confirmed while a scan has yet to reach its block, or has
+  been past it without knowing its inputs. Those are not offered, or counted,
+  meanwhile.
+- **A payment after one that was refused, or given up on.** That a server
+  refused a send, or does not have it, is its word, and no proof that the send
+  is not in the network. So its record is kept, with the outputs it spends, and
+  the next payment (a sweep too) spends one of those again, by the wallet's own
+  copy even if the server now calls it locked or does not list it. One that the
+  wallet could send anyway comes first. Of two that spend the same output, one
+  at most can be mined. A refused send does not show in the history and holds
+  nothing. If it turns up after all, it is a send like any other, with its
+  recipients and key, and the next build stops once, until the user has been
+  told (`refused_went_out`): they may be about to pay a second time. The tie
+  ends when another transaction that spends one of those outputs is mined; after
+  three days, when no pool has the send any more; or on another server (or a
+  scan of the wallet's own) that has all of the wallet's blocks and does not
+  know the output, which then never existed.
+
+  In light-wallet mode this goes as far as the server's word does. One that lists
+  a spend of the output that is not there ends the tie, and one that keeps the
+  payment can still pass it on after the three days. Both payments can then be
+  mined. The history shows such a spend; nothing shows a payment that was kept.
+
+  In node mode the output's kept ring is used again. An unrelated payment made in
+  that time replaces the refused one. If the wallet could not send that output by
+  itself just now (locked, or not listed), its largest one goes with it: there may
+  be no such output, and the payments after this one can then be settled with one
+  that there is. A payment that merely waits, or whose answer was lost, keeps its
+  inputs to itself instead.
+- **One server's word is not the last.** In light-wallet mode a send that was
+  confirmed and is no longer listed waits again, for three days from then. What it
+  spent is kept until a second server lists it too: one with all of the wallet's
+  blocks that knows neither the payment nor what it spent shows that there was no
+  such payment. The change of a waiting send counts only while the scan knows the
+  send or what it spends.
 - **A send is saved before it goes out.** Its record (transaction key,
   destinations, the inputs it spends) is written to the wallet's records
   before the transaction is broadcast, so a lock (background mode) or a close
   that arrives while the broadcast is in flight neither loses it nor waits for
   it. A broadcast whose answer was lost stays recorded as sent, so its key
-  survives and its inputs are not spent twice. One refused, or never sent
-  (no connection, or the wallet already locked or closed, or not saveable),
-  is forgotten again: at once, at unlock if the wallet locked meanwhile, or,
-  if it closed meanwhile, by the rule above, which gives it up as failed. A
-  close during a broadcast leaves the transaction's handle in place until the
-  broadcast ends, so the app still learns how it ended; the transaction and
-  its key are dropped then. A transaction whose build ends after its wallet
-  closed is not kept.
+  survives and its inputs are not spent twice. One never sent (no connection,
+  or the wallet already locked or closed, or not saveable) is forgotten again,
+  and one refused is kept out of sight (above): at once, at unlock if the
+  wallet locked meanwhile, or, if it closed meanwhile, by the rules above,
+  which give it up as failed. A close during a broadcast leaves the
+  transaction's handle in place until the broadcast ends, so the app still
+  learns how it ended; the transaction and its key are dropped then. A
+  transaction whose build ends after its wallet closed is not kept.
 - **Bounded responses.** The transport enforces monero-daemon-rpc's response
   size limits (and its own for the light-wallet server) before buffering.
 - **One holder per wallet.** An open wallet holds a lock on `<name>.mox.lock`,
@@ -454,9 +504,11 @@ see *Light-wallet unattended runs* below):
 - App Lock's in-process background mode (`startBackgroundSync`) saves the
   wallet, then turns it into that copy in memory: spend key, seed and the main
   file's key are dropped, and scanning carries on into the copy. It does not
-  wait for a send in flight (whose record is already in the main file), and
+  wait for a send in flight (whose record is already in the main file). A
+  build holds no spend key: it asks the wallet for it to sign, and one the lock
+  came before is refused. And
   what a send or a build in flight still has to change in the main wallet
-  (rings it asked for, a refused send to forget) is held in memory, never in
+  (rings it asked for, that a send was refused) is held in memory, never in
   the copy, until `stopBackgroundSync`.
   `stopBackgroundSync` checks the password against the main file, reloads it
   and merges.
@@ -513,7 +565,7 @@ exactly what is in it; the ideas behind it:
 | File | Holds | If it is damaged |
 |---|---|---|
 | `keys` | spend key, view key, seed | made again from the seed the app keeps, or typed |
-| `records` | transaction keys, recipients, rings, app attributes, notes | the one before the last save (`records.prev`) is used |
+| `records` | transaction keys, recipients, what unsettled sends spend, rings, app attributes, notes | the one before the last save (`records.prev`) is used |
 | `scan-node`, `scan-lws` | outputs, spends, history, position | scanned again; nothing else is lost |
 
 - **What a scan finds again is apart from what it cannot find**, so no trouble
@@ -551,6 +603,8 @@ light-wallet mode. `wallet.migrate` reads both, once, and never writes to them:
 - The seed the app stores must be that wallet's, or nothing is done
   (`mismatch`). If no file opens, the wallet is made from that seed, with what
   the app's own cache knows of its payments.
+- A payment that the earlier app only found by scanning has no recipients in
+  either file. The history shows what the chain says it paid.
 - wallet2's cache shows no damage by itself. Its scan is taken over only if
   every output is proven to be the wallet's, its key images are the ones the
   spend key gives, and the total is what the app last showed. Otherwise the

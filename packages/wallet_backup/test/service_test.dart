@@ -962,7 +962,7 @@ void main() {
     await a.open(const PolyseedSeed(raven));
     final folder = a.service.folderName!;
     await a.service.deleteLocal();
-    expect(await Directory('${tmp.path}/a/local').exists(), isFalse, reason: 'its own copy goes');
+    expect(Directory('${tmp.path}/a/local').listSync(), isEmpty, reason: 'its own copy goes');
     expect(await auto.list(folder), hasLength(1));
     expect(cloud.folders[folder], hasLength(1));
   });

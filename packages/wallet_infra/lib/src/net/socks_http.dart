@@ -172,19 +172,24 @@ Future<ParsedHttpResponse> makeSocksHttpRequest(
 }) async {
   final uri = Uri.parse(url);
 
-  final socket = await SOCKSSocket.create(
-    proxyHost: proxyInfo.host.address,
-    proxyPort: proxyInfo.port,
-    sslEnabled: uri.scheme == 'https',
-    securityContext: securityContext,
-    handshakeTimeout: handshakeTimeout,
-  );
+  // Connect phase: a failure here (no proxy, no Tor circuit, no route) means
+  // nothing was ever sent. Flagged distinctly so a caller can tell "never left"
+  // from "sent, no reply" — the difference between a safe retry and a possible
+  // double-send.
+  final SOCKSSocket socket;
+  try {
+    socket = await SOCKSSocket.create(
+      proxyHost: proxyInfo.host.address,
+      proxyPort: proxyInfo.port,
+      sslEnabled: uri.scheme == 'https',
+      securityContext: securityContext,
+      handshakeTimeout: handshakeTimeout,
+    );
+  } catch (e) {
+    throw RequestNotSentException(e);
+  }
 
   try {
-    // Connect phase: a failure here (no proxy, no Tor circuit, no route) means
-    // nothing was ever sent. Flagged distinctly so a caller can tell "never left"
-    // from "sent, no reply" — the difference between a safe retry and a possible
-    // double-send.
     try {
       await socket.connect();
       await socket.connectTo(uri.host, uri.port);
@@ -305,6 +310,7 @@ class SocksHttpConnection {
     int maxBytes,
     Duration? timeout,
   ) async {
+    if (_ended) throw const RequestNotSentException('connection ended');
     var socket = _socket;
     if (socket == null) {
       // Anything up to the open tunnel failing means nothing was sent.
@@ -322,6 +328,10 @@ class SocksHttpConnection {
       } catch (e) {
         opening?.destroy();
         throw RequestNotSentException(e);
+      }
+      if (_ended) {
+        opening.destroy();
+        throw const RequestNotSentException('connection ended');
       }
       socket = opening;
       _opened++;
@@ -344,6 +354,15 @@ class SocksHttpConnection {
         : connection.contains('keep-alive');
     if (!keptAlive) close();
     return response;
+  }
+
+  bool _ended = false;
+
+  /// Tears the tunnel down for good: the request under way fails, and so does
+  /// every one after it.
+  void end() {
+    _ended = true;
+    close();
   }
 
   /// Tears the tunnel down; the next request opens a new one.

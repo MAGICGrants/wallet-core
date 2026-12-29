@@ -313,6 +313,31 @@ void main() {
     await next.fullyLock();
   });
 
+  native('the last subaddress there is opens, and a saved one after it does not matter', () async {
+    const last = MoneroConsts.maxSubaddressIndex;
+    for (final type in ['lws', 'node']) {
+      await mode(type);
+      final address = await wallet(const PolyseedSeed(_newSeed));
+      // An earlier version could save one more, which the library refuses.
+      for (final (saved, shown) in [(last, last), (last + 1, 1)]) {
+        final (m, w) = launch();
+        await SharedPreferencesService.set<int>('unusedSubaddressIndex', saved);
+        await SharedPreferencesService.set<bool>('unusedSubaddressIndexIsSupported', true);
+        expect(await m.startUp(), isTrue);
+        await m.openAll();
+        expect((m.openProblem, w.isLoaded), (null, true), reason: '$type at $saved');
+        expect(w.getPrimaryAddress(), address);
+        w.postJson = (_, _) async => 200;
+        await w.setServerSupportsSubaddresses(true);
+        await w.loadUnusedSubaddressIndex();
+        expect(w.unusedSubaddress?.index, shown, reason: '$type at $saved');
+        expect(w.getReceiveAddress(), startsWith('8'));
+        await m.fullyLock();
+      }
+      await empty();
+    }
+  });
+
   native('the library says which 25 words are a phrase', () async {
     await mode('node');
     final (m, w) = launch();

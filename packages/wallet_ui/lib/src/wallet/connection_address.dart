@@ -2,7 +2,7 @@
 // transport it implies — shared by the connection form and the asset screen so
 // both label a connection the same way.
 
-import 'package:wallet_infra/wallet_infra.dart' show isUnroutedOnion;
+import 'package:wallet_infra/wallet_infra.dart' show TorMode, isUnroutedOnion;
 
 // Host shapes, matched against a whole host: no port, no path.
 final _ipHost = RegExp(
@@ -145,6 +145,15 @@ ConnectionAddressError? validateConnectionAddress({
   }
   return null;
 }
+
+/// Whether the connection form starts with "Use Tor" on: as saved, and for a
+/// server not set up yet ([savedAddress] empty) on whenever Tor is, since
+/// that is what the user chose for the app. Off while Tor is off.
+bool startsWithTor({
+  required String savedAddress,
+  required bool savedUseTor,
+  required TorMode torMode,
+}) => torMode != TorMode.disabled && (savedUseTor || savedAddress.isEmpty);
 
 /// True for a LAN address — a private IP or a `.local` host.
 bool addressIsLocal(String value) {

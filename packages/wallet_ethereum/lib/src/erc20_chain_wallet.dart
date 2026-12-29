@@ -246,7 +246,7 @@ class Erc20ChainWallet extends EthereumChainWallet {
   Future<void> _readBalance() async {
     try {
       final hex = await _rpc.ethCall(tokenContractAddress, erc20BalanceOfData(_address!));
-      _tokenBalanceRaw = _parseHexBig(hex);
+      _tokenBalanceRaw = parseHexQuantity(hex);
     } catch (e) {
       walletLog(LogLevel.warn, 'token balanceOf failed: ${e.runtimeType}');
     }
@@ -278,7 +278,10 @@ class Erc20ChainWallet extends EthereumChainWallet {
       // Address-poisoning spam; the wallet never sends 0.
       if (l.value == BigInt.zero) continue;
       // Our own send, recorded at broadcast, already stands for its transfer.
-      if (_txRecords.containsKey(l.txHash.toLowerCase())) continue;
+      if (_txRecords.containsKey(l.txHash.toLowerCase())) {
+        _noteListed(l.txHash);
+        continue;
+      }
       final incoming = l.to == me && l.from != me;
       _txRecords[l.key] = _EthTxRecord(
         key: l.key,
@@ -298,9 +301,14 @@ class Erc20ChainWallet extends EthereumChainWallet {
   }
 
   @override
+  void _forgetWallet() {
+    super._forgetWallet();
+    _tokenBalanceRaw = BigInt.zero;
+  }
+
+  @override
   Future<void> deleteFiles() async {
     await super.deleteFiles();
-    _tokenBalanceRaw = BigInt.zero;
     await WalletSecrets.store.delete(_watchKey);
   }
 
@@ -338,6 +346,7 @@ class Erc20ChainWallet extends EthereumChainWallet {
     bool isSweepAll, {
     int priority = 0,
   }) async {
+    final since = locks;
     await waitForSpendKeys();
     if (_mnemonic == null || _address == null) throw Exception('Wallet is not loaded.');
     if (!_rpc.isConfigured) throw Exception('Not connected to an RPC endpoint.');
@@ -352,10 +361,8 @@ class Erc20ChainWallet extends EthereumChainWallet {
 
     // EIP-1559 (type-2) call to the token contract: value 0, transfer in data.
     final dataHex = erc20TransferData(destinationAddress, rawAmount);
-    final inputs = await _resolveFeeInputs(from, tokenContractAddress, data: dataHex);
-    final tip = _scaleTip(inputs.tipBase, priority);
-    final maxFeePerGas = inputs.baseFee * BigInt.two + tip;
-    final maxFeeTotal = inputs.gasLimit * maxFeePerGas;
+    final fees = await _resolveFees(from, tokenContractAddress, priority, data: dataHex);
+    final maxFeeTotal = fees.gasLimit * fees.maxFeePerGas;
     // Gas is paid in the native coin, separate from the token balance; a wallet
     // full of tokens and empty of ETH cannot send.
     if (maxFeeTotal > _balanceWei) {
@@ -369,21 +376,22 @@ class Erc20ChainWallet extends EthereumChainWallet {
 
     final Uint8List signed;
     try {
-      final credentials = await _credentials();
+      final credentials = await _credentials(since);
       final tx = Transaction(
         from: credentials.address,
         to: EthereumAddress.fromHex(tokenContractAddress),
         value: EtherAmount.zero(),
-        maxGas: inputs.gasLimit.toInt(),
-        maxPriorityFeePerGas: EtherAmount.inWei(tip),
-        maxFeePerGas: EtherAmount.inWei(maxFeePerGas),
-        nonce: inputs.nonce,
+        maxGas: fees.gasLimit.toInt(),
+        maxPriorityFeePerGas: EtherAmount.inWei(fees.tip),
+        maxFeePerGas: EtherAmount.inWei(fees.maxFeePerGas),
+        nonce: fees.nonce,
         data: hexToBytes(dataHex),
       );
       signed = await Web3Client(
         _rpc.url!,
         OfflineSigningClient(),
       ).signTransaction(credentials, tx, chainId: chainId);
+      checkNotLocked(since);
     } catch (e) {
       walletLog(LogLevel.warn, 'erc20 build/sign failed: ${e.runtimeType}');
       rethrow;
@@ -401,14 +409,10 @@ class Erc20ChainWallet extends EthereumChainWallet {
       to: destinationAddress,
       chainId: chainId,
       tokenContractAddress: ownTokenContract,
-      nonce: inputs.nonce,
+      nonce: fees.nonce,
+      tipPerGas: fees.tip,
+      maxFeePerGas: fees.maxFeePerGas,
     );
-  }
-
-  static BigInt _parseHexBig(String hex) {
-    final clean = hex.startsWith('0x') ? hex.substring(2) : hex;
-    if (clean.isEmpty) return BigInt.zero;
-    return BigInt.parse(clean, radix: 16);
   }
 }
 

@@ -886,6 +886,84 @@ void main() {
     m.dispose();
   });
 
+  group('saving a connection', () {
+    late FakeExplorerWallet eth;
+    late _TokenWallet dai;
+    late FakeWallet btc;
+    late WalletManager m;
+
+    setUp(() {
+      installSpice();
+      eth = FakeExplorerWallet('ETH');
+      dai = _TokenWallet('DAI', chain: 'ETH');
+      btc = FakeWallet('BTC');
+      m = manager([eth, dai, btc]);
+      for (final w in [eth, dai, btc]) {
+        w.setConnection(address: 'old.example.com', proxyPort: '', useTor: false);
+        w.setExplorerConnection(address: 'old.example.com', proxyPort: '', useTor: false);
+      }
+    });
+    tearDown(() => m.dispose());
+
+    test('gives every coin on that server the new one, before the disk has it', () async {
+      final saving = m.saveConnection(
+        'ETH',
+        address: 'new.example.com',
+        proxyPort: '',
+        useTor: true,
+      );
+      for (final w in [eth, dai]) {
+        expect((w.connectionAddress, w.connectionUseTor), ('new.example.com', true));
+        expect(w.explorerAddress, 'old.example.com', reason: 'saved on its own');
+      }
+      expect(btc.connectionAddress, 'old.example.com');
+
+      await saving;
+      final reread = _TokenWallet('DAI', chain: 'ETH');
+      addTearDown(reread.dispose);
+      await reread.loadPersistedConnection();
+      expect((reread.connectionAddress, reread.connectionUseTor), ('new.example.com', true));
+    });
+
+    test('the same for the explorer, and for removing it', () async {
+      await m.saveExplorerConnection('ETH', address: 'x.example', proxyPort: '', useTor: true);
+      expect((dai.explorerAddress, dai.explorerUseTor), ('x.example', true));
+      expect(dai.connectionAddress, 'old.example.com');
+
+      final removing = m.saveExplorerConnection('ETH', address: '', proxyPort: '', useTor: false);
+      expect((eth.explorerAddress, dai.explorerAddress), ('', ''));
+      await removing;
+      expect((await dai.getPersistedExplorerConnection()).address, isEmpty);
+    });
+
+    test('from the token it reaches the chain coin', () async {
+      await m.saveConnection('DAI', address: 'new.example.com', proxyPort: '', useTor: true);
+      expect(eth.connectionAddress, 'new.example.com');
+    });
+  });
+
+  test('a server skips Tor when Tor could reach it and is not used', () {
+    installSpice();
+    final w = FakeExplorerWallet('ETH');
+    addTearDown(w.dispose);
+    final onion = '${'a' * 56}.onion';
+    for (final (address, tor, skips) in [
+      ('', false, false),
+      ('node.example.com:18081', false, true),
+      ('node.example.com:18081', true, false),
+      ('node.example.com/path', false, true),
+      ('192.168.1.5:18081', false, false),
+      ('node.local', false, false),
+      (onion, false, false),
+    ]) {
+      w.setConnection(address: address, proxyPort: '', useTor: tor);
+      expect(w.serverSkipsTor, skips, reason: '$address tor=$tor');
+      expect(w.explorerSkipsTor, isFalse, reason: 'none set');
+    }
+    w.setExplorerConnection(address: 'explorer.example.com', proxyPort: '', useTor: false);
+    expect(w.explorerSkipsTor, isTrue);
+  });
+
   group('applyConnectionChange', () {
     test('delegates to the coin with the manager-held password', () async {
       installSkylight();
@@ -1079,4 +1157,14 @@ class _Composing extends RecordedSeedCodec {
   @override
   PolyseedInfo? decodePolyseed(String phrase) =>
       (phrase: phrase.replaceAll('a\u0301', '\u00e1'), birthday: DateTime.utc(2026));
+}
+
+/// On the server of [chain], as an ERC-20 token is.
+class _TokenWallet extends FakeExplorerWallet {
+  _TokenWallet(super.symbol, {required this.chain});
+
+  final String chain;
+
+  @override
+  String get connectionPrefSymbol => chain;
 }

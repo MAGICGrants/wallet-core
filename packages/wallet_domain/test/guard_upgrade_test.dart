@@ -59,7 +59,7 @@ class _FileWallet extends FakeWallet {
   Future<File> file() async => File('${(await getAppDir()).path}/xmr_keys');
 
   /// What a save in this session writes: the wallet's own state, under the
-  /// password it was opened with.
+  /// password it was opened with, or has been moved to since.
   Future<void> save(String content) async =>
       writeStringAtomic(await file(), await WalletFileCrypto.encryptToBase64(content, openedWith!));
 
@@ -85,6 +85,8 @@ class _FileWallet extends FakeWallet {
     await hold?.future;
     await super.changeWalletPassword(from: from, to: to);
     if (!await rekeyWalletFile(await file(), from: from, to: to)) throw StateError('neither');
+    // As a real coin does: an open one saves under the new one from here on.
+    if (isLoaded) openedWith = to;
     if (failMove) throw StateError('disk full');
   }
 }
@@ -238,6 +240,41 @@ void main() {
     m.dispose();
   });
 
+  test('a lock as one that was kept is cleaned up leaves the new files', () async {
+    for (var turns = 0; turns < 16; turns++) {
+      final dir = Directory('${tmp.path}/$turns')..createSync();
+      WalletAppConfig.resetForTesting();
+      WalletAppConfig.install(WalletAppConfig.skylight, directories: FixedDirectories(dir));
+      final w = _FileWallet();
+      await olderWallet(w);
+      // Killed after its commit, before the copies went.
+      await GuardUpgradeFiles.backUp([
+        await SeedStore.path(),
+        ...await w.walletPasswordFilePaths(),
+      ]);
+      await rekeyWalletFile(await w.file(), from: 'old', to: 'from-guard');
+      await SeedStore.save(
+        seed: const Bip39Seed(_bip39),
+        from: RestorePoint.date(DateTime.utc(2026)),
+        password: 'from-guard',
+      );
+      guard.kept = 'from-guard';
+      await storeKeystoreWalletPassword('from-guard');
+
+      final m = WalletManager(coins: () => [w]);
+      final open = m.openAll();
+      for (var i = 0; i < turns; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      await m.fullyLock();
+      await open;
+      expect(m.hasPassword, isFalse, reason: 'at $turns');
+      expect(await fileUnder(w, 'from-guard'), 'keys', reason: 'at $turns');
+      expect(await SeedStore.load('from-guard'), isNotNull, reason: 'at $turns');
+      m.dispose();
+    }
+  });
+
   test('a lock during the upgrade waits for it, then forgets the password', () async {
     final w = _FileWallet()..hold = Completer<void>();
     await olderWallet(w);
@@ -261,8 +298,8 @@ void main() {
   });
 
   group('a lock while the wallets open, before the upgrade begins', () {
-    /// Opens [w] with the open held, runs [lock] once it is under way, then
-    /// lets the open finish.
+    /// Opens [w] with the open held, begins [lock] once it is under way, then
+    /// lets the open finish, which the lock waits for.
     Future<void> lockWhileOpening(
       WalletManager m,
       _FileWallet w,
@@ -271,8 +308,11 @@ void main() {
       w.openGate = Completer<void>();
       final open = m.openAll();
       await w.opening.future;
-      await lock();
+      final locked = lock();
+      expect(m.hasPassword, isFalse, reason: 'gone before the lock waits');
       w.openGate!.complete();
+      await locked;
+      expect(w.isLoaded, isFalse, reason: 'closed again');
       await open;
     }
 
@@ -288,14 +328,15 @@ void main() {
       expect(guard.kept, isNull);
       expect(await readKeystoreWalletPassword(), 'old');
 
-      // The user comes back and sends: the wallet saves under the password
-      // it opened with.
+      // The user comes back and sends.
       expect(await m.loadStoredPassword(), isTrue);
-      if (m.isSpendLocked) await m.unlockSpend();
+      await m.unlockSpend();
+      expect(w.isLoaded, isTrue);
       await w.save('keys-after-a-send');
       m.dispose();
 
-      // The next launch upgrades, from the files as the session left them.
+      // That unlock opened the wallet anew, and upgraded it. The next launch
+      // finds the files as the session left them.
       final next = _FileWallet();
       final m2 = WalletManager(coins: () => [next]);
       await m2.openAll();
@@ -323,25 +364,31 @@ void main() {
       m.dispose();
     });
 
-    test('an unlock again before the open ends does not undo the cancel', () async {
+    test('an unlock right after opens the wallet again, and upgrades it then', () async {
       final w = _FileWallet();
       await olderWallet(w);
       final m = WalletManager(coins: () => [w]);
-      await lockWhileOpening(m, w, () async {
-        await m.lockSpend();
-        expect(await m.loadStoredPassword(), isTrue);
-      });
+      w.openGate = Completer<void>();
+      final open = m.openAll();
+      await w.opening.future;
+      final locked = m.lockSpend();
+      // Before the first open is done, so the unlock finds it under way.
+      expect(await m.loadStoredPassword(), isTrue);
+      final unlocked = m.unlockSpend();
+      w.openGate!.complete();
+      await Future.wait([open, locked, unlocked]);
 
       expect(m.hasPassword, isTrue);
-      expect(w.isLoaded, isTrue);
+      expect(w.isLoaded, isTrue, reason: 'not left closed by the lock before');
+      expect(m.openProblem, isNull);
+      expect(await readKeystoreWalletPassword(), 'from-guard');
+      expect(await fileUnder(w, 'from-guard'), 'keys');
       expect(await GuardUpgradeFiles.inProgress(), isFalse);
       expect(leftovers(), isEmpty);
-      expect(guard.kept, isNull);
-      expect(await readKeystoreWalletPassword(), 'old');
       m.dispose();
     });
 
-    test('the backup opens again only once the password is back', () async {
+    test('the backup opens again only once the user is back', () async {
       final backup = _Backup();
       MetadataBackup.instance = backup;
       addTearDown(() => MetadataBackup.instance = null);
@@ -351,16 +398,11 @@ void main() {
       final m = WalletManager(coins: () => [w]);
       await lockWhileOpening(m, w, m.lockSpend);
       expect(backup.opens, 0, reason: 'still locked');
-      m.dispose();
 
-      final again = _FileWallet();
-      final m2 = WalletManager(coins: () => [again]);
-      await lockWhileOpening(m2, again, () async {
-        await m2.lockSpend();
-        expect(await m2.loadStoredPassword(), isTrue);
-      });
-      expect(backup.opens, 1, reason: 'unlocked again before the open ended');
-      m2.dispose();
+      expect(await m.loadStoredPassword(), isTrue);
+      await m.unlockSpend();
+      expect(backup.opens, 1);
+      m.dispose();
     });
   });
 

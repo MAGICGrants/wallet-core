@@ -38,8 +38,18 @@ class _Manager extends WalletManager {
   @override
   WalletFileException? get openProblem => _shown;
 
+  /// A lock that lands in the middle of the unlock.
+  bool lockMeanwhile = false;
+
   @override
-  Future<bool> migrationDue() async => migrating;
+  Future<bool> migrationDue() async {
+    if (lockMeanwhile) {
+      lockMeanwhile = false;
+      await lockSpend();
+      open = false;
+    }
+    return migrating;
+  }
 
   int typedUnlocks = 0;
   int reopens = 0;
@@ -157,6 +167,15 @@ void main() {
       expect(manager.open, isFalse);
     });
 
+    testWidgets('locked again meanwhile: not past App Lock', (tester) async {
+      device(true);
+      manager.lockMeanwhile = true;
+      final context = await screen(tester);
+      expect(await unlockAppLockWithDevice(context, reason: 'Unlock'), AppLockUnlock.declined);
+      expect(AppSession.isUnlocked, isFalse);
+      expect(await unlockAppLockWithDevice(context, reason: 'Unlock'), AppLockUnlock.unlocked);
+    });
+
     testWidgets('a lockout fails, so the recovery phrase is offered', (tester) async {
       device(PlatformException(code: 'LockedOut'));
       final outcome = await unlockAppLockWithDevice(await screen(tester), reason: 'Unlock');
@@ -262,6 +281,14 @@ void main() {
       expect(outcome, AppLockUnlock.needsKey);
       expect(AppSession.isUnlocked, isFalse);
       expect(manager.reopens, 0);
+    });
+
+    testWidgets('locked again meanwhile: not past App Lock', (tester) async {
+      manager.lockMeanwhile = true;
+      final context = await screen(tester);
+      expect(await unlockAppLockWithPassword(context, 'right'), AppLockUnlock.declined);
+      expect(AppSession.isUnlocked, isFalse);
+      expect(await unlockAppLockWithPassword(context, 'right'), AppLockUnlock.unlocked);
     });
 
     testWidgets("files bound to another PC say so", (tester) async {

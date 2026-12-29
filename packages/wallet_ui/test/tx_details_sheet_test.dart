@@ -47,7 +47,7 @@ const _labels = TxDetailsSheetLabels(
 );
 
 void main() {
-  TxDetails sampleTx({TxStatus status = TxStatus.ok}) => TxDetails(
+  TxDetails sampleTx({TxStatus status = TxStatus.ok, int height = 100}) => TxDetails(
     index: 0,
     direction: 0,
     hash: 'deadbeefcafe0123456789',
@@ -57,7 +57,7 @@ void main() {
     accountIndex: 0,
     subaddrIndexList: const [],
     timestamp: 1600000000,
-    height: 100,
+    height: height,
     confirmations: 5,
     key: '',
     status: status,
@@ -339,6 +339,18 @@ void main() {
     testWidgets('a failed transaction says so, above everything else', (tester) async {
       await open(tester, sampleTx(status: TxStatus.failed));
       expect(find.text('This transaction failed. The funds were not sent.'), findsOneWidget);
+    });
+
+    testWidgets('one in no block is not said to have moved nothing', (tester) async {
+      await open(tester, sampleTx(status: TxStatus.failed, height: 0));
+      expect(
+        find.text(
+          'Your server has not seen this payment, so it was probably not sent. '
+          'Check with the recipient before you pay again.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('The funds were not sent'), findsNothing);
     });
 
     testWidgets('an unresolved broadcast says that instead', (tester) async {

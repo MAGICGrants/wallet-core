@@ -323,6 +323,9 @@ class FakeEthereumExplorer implements EthereumExplorerApi {
   /// When set, every method throws it.
   Object? error;
 
+  /// When set, [fetchTxList] waits for it before it answers.
+  Future<void> Function()? before;
+
   final List<({String baseUrl, String address, int? socksPort})> calls = [];
   final List<String> probes = [];
 
@@ -330,6 +333,7 @@ class FakeEthereumExplorer implements EthereumExplorerApi {
   Future<List<ExplorerTx>> fetchTxList(String baseUrl, String address, {int? socksPort}) async {
     calls.add((baseUrl: baseUrl, address: address, socksPort: socksPort));
     endpoints.add('transactions');
+    await before?.call();
     final e = error;
     if (e != null) throw e;
     return transfers;

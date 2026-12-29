@@ -479,14 +479,16 @@ void main() {
       await listener.hungUp.timeout(const Duration(seconds: 2));
     });
 
-    test('nothing listening still fails at once, with the socket error', () async {
+    test('nothing listening still fails at once, as not sent, with the socket error', () async {
       final unused = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final port = unused.port;
       await unused.close();
 
       await expectLater(
         makeSocksHttpRequest('GET', 'https://${TestPki.routableHost}/get_height', _via(port)),
-        throwsA(isA<SocketException>()),
+        throwsA(
+          isA<RequestNotSentException>().having((e) => e.cause, 'cause', isA<SocketException>()),
+        ),
       );
     });
   });

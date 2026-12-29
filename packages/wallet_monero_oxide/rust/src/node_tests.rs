@@ -594,7 +594,9 @@ async fn a_node_on_another_network_is_refused() {
 #[test]
 fn the_subaddress_window_stops_at_the_limit() {
   assert_eq!(window_for(150), 150 + SUBADDRESS_LOOKAHEAD);
-  assert_eq!(window_for(u32::MAX), MAX_SUBADDRESS + SUBADDRESS_LOOKAHEAD);
+  // Nor beyond it: `address` names none past the limit.
+  assert_eq!(window_for(MAX_SUBADDRESS - 1), MAX_SUBADDRESS);
+  assert_eq!(window_for(u32::MAX), MAX_SUBADDRESS);
 }
 
 #[test]
@@ -655,6 +657,7 @@ fn built() -> crate::send::BuiltTx {
     change: 0,
     destinations: vec![],
     key_images: vec!["ee".repeat(32)],
+    inputs: vec![],
     tx_key: Zeroizing::new("00".repeat(32)),
   }
 }
@@ -676,7 +679,7 @@ async fn a_lost_broadcast_reply_is_unknown_and_the_send_is_kept() {
 }
 
 #[tokio::test]
-async fn a_refused_broadcast_is_a_rejection_and_nothing_is_kept() {
+async fn a_refused_broadcast_is_a_rejection_and_is_kept_out_of_sight() {
   let chain = Arc::new(Mutex::new(Chain {
     broadcast_refusal: Some(Some("double spend".to_owned())),
     ..Default::default()
@@ -690,7 +693,12 @@ async fn a_refused_broadcast_is_a_rejection_and_nothing_is_kept() {
 
   assert_eq!(outcome, Outcome::Refused("double spend".to_owned()));
   assert_eq!(chain.lock().unwrap().broadcasts, 1, "an answer: there is no trying again");
-  assert_eq!(cell.with(|w| Ok(w.data.sent.len())).unwrap(), 0);
+  let kept = |w: &mut Wallet| {
+    let sent = w.data.sent.values().next().unwrap();
+    let reserved = w.data.pending_key_images().len();
+    Ok((sent.refused, reserved, w.history(false)))
+  };
+  assert_eq!(cell.with(kept).unwrap(), (true, 0, serde_json::json!([])));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2029,7 +2037,7 @@ async fn work_begun_before_a_change_of_settings_can_no_longer_touch_the_wallet()
   assert_eq!(stopped.unwrap_err().kind, Superseded);
 }
 
-// ----- A send racing a lock or a close (L-02, L-03) -----
+// ----- A send racing a lock or a close -----
 
 /// A node-mode wallet with a file and a background copy, pointed at `port`.
 fn saving_wallet_with_copy(port: u16) -> (Wallet, PathBuf) {
@@ -2159,10 +2167,10 @@ async fn a_send_published_while_the_wallet_locks_stays_the_main_wallets() {
   assert_eq!(after_unlock, (expected, 1), "kept at unlock, and its input still reserved");
 }
 
-/// The same, with the node refusing the send: it is forgotten, though the
+/// The same, with the node refusing the send: its inputs are free, though the
 /// main wallet that recorded it is out of memory until the unlock.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_send_refused_while_the_wallet_locks_is_forgotten_at_unlock() {
+async fn a_send_refused_while_the_wallet_locks_is_refused_at_unlock_too() {
   let chain = Arc::new(Mutex::new(Chain {
     broadcast_refusal: Some(Some("double spend".to_owned())),
     ..Default::default()
@@ -2178,15 +2186,16 @@ async fn a_send_refused_while_the_wallet_locks_is_forgotten_at_unlock() {
   let hash = hex::encode(tx.hash);
 
   let outcome = cell.commit(&tx).await;
-  let in_background = cell.with(|w| Ok(w.data.sent.contains_key(&hash))).unwrap();
+  let state = |data: &WalletData| (data.sent[&hash].refused, data.pending_key_images().len());
+  let in_background = cell.with(|w| Ok(state(&w.data))).unwrap();
   cell.with(|w| w.stop_background_mode("test password")).unwrap();
-  let after_unlock = cell.with(|w| Ok(w.data.sent.contains_key(&hash))).unwrap();
-  let in_main_file = sent_in_file(&path, &hash);
+  let after_unlock = cell.with(|w| Ok(state(&w.data))).unwrap();
+  let (in_main_file, ..) = crate::files::open(&path, "test password", Mode::Node).unwrap();
   remove_with_copy(&path);
 
   assert_eq!(outcome, Outcome::Refused("double spend".to_owned()));
-  assert!(!in_background && !after_unlock);
-  assert_eq!(in_main_file, None, "and saved without it");
+  assert_eq!((in_background, after_unlock), ((true, 0), (true, 0)));
+  assert_eq!(state(&in_main_file), (true, 0), "and saved so");
 }
 
 /// A wallet already locked sends nothing, and says so.
@@ -2246,3 +2255,153 @@ async fn a_send_published_while_the_wallet_closes_is_saved_and_reported() {
 
 #[path = "send_again_tests.rs"]
 mod send_again;
+
+#[path = "unsettled_tests.rs"]
+mod unsettled;
+
+/// A build waits for the node for as long as that takes. It holds no spend key
+/// meanwhile, before a lock (background mode) and after it.
+#[tokio::test]
+async fn a_build_that_waits_for_the_node_holds_no_spend_key() {
+  use core::{
+    future::Future,
+    task::{Context, Poll},
+  };
+
+  let asked = Arc::new(Mutex::new(false));
+  let seen = Arc::clone(&asked);
+  let port = serve(Arc::new(move |route, body| {
+    let body = String::from_utf8_lossy(body).into_owned();
+    match route {
+      "json_rpc" if body.trim_start().starts_with('[') => json(serde_json::json!([])),
+      "json_rpc" if body.contains("get_fee_estimate") => json(serde_json::json!({
+      "jsonrpc": "2.0", "id": 0, "result": {
+        "status": "OK", "fees": [20000, 80000, 320000, 4000000], "fee": 20000,
+        "quantization_mask": 10000,
+      }})),
+      "json_rpc" => json(serde_json::json!({
+        "jsonrpc": "2.0", "id": 0,
+        "result": "48ca7cd3c8de5b6a4d53d2861fbdaedca141553559f9be9520068053cda8430b",
+      })),
+      // What a build asks once it has its inputs. No answer comes.
+      "get_height" => {
+        *seen.lock().unwrap() = true;
+        (crate::test_support::SILENT, vec![])
+      }
+      other => panic!("unexpected route {other}"),
+    }
+  }))
+  .await;
+  let path = temp_path("oxide-build-waits");
+  let keys = random_keys(Network::Testnet);
+  let spend = *keys.secret_spend_bytes().unwrap();
+  let to = random_keys(Network::Testnet).address(0, 0).unwrap().to_string();
+  let new = crate::wallet::NewWallet {
+    path: path.clone(),
+    password: Zeroizing::new("pw".to_owned()),
+    network: Network::Testnet,
+    mode: Mode::Node,
+    replace: false,
+  };
+  let mut w = Wallet::create(new, keys, SeedRecord::None, Some(1000)).unwrap();
+  w.setup_background_sync(2, "pw").unwrap();
+  let cell = WalletCell::new(Ok(w));
+  cell.init(&format!("http://127.0.0.1:{port}"), "", false).unwrap();
+
+  let mut build = Box::pin(cell.build(vec![(to, 1)], false, 0));
+  let holds = |build: &_| {
+    // SAFETY: the bytes of a live value, only read, and only compared.
+    let bytes =
+      unsafe { core::slice::from_raw_parts((build as *const _) as *const u8, size_of_val(build)) };
+    bytes.windows(32).any(|w| *w == spend)
+  };
+  let mut waited = 0;
+  while !*asked.lock().unwrap() {
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    if let Poll::Ready(r) = build.as_mut().poll(&mut cx) {
+      panic!("ended early: {:?}", r.map(|_| ()).map_err(|e| e.message));
+    }
+    assert!(!holds(&*build));
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    waited += 1;
+    assert!(waited < 2000, "never got to the height request");
+  }
+  assert!(!holds(&*build), "waiting for the node");
+
+  cell.with(Wallet::start_background_mode).unwrap();
+  assert!(!cell.with(|w| Ok(w.keys.has_spend())).unwrap());
+  assert!(!holds(&*build), "after the lock");
+  // What the app does first as it locks: the build ends at once.
+  cell.pause_refresh();
+  let ended = tokio::time::timeout(std::time::Duration::from_secs(1), build.as_mut()).await;
+  assert!(matches!(ended, Ok(Err(_))));
+  drop(build);
+  cell.close();
+  crate::test_support::remove_wallet(&path);
+}
+
+/// A sync waits for the one under way before it begins. A pause meanwhile ends
+/// both: the second would otherwise go on to ask the server.
+#[tokio::test]
+async fn a_pause_ends_a_sync_that_waits_for_another() {
+  let port = serve(Arc::new(|_, _| (crate::test_support::SILENT, vec![]))).await;
+  let path = temp_path("oxide-queued-sync");
+  let new = crate::test_support::new_wallet(&path, "pw", Network::Testnet, Mode::Lws);
+  let w = Wallet::create(new, random_keys(Network::Testnet), SeedRecord::None, Some(1000)).unwrap();
+  let cell = WalletCell::new(Ok(w));
+  cell.init(&format!("http://127.0.0.1:{port}"), "", true).unwrap();
+  let sync = |cell: Arc<WalletCell>| tokio::spawn(async move { cell.sync_once().await.is_err() });
+  let first = sync(cell.clone());
+  tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+  let second = sync(cell.clone());
+  tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+  cell.pause_refresh();
+  for sync in [first, second] {
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), sync).await;
+    assert!(ended.expect("still asking the server").unwrap());
+  }
+  cell.close();
+  crate::test_support::remove_wallet(&path);
+}
+
+/// The password is right and the disk takes no save. The app is told that it
+/// failed and goes on as view-only, so there is no spend key, and what the next
+/// unlock has to carry over is still there.
+#[cfg(unix)]
+#[test]
+fn an_unlock_that_cannot_save_holds_no_spend_key() {
+  use std::{fs, os::unix::fs::PermissionsExt};
+
+  let path = temp_path("oxide-unlock-full-disk");
+  let new = crate::test_support::new_wallet(&path, "pw", Network::Testnet, Mode::Node);
+  let mut w =
+    Wallet::create(new, random_keys(Network::Testnet), SeedRecord::None, Some(1000)).unwrap();
+  w.setup_background_sync(2, "pw").unwrap();
+  let image = "11".repeat(32);
+  w.start_background_mode().unwrap();
+  w.data.synced_height += 10;
+  let height = w.data.synced_height;
+  w.keep_ring_for_main(&image, vec![1, 2, 3]);
+
+  let dir = path.with_extension("mox");
+  let allow = |files: u32, folder: u32| {
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    for file in fs::read_dir(&dir).unwrap() {
+      fs::set_permissions(file.unwrap().path(), fs::Permissions::from_mode(files)).unwrap();
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(folder)).unwrap();
+  };
+  allow(0o400, 0o555);
+  assert!(w.stop_background_mode("pw").is_err());
+  allow(0o600, 0o755);
+  assert!(!w.keys.has_spend());
+  assert_eq!(w.data.synced_height, height);
+
+  w.stop_background_mode("pw").unwrap();
+  assert!(w.keys.has_spend());
+  assert_eq!(w.data.synced_height, height);
+  assert_eq!(w.data.rings[&image], [1, 2, 3]);
+  drop(w);
+  crate::test_support::remove_wallet(&path);
+}

@@ -444,8 +444,8 @@ enum AppLockUnlock {
   /// next.
   needsKey,
 
-  /// The owner turned the device's prompt down. Stay quiet: the unlock button
-  /// asks again.
+  /// The owner turned the device's prompt down, or a lock came before the wallet
+  /// was open. Stay quiet: the unlock button asks again.
   declined,
 
   /// The device could not confirm its owner (a lockout): offer the recovery
@@ -484,8 +484,12 @@ Future<AppLockUnlock> unlockAppLockWithDevice(
   await _awaitLocks();
   // With security keys on and the wallet closed, a key comes next.
   if (!manager.hasPassword && await manager.isPasswordGuarded()) return AppLockUnlock.needsKey;
+  final locks = manager.lockCount;
   try {
     if (!await _reopenAfterAppLock(manager)) {
+      // Locked again before it was open (the user left at once): nothing is
+      // wrong with the wallet, and the button asks again.
+      if (manager.lockCount != locks) return AppLockUnlock.declined;
       unawaited(log(LogLevel.error, 'App Lock passed but the wallet cannot be opened'));
       return AppLockUnlock.cannotOpen;
     }
@@ -494,6 +498,8 @@ Future<AppLockUnlock> unlockAppLockWithDevice(
     unawaited(log(LogLevel.error, 'App Lock passed but the keystore failed: ${e.runtimeType}'));
     return AppLockUnlock.failed;
   }
+  // The same, a moment later: this unlock is over.
+  if (manager.lockCount != locks) return AppLockUnlock.declined;
   AppSession.markUnlocked();
   return AppLockUnlock.unlocked;
 }
@@ -508,6 +514,7 @@ Future<AppLockUnlock> unlockAppLockWithPassword(BuildContext context, String pas
   // A lock still closing the wallets finishes first, so it cannot drop the
   // password this unlock is about to set.
   await _awaitLocks();
+  final locks = manager.lockCount;
   final bool stayedOpen;
   try {
     stayedOpen = manager.hasPassword;
@@ -524,6 +531,8 @@ Future<AppLockUnlock> unlockAppLockWithPassword(BuildContext context, String pas
     unawaited(log(LogLevel.error, 'Unlocking with the typed password failed: ${e.runtimeType}'));
     return AppLockUnlock.failed;
   }
+  // Locked again meanwhile: this unlock is over, and the button asks again.
+  if (manager.lockCount != locks) return AppLockUnlock.declined;
   if (!stayedOpen) {
     // With security keys on, the password was right and a key comes next.
     if (!manager.hasPassword) return AppLockUnlock.needsKey;
@@ -543,6 +552,7 @@ Future<AppLockUnlock> unlockAppLockWithPassword(BuildContext context, String pas
       unawaited(manager.unlockSpend());
     }
   }
+  if (manager.lockCount != locks) return AppLockUnlock.declined;
   AppSession.markUnlocked();
   return AppLockUnlock.unlocked;
 }

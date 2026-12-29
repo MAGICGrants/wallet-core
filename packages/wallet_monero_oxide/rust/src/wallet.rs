@@ -32,7 +32,7 @@ use monero_wallet::{
 use crate::{
   background,
   error::{Error, ErrorKind, Result},
-  file::{Key, Lock},
+  file::{hash, Key, Lock},
   files::{self, Files, Note, Save},
   http::Http,
   keys::{network_from, network_to, AccountKeys},
@@ -40,7 +40,7 @@ use crate::{
   seed,
   node::{self, Daemon},
   send::{self, BuildInput, BuiltTx, Source},
-  state::{Mode, SeedRecord, SentTx, WalletData, MAX_SUBADDRESS},
+  state::{Mode, OwnedOutput, SeedRecord, SentTx, WalletData, MAX_SUBADDRESS},
 };
 
 #[derive(Clone)]
@@ -143,8 +143,10 @@ pub struct ForMain {
   /// Rings a build asked the node for (they name the real input, so the
   /// background copy holds none).
   rings: Vec<(String, Vec<u64>)>,
-  /// Sends recorded before they were published, then refused or never sent.
+  /// Sends recorded before they were published, then never sent.
   unsent: Vec<String>,
+  /// Sends a server refused, and when.
+  refused: Vec<(String, u64)>,
   /// Sends a server took, and when.
   taken: Vec<(String, u64)>,
 }
@@ -212,17 +214,26 @@ impl Wallet {
     }
   }
 
-  /// The address at `(account, index)`. Handing out an account-0 subaddress
-  /// widens the scan to cover it, up to [`MAX_SUBADDRESS`].
+  /// The address at `(account, index)`, to be paid to. An account-0 subaddress
+  /// widens the scan to cover it, used before or not, up to [`MAX_SUBADDRESS`].
   pub fn address(&mut self, account: u32, index: u32) -> Result<String> {
     if account == 0 && index > MAX_SUBADDRESS {
       return Err(Error::msg(format!("subaddress index above {MAX_SUBADDRESS}")));
     }
     let address = self.keys.address(account, index)?.to_string();
-    if account == 0 && index > self.data.max_subaddress {
-      self.data.max_subaddress = index;
+    if account == 0 {
+      self.data.max_subaddress = self.data.max_subaddress.max(index);
     }
     Ok(address)
+  }
+
+  /// The address at `(account, index)` that a listed payment came to. That does
+  /// not widen the scan, unless a scan would have found the payment.
+  pub fn paid_address(&mut self, account: u32, index: u32) -> Result<String> {
+    if account == 0 && index <= node::window_for(self.data.max_subaddress) {
+      return self.address(account, index);
+    }
+    Ok(self.keys.address(account, index)?.to_string())
   }
 
   /// The wallet's scanner, to scan with outside the lock: the one kept from
@@ -392,7 +403,8 @@ impl Wallet {
   /// `stopBackgroundSync`: open the main wallet's files again with `password`,
   /// and merge what was scanned meanwhile. A copy that cannot be merged is
   /// left out, as on open: the main wallet scans those blocks itself. A wrong
-  /// password or an unreadable main file keeps the wallet in background mode.
+  /// password, an unreadable main file, or a disk that takes no save keeps the
+  /// wallet in background mode, without the spend key.
   pub fn stop_background_mode(&mut self, password: &str) -> Result<()> {
     if !self.background_mode {
       return Ok(());
@@ -400,22 +412,45 @@ impl Wallet {
     let (mut main, files, _) = files::open(&self.path, password, Mode::Node)?;
     let keys = Self::keys_of(&main)?;
     let _ = background::merge(&mut main, &self.data, &keys);
-    let held = core::mem::take(&mut self.for_main);
-    main.rings.extend(held.rings);
+    let held = &self.for_main;
+    main.rings.extend(held.rings.iter().cloned());
     for hash in &held.unsent {
       main.sent.remove(hash);
     }
-    for (hash, at) in held.taken {
-      if let Some(sent) = main.sent.get_mut(&hash) {
-        sent.taken_at = Some(at);
+    for (hash, at) in &held.refused {
+      if !main.refuse(hash, *at) {
+        // Found meanwhile, and the user was told that it was refused.
+        main.sent.entry(hash.clone()).and_modify(|sent| sent.untold = true);
       }
     }
-    self.data = main;
-    self.keys = keys;
+    for (hash, at) in &held.taken {
+      if let Some(sent) = main.sent.get_mut(hash) {
+        sent.taken_at = Some(*at);
+      }
+    }
+    let copy = core::mem::replace(&mut self.data, main);
+    let view_only = core::mem::replace(&mut self.keys, keys);
     self.files = Some(files);
-    self.copy_key = None;
+    let copy_key = self.copy_key.take();
     self.background_mode = false;
-    self.store()
+    if let Err(e) = self.store() {
+      // The app takes a failure for "still in background mode", with no key to
+      // take away at the next lock. So that is what it is.
+      self.data = copy;
+      self.keys = view_only;
+      self.files = None;
+      self.copy_key = copy_key;
+      self.background_mode = true;
+      return Err(e);
+    }
+    self.for_main = ForMain::default();
+    Ok(())
+  }
+
+  /// As a build does that had a ring chosen once background mode began.
+  #[cfg(test)]
+  pub(crate) fn keep_ring_for_main(&mut self, image: &str, ring: Vec<u64>) {
+    self.for_main.rings.push((image.to_owned(), ring));
   }
 
   /// The app or the user is content with what was taken over from an earlier
@@ -467,6 +502,33 @@ impl Wallet {
   /// ([`Self::build_input`]).
   pub fn unlocked_balance(&self) -> u64 {
     self.data.unlocked_balance(self.chain_height())
+  }
+
+  /// The server in use, as a send it is handed to remembers it: a hash of its
+  /// address and kind. `None` before one is set.
+  fn server(&self) -> Option<[u8; 32]> {
+    let (address, _, light) = self.endpoint.as_ref()?;
+    let address = address.trim_end_matches('/').to_ascii_lowercase();
+    Some(hash(format!("{} {address}", if *light { "lws" } else { "node" }).as_bytes()))
+  }
+
+  /// Settle the wallet's sends after what the server in use has just answered
+  /// ([`WalletData::settle_sent`]).
+  pub fn settle_sent(&mut self, chain_height: u64, pool: Option<&BTreeSet<String>>) {
+    let now = crate::state::now();
+    let server = self.server();
+    if let Some(server) = &server {
+      self.data.give_up_on_unknown_inputs(server, now, chain_height);
+    }
+    self.data.settle_sent(now, chain_height, pool);
+    self.data.let_go_of_inputs(server.as_ref(), chain_height);
+  }
+
+  /// The user was told of the refused sends that went out after all: others are
+  /// built again.
+  pub fn told_of_refused(&mut self) -> Result<()> {
+    self.data.sent.values_mut().for_each(|sent| sent.untold = false);
+    self.store()
   }
 
   /// The keys a stored wallet holds: both secrets, or for the background
@@ -664,6 +726,9 @@ impl Wallet {
     sweep: bool,
     fee_rate: FeeRate,
   ) -> Result<BuildInput> {
+    if !self.keys.has_spend() {
+      return Err(Error::msg("wallet has no spend key"));
+    }
     let network = self.keys.network();
     let destinations = destinations
       .iter()
@@ -677,14 +742,16 @@ impl Wallet {
     // the wallet knows nothing of the outputs above its tip, and could neither
     // pick their decoys nor accept their spend.
     let candidates: Vec<_> = self.data.unlocked(self.daemon_height).into_iter().cloned().collect();
+    let unsettled = self.data.unsettled(crate::state::now(), self.daemon_height);
     let rings = candidates
       .iter()
+      .chain(unsettled.iter().flatten())
       .filter_map(|o| self.data.rings.get(&o.key_image).map(|r| (o.key_image.clone(), r.clone())))
       .collect();
     Ok(BuildInput {
       change: Change::new(self.keys.view_pair()?, None).map_err(|e| Error::msg(e.to_string()))?,
-      spend: self.keys.spend_scalar()?,
       candidates,
+      unsettled,
       destinations,
       sweep,
       fee_rate,
@@ -705,10 +772,11 @@ impl Wallet {
       let sent = self.data.sent.get(&tx.hash);
       let outgoing = tx.spent > 0;
       let (amount, destinations) = if outgoing {
-        match sent {
-          Some(s) => (s.amount, s.destinations.clone()),
-          None => (tx.spent.saturating_sub(tx.received).saturating_sub(tx.fee), vec![]),
-        }
+        // What the chain shows, where no record says: a send this wallet did
+        // not make can still have one, with its key or no more than its inputs.
+        let left = || tx.spent.saturating_sub(tx.received).saturating_sub(tx.fee);
+        let to = sent.map(|s| s.destinations.clone()).unwrap_or_default();
+        (sent.and_then(SentTx::paid).unwrap_or_else(left), to)
       } else {
         (tx.received, vec![])
       };
@@ -740,21 +808,25 @@ impl Wallet {
       }
     }
     // Sent, not yet seen by the chain (or the server). A failed one paid no
-    // fee.
-    // One seen mined before is shown once the scan gets there.
-    let unlisted = |s: &&SentTx| s.mined_at.is_none() && !self.data.txs.contains_key(&s.hash);
+    // fee, and a refused one is not shown.
+    // One seen mined before is shown once the scan gets there: as the scan lists
+    // it, or as it was seen then by a server that cannot tell that it is ours.
+    let waiting = |s: &SentTx| s.mined_at.is_none() && !self.data.txs.contains_key(&s.hash);
+    let unlisted =
+      |s: &&SentTx| waiting(s) && !s.refused || self.data.mined_unlisted(s) && s.paid().is_some();
     for sent in self.data.sent.values().filter(unlisted) {
+      let height = sent.mined_at.unwrap_or(0);
       out.push(json!({
         "direction": 1,
         "hash": sent.hash,
         "amount": sent.amount.to_string(),
         "fee": if sent.failed { "0".to_owned() } else { sent.fee.to_string() },
         "timestamp": sent.sent_at,
-        "blockHeight": 0,
-        "confirmations": 0,
+        "blockHeight": height,
+        "confirmations": if height > 0 { chain_height.saturating_sub(height) } else { 0 },
         "subaddrAccount": 0,
         "subaddrIndex": "0",
-        "isPending": !sent.failed,
+        "isPending": !sent.failed && height == 0,
         "isFailed": sent.failed,
         "isUnanswered": sent.unanswered(),
         "paymentId": "",
@@ -783,7 +855,7 @@ impl Wallet {
     }
     for sent in self.data.sent.values() {
       (&sent.hash, sent.amount, sent.fee, sent.sent_at, sent.failed).hash(hasher);
-      sent.unanswered().hash(hasher);
+      (sent.unanswered(), sent.refused, sent.mined_at).hash(hasher);
     }
   }
 
@@ -802,6 +874,8 @@ impl Wallet {
         key_images: built.key_images.clone(),
         sent_height: self.daemon_height,
         signed: built.tx.serialize(),
+        inputs: built.inputs.clone(),
+        server: self.server(),
         ..Default::default()
       },
     );
@@ -1098,8 +1172,9 @@ impl WalletCell {
   }
 
   pub async fn sync_once(&self) -> Result<()> {
-    let _one = self.sync_lock.lock().await;
+    // Begun before it waits for its turn, so that a pause ends this one too.
     let session = self.session()?;
+    let _one = session.run(async { Ok(self.sync_lock.lock().await) }).await?;
     session.with(|w| {
       w.paused = false;
       Ok(())
@@ -1217,6 +1292,10 @@ impl WalletCell {
     send::estimate(&input)
   }
 
+  /// A payment, built and signed. Not while a send that the user knows as refused
+  /// has gone out after all ([`SentTx::untold`]), which is an error of its own
+  /// kind until they are told ([`Wallet::told_of_refused`]): the next payment is
+  /// then most likely the same one again, and spends other outputs.
   pub async fn build(
     &self,
     destinations: Vec<(String, u64)>,
@@ -1230,14 +1309,21 @@ impl WalletCell {
     let built = session
       .run(async {
         let rate = self.fee_rate_in(&session, priority).await?;
-        let input = session.with(|w| w.build_input(&destinations, sweep, rate))?;
+        let input = session.with(|w| {
+          if w.data.sent.values().any(|sent| sent.untold) {
+            let what = "a payment that the server had refused went out after all";
+            return Err(Error::new(ErrorKind::RefusedWentOut, what));
+          }
+          w.build_input(&destinations, sweep, rate)
+        })?;
+        let key = || session.with(|w| w.keys.spend_scalar());
         match self.connection(&session).await? {
           Connection::Node(daemon) => {
             let tip = daemon.latest_block_number().await?;
-            send::build(input, Source::Node(&daemon), tip, &mut new_rings).await
+            send::build(input, key, Source::Node(&daemon), tip, &mut new_rings).await
           }
           Connection::Lws(client) => {
-            send::build(input, Source::Lws(&client), 0, &mut new_rings).await
+            send::build(input, key, Source::Lws(&client), 0, &mut new_rings).await
           }
         }
       })
@@ -1276,17 +1362,30 @@ impl WalletCell {
   /// Saved first, it is in the main file whatever happens next, and the copy
   /// gets only what it gets of every send (no key, no recipient).
   ///
-  /// How it ended is an [`Outcome`], after [`SEND_ATTEMPTS`]. A refused or never-sent one is forgotten
-  /// again. If the wallet is locked by then, it is forgotten at unlock; if it
-  /// is closed, the main file keeps it as unanswered, and `settle_sent` gives
-  /// it up and frees its inputs, as it does for any send the chain never
-  /// shows. An unknown one stays recorded, so its key survives, its inputs are
-  /// not spent twice, and it can be sent again ([`Self::resend`]).
+  /// How it ended is an [`Outcome`], after [`SEND_ATTEMPTS`]. One that never
+  /// went out is forgotten again. A refused one is kept out of sight, with its
+  /// inputs free: a server's refusal is its word, and no proof that the payment
+  /// is not in the network, so the next send has to spend one of them
+  /// ([`WalletData::unsettled`]). If the wallet is locked by then, the main
+  /// wallet hears of either at unlock; if it is closed, the main file keeps the
+  /// send as unanswered, and `settle_sent` gives it up and frees its inputs, as
+  /// it does for any send the chain never shows. An unknown one stays recorded,
+  /// so its key survives, its inputs are not spent twice, and it can be sent
+  /// again ([`Self::resend`]).
+  ///
+  /// The same transaction can be committed again after it failed. If it was
+  /// refused then, that still stands, and this attempt ends as it ends.
+  /// Otherwise it may have gone out before, as in [`Self::resend`].
   pub async fn commit(&self, built: &BuiltTx) -> Outcome {
     let hash = hex::encode(built.hash);
+    let before = self.with(|w| Ok(w.data.sent.get(&hash).map(|sent| sent.refused)));
+    let (refused, went_out) = match before {
+      Ok(Some(refused)) => (refused, !refused),
+      Ok(None) | Err(_) => (false, false),
+    };
     let mut recorded = false;
     let outcome = self
-      .publish(&built.tx, false, || {
+      .publish(&built.tx, went_out, || {
         if recorded {
           return Ok(());
         }
@@ -1294,9 +1393,27 @@ impl WalletCell {
           if w.background_mode || !w.keys.has_spend() {
             return Err(Error::msg("the wallet is locked"));
           }
-          w.record_sent(built);
+          let before = w.data.sent.get(&hash).cloned();
+          if before.as_ref().is_none_or(|sent| sent.failed) {
+            // One that was built before an earlier send failed knows nothing of
+            // it, and could be mined beside it.
+            let unsettled = w.data.unsettled(crate::state::now(), w.daemon_height);
+            let spent = |inputs: &Vec<OwnedOutput>| {
+              inputs.iter().any(|input| built.key_images.contains(&input.key_image))
+            };
+            if !unsettled.iter().all(spent) {
+              return Err(Error::msg("an earlier send failed since this one was built"));
+            }
+            w.record_sent(built);
+          } else if let Some(sent) = w.data.sent.get_mut(&hash) {
+            // How this ends is told in place of the refusal.
+            sent.untold = false;
+          }
           if let Err(e) = w.store() {
-            w.data.sent.remove(&hash);
+            match before {
+              Some(sent) => w.data.sent.insert(hash.clone(), sent),
+              None => w.data.sent.remove(&hash),
+            };
             return Err(Error::msg(format!("the send could not be saved first: {}", e.message)));
           }
           Ok(())
@@ -1305,9 +1422,17 @@ impl WalletCell {
         Ok(())
       })
       .await;
+    let standing = match outcome {
+      Outcome::Refused(_) => recorded,
+      Outcome::NotSent(_) => recorded && refused,
+      Outcome::Taken | Outcome::Unknown => false,
+    };
+    // Found by a sync before the answer came: the server has it, whatever that
+    // answer says.
+    let outcome = if standing && !self.note_refused(&hash) { Outcome::Taken } else { outcome };
     match outcome {
       Outcome::Taken => self.note_taken(&hash),
-      Outcome::Refused(_) | Outcome::NotSent(_) if recorded => self.forget_unsent(&hash),
+      Outcome::NotSent(_) if recorded && !refused => self.forget_unsent(&hash),
       Outcome::Refused(_) | Outcome::NotSent(_) | Outcome::Unknown => {}
     }
     outcome
@@ -1397,7 +1522,7 @@ impl WalletCell {
       last = match self.connection_to_send().await {
         Ok(conn) => {
           if let Err(e) = before_it_goes() {
-            return Outcome::NotSent(e.message);
+            return if went_out { Outcome::Unknown } else { Outcome::NotSent(e.message) };
           }
           // A server that holds the connection open and says nothing.
           let answer = tokio::time::timeout(SEND_TIMEOUT, submit(conn, tx, went_out));
@@ -1451,8 +1576,27 @@ impl WalletCell {
     });
   }
 
-  /// Forget the record of a send that was refused or never went out
-  /// ([`Self::commit`]).
+  /// A server refused the send `hash` ([`Self::commit`]). False if the wallet
+  /// knows better ([`WalletData::refuse`]).
+  fn note_refused(&self, hash: &str) -> bool {
+    let at = crate::state::now();
+    let noted = self.with(|w| {
+      if !w.data.refuse(hash, at) {
+        return Ok(false);
+      }
+      if w.background_mode {
+        // The main wallet's own record hears of it when it is back in memory.
+        w.for_main.refused.push((hash.to_owned(), at));
+      } else {
+        // Until it is saved, the file has it as unanswered.
+        let _ = w.store();
+      }
+      Ok(true)
+    });
+    noted.unwrap_or(true)
+  }
+
+  /// Forget the record of a send that never went out ([`Self::commit`]).
   fn forget_unsent(&self, hash: &str) {
     let _ = self.with(|w| {
       w.data.sent.remove(hash);
@@ -1482,8 +1626,8 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60
 pub enum Outcome {
   /// The server has it, by its word.
   Taken,
-  /// The server refused the only attempt, and says why: it is not in the
-  /// network.
+  /// The server refused the only attempt, and says why. The next send spends one
+  /// of its inputs, so paying again pays once, whatever the server did with it.
   Refused(String),
   /// Nothing went out: there was no connection, or the wallet was locked or
   /// closed, or could not be saved.

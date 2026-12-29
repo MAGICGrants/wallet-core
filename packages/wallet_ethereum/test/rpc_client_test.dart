@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_ethereum/wallet_ethereum.dart';
+import 'package:wallet_infra/wallet_infra.dart' show RequestNotSentException;
 
 /// [EthereumRpcClient] against a loopback JSON-RPC node: what goes over the
 /// wire, on how many connections.
@@ -101,6 +103,53 @@ void main() {
     expect(node.connections, hasLength(1), reason: 'kept alive');
   });
 
+  test('after a disconnect nothing is sent, until it is configured again', () async {
+    final c = client();
+    await c.blockNumber();
+    final asked = node.bodies.length;
+
+    c.disconnect();
+    expect(c.isConfigured, isFalse);
+    for (final request in [
+      c.chainId,
+      c.blockNumber,
+      () => c.accountAt('0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266', 16),
+      () => c.sendRawTransaction('0x02'),
+    ]) {
+      await expectLater(() async => request(), throwsA(isA<RequestNotSentException>()));
+    }
+    expect(node.bodies, hasLength(asked));
+
+    c.configure(url: node.url);
+    await c.blockNumber();
+    expect(node.bodies, hasLength(asked + 1));
+  });
+
+  test('a disconnect ends the reads under way, and not a broadcast', () async {
+    final asked = <String>[];
+    final answer = Completer<void>();
+    final silent = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => silent.close(force: true));
+    silent.listen((request) async {
+      final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
+      asked.add(body['method'] as String);
+      await answer.future;
+      request.response.write(jsonEncode({'jsonrpc': '2.0', 'id': body['id'], 'result': '0xaa'}));
+      await request.response.close();
+    });
+    final c = EthereumRpcClient()..configure(url: 'http://127.0.0.1:${silent.port}');
+    final read = expectLater(c.blockNumber(), throwsA(anything));
+    final broadcast = c.sendRawTransaction('0x02');
+    while (asked.length < 2) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+
+    c.disconnect();
+    await read.timeout(const Duration(seconds: 1));
+    answer.complete();
+    expect(await broadcast, '0xaa');
+  });
+
   test('a node that takes no batches is asked one call at a time', () async {
     node.batches = false;
     final account = await client().accountAt('0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266', 16);
@@ -172,5 +221,166 @@ void main() {
       state.logsError,
       isA<EthereumRpcException>().having((e) => e.fromNode, 'fromNode', true),
     );
+  });
+
+  group('a quantity', () {
+    test('is 0x and hex digits', () {
+      expect(parseHexQuantity('0xFf'), BigInt.from(255));
+      expect(parseHexQuantity('0x0'), BigInt.zero);
+      expect(parseHexQuantity('0x'), BigInt.zero);
+    });
+
+    for (final bad in [
+      '0x-1',
+      '-0x1',
+      '-1',
+      '+1',
+      '0x+1',
+      '0x 1',
+      ' 0x1',
+      '0x1\n',
+      '1e3',
+      'ff',
+      '',
+    ]) {
+      test('is not ${jsonEncode(bad)}', () {
+        expect(() => parseHexQuantity(bad), throwsA(isA<EthereumRpcException>()));
+      });
+    }
+
+    test(
+      'that is none stops a base fee and a balance, and tip and gas have their own way',
+      () async {
+        node.methods.addAll({
+          'eth_getBlockByNumber': (_) => {'baseFeePerGas': '0x-746a528800'},
+          'eth_getBalance': (_) => '0x-1',
+          'eth_maxPriorityFeePerGas': (_) => '0x-3b9aca00',
+          'eth_estimateGas': (_) => '0x-5208',
+        });
+        final c = client();
+        const address = '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266';
+        await expectLater(c.baseFeePerGas(), throwsA(isA<EthereumRpcException>()));
+        await expectLater(c.getBalance(address), throwsA(isA<EthereumRpcException>()));
+        expect(await c.maxPriorityFeePerGas(), BigInt.from(1000000000), reason: 'the usual 1 gwei');
+        await expectLater(
+          c.estimateGas(from: address, to: address, value: BigInt.one),
+          throwsA(isA<EthereumRpcException>()),
+          reason: 'the wallet falls back to its own limit',
+        );
+      },
+    );
+  });
+
+  group('a broadcast', () {
+    /// What a broadcast on [server]'s port ends in, or through a proxy.
+    Future<Object?> broadcastTo(int port, {Duration? timeout, int? proxy}) async {
+      final c = EthereumRpcClient()..configure(url: 'http://127.0.0.1:$port', socksPort: proxy);
+      try {
+        await c.call('eth_sendRawTransaction', ['0x02'], fresh: true, timeout: timeout);
+        return null;
+      } catch (e) {
+        return e;
+      }
+    }
+
+    /// A server that reads a whole request and then does [then], and no more.
+    Future<(int, List<String>)> server(void Function(Socket) then) async {
+      final requests = <String>[];
+      final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(s.close);
+      s.listen((socket) {
+        var text = '';
+        socket.listen((bytes) {
+          text += latin1.decode(bytes);
+          if (!text.endsWith('0\r\n\r\n')) return; // the last chunk
+          requests.add(text);
+          text = '';
+          then(socket);
+        }, onError: (Object _) {});
+        socket.done.catchError((Object _) {});
+      });
+      return (s.port, requests);
+    }
+
+    test('that no server took the connection for was not sent', () async {
+      final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = s.port;
+      await s.close();
+      expect(await broadcastTo(port), isA<RequestNotSentException>());
+    });
+
+    /// A proxy that answers the greeting, and the wish to connect with [reply]:
+    /// 0 opens the tunnel, and what comes through it ends the connection.
+    Future<int> proxy(int reply) async {
+      final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(s.close);
+      s.listen((socket) {
+        var step = 0;
+        socket.listen((_) {
+          step++;
+          if (step == 1) socket.add([5, 0]);
+          if (step == 2) socket.add([5, reply, 0, 1, 0, 0, 0, 0, 0, 0]);
+          if (step == 3) socket.destroy();
+        }, onError: (Object _) {});
+        socket.done.catchError((Object _) {});
+      });
+      return s.port;
+    }
+
+    test('through a proxy that is not there, or that opens no way, was not sent', () async {
+      final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final nobody = s.port;
+      await s.close();
+      expect(await broadcastTo(9, proxy: nobody), isA<RequestNotSentException>());
+      expect(await broadcastTo(9, proxy: await proxy(4)), isA<RequestNotSentException>());
+    });
+
+    test('through a proxy that dies after the way was open may have been sent', () async {
+      final error = await broadcastTo(9, proxy: await proxy(0));
+      expect(error, isNotNull);
+      expect(error, isNot(isA<RequestNotSentException>()));
+    });
+
+    for (final (name, then) in <(String, void Function(Socket))>[
+      ('closed', (s) => s.close()),
+      ('cut', (s) => s.destroy()),
+      ('left without an answer', (_) {}),
+    ]) {
+      test('$name after the server read it may have been sent', () async {
+        final (port, requests) = await server(then);
+        final error = await broadcastTo(port, timeout: const Duration(milliseconds: 300));
+        expect(requests.single, contains('eth_sendRawTransaction'));
+        expect(error, isNotNull);
+        expect(error, isNot(isA<RequestNotSentException>()));
+      });
+    }
+
+    test('goes out once, on a connection of its own, though the kept one is dead', () async {
+      // A server that closes each connection after its answer without saying so,
+      // as one does that has restarted or grown tired of an idle client.
+      final (port, requests) = await server((s) {
+        const body = '{"jsonrpc":"2.0","id":0,"result":"0x10"}';
+        s.write(
+          'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n'
+          'Content-Length: ${body.length}\r\n\r\n$body',
+        );
+        unawaited(s.close());
+      });
+      final c = EthereumRpcClient()..configure(url: 'http://127.0.0.1:$port');
+      expect(await c.blockNumber(), 16);
+      expect(await c.sendRawTransaction('0x02'), '0x10');
+      expect([for (final r in requests) r.contains('eth_sendRawTransaction')], [false, true]);
+    });
+  });
+
+  test('whether the node has a transaction', () async {
+    final hash = '0x${'ab' * 32}';
+    Object? answer;
+    node.methods['eth_getTransactionByHash'] = (_) => answer;
+    expect(await client().hasTransaction(hash), isFalse);
+    answer = {'hash': hash.toUpperCase().replaceFirst('0X', '0x'), 'blockNumber': null};
+    expect(await client().hasTransaction(hash), isTrue);
+    answer = {'hash': '0x${'cd' * 32}'};
+    expect(await client().hasTransaction(hash), isFalse, reason: 'another one');
   });
 }

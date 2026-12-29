@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -19,6 +20,7 @@ import 'ethereum_pending_tx.dart';
 import 'ethereum_rpc_api.dart';
 import 'ethereum_rpc_client.dart';
 import 'offline_signing_client.dart';
+import 'own_sends.dart';
 
 part 'erc20_chain_wallet.dart';
 
@@ -79,13 +81,30 @@ class EthereumChainWallet extends CryptoWallet {
 
   /// Shared fee inputs (same across priorities), cached per destination with a
   /// short TTL so the 3-priority preview hits the RPC once, not 3×. Invalidated
-  /// after a broadcast (nonce changes).
+  /// after a broadcast (nonce changes). The nonce is the node's count; what a
+  /// send signs at is [_resolveSlot]'s.
   ({BigInt baseFee, BigInt tipBase, int nonce, BigInt gasLimit, String to, int atMs})? _feeInputs;
 
   /// Locally-tracked transactions keyed by hash. Outgoing txs are recorded at
   /// broadcast (no indexer needed); an optional explorer adds incoming ones
   /// later. Confirmations come from polling receipts in [refresh].
   final Map<String, _EthTxRecord> _txRecords = {};
+
+  /// Set once the last record has been taken out, so that it goes from the cache
+  /// too. Records that are empty for want of being read never overwrite it.
+  bool _recordsEmptied = false;
+
+  /// The account's sends, the tokens' included: what the next one must exclude.
+  OwnSends get _ownSends => OwnSends(_ownSendsKey, _address!);
+
+  /// In the namespace the coin and its tokens share, as their connection is.
+  String get _ownSendsKey => connPrefKey('ownSends');
+
+  /// The first nonce the chain has not passed, as last read.
+  int _minedNonce = 0;
+
+  /// The server in use, as [OwnSend.server] names it.
+  String get _serverTag => OwnSends.tagOf(_rpc.url ?? '');
 
   int get chainId => _chainId;
 
@@ -252,8 +271,10 @@ class EthereumChainWallet extends CryptoWallet {
   }
 
   Future<void> _persistTo(String password) async {
+    // Taken before the first wait: a lock may drop the keys during one, and a
+    // file written without them opens no more.
+    if (_mnemonic == null) throw StateError('Wallet is not loaded.');
     _lastPassword = password;
-    final file = await _walletFile();
     // Holds the mnemonic: encrypted from bytes, with no string of the whole
     // file ([WalletFileCrypto.encryptJsonToBase64]).
     final json = {
@@ -261,7 +282,8 @@ class EthereumChainWallet extends CryptoWallet {
       'address': _address,
       'restore_date_iso': _restoreDate?.toIso8601String(),
     };
-    await writeStringAtomic(file, await WalletFileCrypto.encryptJsonToBase64(json, password));
+    final sealed = await WalletFileCrypto.encryptJsonToBase64(json, password);
+    await writeStringAtomic(await _walletFile(), sealed);
   }
 
   /// This wallet's file holds a mnemonic, an address and a restore date, and
@@ -335,20 +357,56 @@ class EthereumChainWallet extends CryptoWallet {
   /// leave memory. [store] then writes nothing, and a send fails as "not
   /// loaded".
   @override
-  Future<bool> enterViewOnlyMode() => runWithSyncSuspended(() async {
+  Future<bool> enterViewOnlyMode() async {
     if (_mnemonic == null || _address == null) return false;
+    // A refresh under way uses none of them, so it is not waited for.
+    forgetSpendKeys();
+    return true;
+  }
+
+  @override
+  void forgetSpendKeys() {
     _mnemonic = null;
     _privateKeyHex = null;
     _lastPassword = null;
-    return true;
-  });
+  }
 
-  /// Back with the password: the file opens as usual, keys and all.
+  /// The next open connects again.
+  @override
+  Future<void> stopNetworkWork() async {
+    _rpc.disconnect();
+    _connected = false;
+  }
+
+  /// Everything the password opened goes: the phrase, the key, the password
+  /// itself, and the address with the balance and history read for it.
+  @override
+  Future<void> closeFiles() async => _forgetWallet();
+
+  void _forgetWallet() {
+    _mnemonic = null;
+    _address = null;
+    _privateKeyHex = null;
+    _lastPassword = null;
+    _balanceWei = BigInt.zero;
+    _connected = false;
+    _feeInputs = null;
+    _txRecords.clear();
+    _recordsEmptied = false;
+    _unlisted.clear();
+    _minedNonce = 0;
+    _historyFetched = false;
+    _historyCursor = null;
+    _forgetWatchState();
+  }
+
+  /// Back with the password: the file opens as usual, keys and all, whether or
+  /// not a refresh still waits for the node.
   @override
   Future<bool> leaveViewOnlyMode(String password) => runWithSyncSuspended(() async {
     await openExisting(password: password);
     return _mnemonic != null;
-  });
+  }, patience: CryptoWallet.lockPatience);
 
   /// Loads the address only: refresh and history work, and with no mnemonic
   /// [store] writes nothing and any send fails as "not loaded".
@@ -369,26 +427,42 @@ class EthereumChainWallet extends CryptoWallet {
     final file = await _walletFile();
     if (await file.exists()) await file.delete();
     await WalletSecrets.store.delete(_viewOnlyAddressKey);
-    _mnemonic = null;
-    _address = null;
-    _privateKeyHex = null;
-    _lastPassword = null;
-    _balanceWei = BigInt.zero;
+    _forgetWallet();
     _bestHeight = 0;
-    _connected = false;
-    _feeInputs = null;
-    _txRecords.clear();
-    _unlisted.clear();
-    _historyFetched = false;
-    _historyCursor = null;
-    _forgetWatchState();
     await WalletSecrets.store.delete(_nativeWatchKey);
+  }
+
+  /// Not in [deleteFiles], which also runs before a damaged file is made again:
+  /// the sends are still the account's then, and the other wallets' too.
+  @override
+  Future<void> clearPersistedState() async {
+    await super.clearPersistedState();
+    await OwnSends.delete(_ownSendsKey);
   }
 
   // ----- Connection / refresh -----
 
   static int? _socksPortFrom(String? proxyPort) =>
       (proxyPort != null && proxyPort.isNotEmpty) ? int.tryParse(proxyPort) : null;
+
+  /// Also closes the way to the server used until now: nothing is asked of it
+  /// from here on, whether or not the new one can be reached yet.
+  @override
+  void setConnection({
+    required String address,
+    required String proxyPort,
+    required bool useTor,
+    String connectionType = '',
+  }) {
+    _rpc.disconnect();
+    _connected = false;
+    super.setConnection(
+      address: address,
+      proxyPort: proxyPort,
+      useTor: useTor,
+      connectionType: connectionType,
+    );
+  }
 
   @override
   Future<void> connectToDaemonImpl({required String address, String? proxyPort}) async {
@@ -486,8 +560,13 @@ class EthereumChainWallet extends CryptoWallet {
       return;
     }
 
+    _minedNonce = account.nonce;
+
     // Resolve pending txs via their receipts (block + actual fee + status).
-    for (final r in _txRecords.values.where((r) => r.blockNumber == 0)) {
+    final noReceipt = <_EthTxRecord>[];
+    for (final r in _txRecords.values.where((r) => r.blockNumber == 0).toList()) {
+      // A refused one can be in a block only once the account is past its nonce.
+      if (r.refused && account.nonce <= r.nonce!) continue;
       try {
         final receipt = await _rpc.getTransactionReceipt(r.hash);
         if (receipt != null && receipt.blockNumber > 0) {
@@ -496,13 +575,20 @@ class EthereumChainWallet extends CryptoWallet {
           if (receipt.effectiveGasPrice > BigInt.zero) {
             r.feeWei = receipt.gasUsed * receipt.effectiveGasPrice;
           }
+          await _foundInNetwork(r);
+        } else {
+          noReceipt.add(r);
         }
       } catch (e) {
         walletLog(LogLevel.warn, 'receipt ${Redact.id(r.hash)} failed: ${e.runtimeType}');
       }
     }
 
-    await _reconcileUnresolved(account.nonce);
+    try {
+      await _settleSends(account.nonce, noReceipt);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'settling sends failed: ${e.runtimeType}');
+    }
 
     try {
       await _watchChain(_bestHeight, account);
@@ -511,32 +597,85 @@ class EthereumChainWallet extends CryptoWallet {
     }
   }
 
-  /// Removes an unresolved (lost-reply) send once the account's mined nonce has
-  /// passed its nonce without it being mined: a different transaction took the
-  /// slot, so this one never landed. Dropped from history rather than kept, since
-  /// nothing happened on chain. Only acts on an explicit "no receipt" so a
-  /// transient receipt-fetch error can never discard a tx that is actually mined.
-  Future<void> _reconcileUnresolved(int minedNonce) async {
-    final candidates = _txRecords.values
-        .where((r) => r.blockNumber == 0 && r.broadcastUnresolved && r.nonce != null)
-        .toList();
-    if (candidates.isEmpty || _address == null) return;
+  /// How long a refused send is still looked for among the transactions the node
+  /// holds. After that only the account passing its nonce can say more.
+  static const _askAboutRefused = Duration(days: 1);
 
-    for (final r in candidates) {
-      if (minedNonce <= r.nonce!) continue; // slot not mined yet; still genuinely unknown
-      try {
-        final receipt = await _rpc.getTransactionReceipt(r.hash);
-        if (receipt == null) {
-          _txRecords.remove(r.key);
-          walletLog(
-            LogLevel.info,
-            'removed unresolved tx superseded at its nonce (never sent): ${Redact.id(r.hash)}',
-          );
-        }
-      } catch (e) {
-        walletLog(LogLevel.warn, 'reconcile receipt check failed: ${e.runtimeType}');
+  /// Looks again at our sends that no server has confirmed: refused, or never
+  /// answered. [noReceipt] are the records the node has just said it has no
+  /// receipt for.
+  ///
+  /// Up to [minedNonce] the nonce of such a send is free, and the send may yet
+  /// be mined. The node having it settles that: it is a send like any other.
+  ///
+  /// Once the account has passed the nonce, no receipt does not yet mean that
+  /// something else took it: behind one address there can be several nodes, and
+  /// the one that answers may be a block behind. So the record stays as it is
+  /// until the nonce has been passed for as many blocks as a payment needs to
+  /// count as confirmed, and the node, asked again, has neither a receipt nor
+  /// the transaction. Then another one has replaced it, nothing of it happened
+  /// on chain, and it leaves the history.
+  Future<void> _settleSends(int minedNonce, List<_EthTxRecord> noReceipt) async {
+    final open = [
+      for (final r in _txRecords.values)
+        if (r.blockNumber == 0 && r.nonce != null && !r.sending) r,
+    ];
+    if (open.isEmpty) return;
+    final sends = await _accountSends(_ownSends);
+
+    for (final r in open) {
+      if (minedNonce <= r.nonce!) {
+        r.passedAt = null;
+        final age = DateTime.now().millisecondsSinceEpoch ~/ 1000 - r.timestamp;
+        final ask = r.broadcastUnresolved || (r.refused && age < _askAboutRefused.inSeconds);
+        if (ask && await _nodeHas(r.hash) == true) await _foundInNetwork(r);
+        continue;
       }
+      // Another send of ours took the nonce, and a server has shown or taken it.
+      final replaced = sends.any((s) => s.nonce == r.nonce && s.hash != r.key && s.accepted);
+      // An ordinary send with nothing in its place: its receipt is on the way.
+      if (!r.refused && !r.broadcastUnresolved && !replaced) continue;
+      if (!noReceipt.contains(r)) continue; // the node did not say
+      if (r.refused && !replaced) await _passedAt(r.key);
+      final passedAt = r.passedAt ??= _bestHeight;
+      if (_bestHeight < passedAt + requiredConfirmations) continue;
+      if (await _nodeHas(r.hash) != false) continue;
+      _removeRecord(r);
+      walletLog(LogLevel.info, 'removed a send replaced at its nonce: ${Redact.id(r.hash)}');
     }
+  }
+
+  /// Whether the node has [hash], in a block or waiting for one; null when it
+  /// could not be asked.
+  Future<bool?> _nodeHas(String hash) async {
+    try {
+      return await _rpc.hasTransaction(hash);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'lookup ${Redact.id(hash)} failed: ${e.runtimeType}');
+      return null;
+    }
+  }
+
+  /// One of our sends is in the network, whatever was said of it before: an
+  /// ordinary send from here on, and the next one goes after it.
+  Future<void> _foundInNetwork(_EthTxRecord r) async {
+    r
+      ..refused = false
+      ..broadcastUnresolved = false
+      ..passedAt = null;
+    if (r.nonce != null && _address != null) await _ownSends.markAccepted(r.key);
+  }
+
+  /// Something was mined at the nonce of the refused send [key], and it was no
+  /// other send of ours: perhaps that one. The user has to see it.
+  Future<void> _passedAt(String key) async {
+    final r = _txRecords[key];
+    if (r != null && r.refused) {
+      r
+        ..refused = false
+        ..broadcastUnresolved = true;
+    }
+    await _ownSends.markPassed(key);
   }
 
   // ----- Stats -----
@@ -576,7 +715,7 @@ class EthereumChainWallet extends CryptoWallet {
   @override
   List<TxDetails> readTxHistory() {
     final tip = _bestHeight;
-    final entries = _txRecords.values.map((r) {
+    final entries = _txRecords.values.where((r) => !r.refused && !r.sending).map((r) {
       final confirmations = r.blockNumber > 0 && tip >= r.blockNumber ? tip - r.blockNumber + 1 : 0;
       return TxDetails(
         index: null,
@@ -649,7 +788,8 @@ class EthereumChainWallet extends CryptoWallet {
   /// what it does not already hold. False when the explorer could not be
   /// asked or did not answer. Local records (our own sends) take precedence.
   Future<bool> _fetchExplorer({bool internal = false}) async {
-    if (explorerAddress.isEmpty || _address == null) return false;
+    final asked = _address;
+    if (explorerAddress.isEmpty || asked == null) return false;
     try {
       final socks = await _explorerSocksPort();
       if (explorerUseTor && socks == null) {
@@ -659,6 +799,8 @@ class EthereumChainWallet extends CryptoWallet {
       final txs = internal
           ? await _explorer.fetchInternalTransfers(explorerAddress, _address!, socksPort: socks)
           : await fetchExplorerTransfers(socks);
+      // Closed meanwhile, and perhaps opened on another phrase since.
+      if (_address != asked) return false;
       _mergeExplorer(txs, internal: internal);
       return true;
     } catch (e) {
@@ -670,6 +812,7 @@ class EthereumChainWallet extends CryptoWallet {
   void _mergeExplorer(List<ExplorerTx> txs, {required bool internal}) {
     final me = _address!.toLowerCase();
     for (final t in txs) {
+      _noteListed(t.hash);
       final isOut = t.from.toLowerCase() == me;
       // A contract's transfer out of a plain account is not something it can
       // make; only what was paid to us counts.
@@ -699,6 +842,13 @@ class EthereumChainWallet extends CryptoWallet {
         ),
       );
     }
+  }
+
+  /// Our own send [hash], listed by the explorer or found in the token's logs
+  /// before the node's receipt: it is in the network after all.
+  void _noteListed(String hash) {
+    final own = _txRecords[hash.toLowerCase()];
+    if (own != null && (own.refused || own.broadcastUnresolved)) unawaited(_foundInNetwork(own));
   }
 
   // ----- Watching the chain -----
@@ -936,14 +1086,19 @@ class EthereumChainWallet extends CryptoWallet {
     }
   }
 
-  /// Signing credentials, deriving (and caching) the private key once.
+  /// Signing credentials, deriving (and caching) the private key once. Not for
+  /// a send begun before a lock ([locks] was [since]): that key must not come
+  /// back.
   ///
   /// The PBKDF2 runs in an isolate; capture a LOCAL mnemonic so the closure
   /// doesn't capture `this` (whose base-class Timers are unsendable).
-  Future<EthPrivateKey> _credentials() async {
+  Future<EthPrivateKey> _credentials(int since) async {
+    checkNotLocked(since);
     if (_privateKeyHex == null) {
       final mnemonic = _mnemonic!;
-      _privateKeyHex = (await Isolate.run(() => deriveEthereumKeys(mnemonic))).privateKeyHex;
+      final derived = await Isolate.run(() => deriveEthereumKeys(mnemonic));
+      checkNotLocked(since);
+      _privateKeyHex = derived.privateKeyHex;
     }
     return EthPrivateKey.fromHex(_privateKeyHex!);
   }
@@ -981,6 +1136,165 @@ class EthereumChainWallet extends CryptoWallet {
     return (baseFee: baseFee, tipBase: tipBase, nonce: nonce, gasLimit: gasLimit);
   }
 
+  /// The nonce a send signs at, given the account's [sends] and that the node
+  /// counts [counted], and the least it must offer per gas there.
+  ///
+  /// Normally [counted], and nothing. But while an earlier send of the account
+  /// is open ([OwnSends]), at the nonce of that one, so that only one of the two
+  /// can ever be mined. If the node counts past that nonce, it has something
+  /// there, and takes this one in its place only for more than that offered.
+  ///
+  /// Not when this is another server that counts fewer sends than that: then
+  /// the nonce was too high, and this payment would wait behind a gap.
+  ({int nonce, BigInt minTip, BigInt minMaxFee}) _slotFor(List<OwnSend> sends, int counted) {
+    final slot = OwnSends.openSlot(sends, _minedNonce);
+    if (slot == null || _isPastGap(slot, counted)) {
+      return (nonce: counted, minTip: BigInt.zero, minMaxFee: BigInt.zero);
+    }
+    var tip = BigInt.zero, maxFee = BigInt.zero;
+    if (counted > slot.nonce) {
+      for (final s in sends.where((s) => s.nonce == slot.nonce)) {
+        if (s.tip > tip) tip = s.tip;
+        if (s.maxFee > maxFee) maxFee = s.maxFee;
+      }
+    }
+    return (
+      nonce: slot.nonce,
+      minTip: OwnSends.replacing(tip),
+      minMaxFee: OwnSends.replacing(maxFee),
+    );
+  }
+
+  bool _isPastGap(OwnSend slot, int nonce) => nonce < slot.nonce && slot.server != _serverTag;
+
+  /// The account's sends. This wallet's own open ones are put on the list if
+  /// they are not: they are from before it was kept, or it was lost.
+  Future<List<OwnSend>> _accountSends(OwnSends list) async {
+    final sends = await list.read();
+    final missing = [
+      for (final r in _txRecords.values)
+        if (r.blockNumber == 0 &&
+            (r.broadcastUnresolved || r.refused) &&
+            r.nonce != null &&
+            !sends.any((s) => s.hash == r.key))
+          OwnSend(
+            hash: r.key,
+            nonce: r.nonce!,
+            tip: BigInt.zero,
+            maxFee: BigInt.zero,
+            server: '',
+            at: r.timestamp * 1000,
+            refused: r.refused,
+          ),
+    ];
+    if (missing.isEmpty) return sends;
+    for (final s in missing) {
+      await list.note(s);
+    }
+    return list.read();
+  }
+
+  /// The account's sends, after another look at the open ones: before the next
+  /// is built, and again before it goes out ([sending]), since the answer to the
+  /// last may have been wrong, and the wallet's own refresh takes its time.
+  ///
+  /// Throws a [TxBuildFailure] when one that the server had refused is in the
+  /// network after all, or its nonce was taken by something that is no other
+  /// send of ours. The user believes that it was not sent, and may be about to
+  /// make the same payment again: first they have to know. It is in the history
+  /// then, and the next build goes on once they do ([TxBuildFailure.shown]).
+  Future<List<OwnSend>> _lookAgain(String from, {String? sending}) async {
+    final list = OwnSends(_ownSendsKey, from);
+    var sends = await _accountSends(list);
+    final open = [
+      for (final s in sends)
+        if (s.isOpen && s.hash != sending) s,
+    ];
+    if (open.isNotEmpty) {
+      try {
+        _minedNonce = await _rpc.getTransactionCount(from, pending: false);
+      } catch (_) {
+        if (sending == null) rethrow;
+      }
+      var news = false;
+      for (final s in open) {
+        final has = await _nodeHas(s.hash);
+        if (has == true) {
+          final r = _txRecords[s.hash];
+          r == null ? await list.markAccepted(s.hash) : await _foundInNetwork(r);
+          news = true;
+        } else if (s.refused && s.nonce < _minedNonce) {
+          // Also when the node did not answer: its nonce was taken, perhaps by it.
+          final other = sends.where((o) => o.accepted && o.nonce == s.nonce).firstOrNull;
+          other == null ? await _passedAt(s.hash) : await list.markAccepted(other.hash);
+          news = true;
+        }
+      }
+      if (news) {
+        _feeInputs = null;
+        await _saveRecords();
+        await _safePostBroadcastRefresh();
+        sends = await list.read();
+      }
+    }
+    final untold = sends.where((s) => s.toTell && s.hash != sending);
+    if (untold.isNotEmpty) {
+      walletLog(LogLevel.warn, 'stopped: a refused send may have gone out after all');
+      throw TxBuildFailure(
+        // Only one that the node has is known to have gone out.
+        untold.any((s) => s.accepted)
+            ? TxBuildProblem.refusedPaymentWentOut
+            : TxBuildProblem.refusedPaymentCoinGone,
+        detail: 'a refused payment is in the network, or its nonce was taken',
+        onShown: list.told,
+      );
+    }
+    return sends;
+  }
+
+  /// What a send to [to] signs with, at [priority].
+  Future<({int nonce, BigInt tip, BigInt maxFeePerGas, BigInt gasLimit})> _resolveFees(
+    String from,
+    String to,
+    int priority, {
+    String? data,
+  }) async {
+    var sends = await _lookAgain(from);
+    final inputs = await _resolveFeeInputs(from, to, data: data);
+    // An accepted send at the nonce of an open one: the node had not counted it
+    // yet when the open one was built. If it has it now, or counts something
+    // there, the nonce is that one's to keep.
+    final open = OwnSends.openSlot(sends, _minedNonce);
+    for (final s in sends) {
+      if (open == null || !s.accepted || s.nonce != open.nonce) continue;
+      if (inputs.nonce <= s.nonce && await _nodeHas(s.hash) != true) continue;
+      final list = OwnSends(_ownSendsKey, from);
+      await list.markAccepted(s.hash);
+      sends = await list.read();
+    }
+    final slot = _slotFor(sends, inputs.nonce);
+    final scaled = _scaleTip(inputs.tipBase, priority);
+    final tip = scaled > slot.minTip ? scaled : slot.minTip;
+    final quoted = inputs.baseFee * BigInt.two + tip;
+    final maxFeePerGas = quoted > slot.minMaxFee ? quoted : slot.minMaxFee;
+    checkFees(tip: tip, maxFeePerGas: maxFeePerGas, gasLimit: inputs.gasLimit);
+    return (nonce: slot.nonce, tip: tip, maxFeePerGas: maxFeePerGas, gasLimit: inputs.gasLimit);
+  }
+
+  /// Refuses numbers that cannot be a fee: a price, a tip or a gas limit that is
+  /// not above zero, or a tip above the most to be paid. Not a cap. It is what
+  /// makes the fee shown the most that the signed transaction can cost.
+  @visibleForTesting
+  static void checkFees({
+    required BigInt tip,
+    required BigInt maxFeePerGas,
+    required BigInt gasLimit,
+  }) {
+    if (tip <= BigInt.zero || maxFeePerGas < tip || gasLimit <= BigInt.zero) {
+      throw Exception('The server gave no usable fee.');
+    }
+  }
+
   /// Scales the node's suggested priority fee for the chosen priority.
   ///
   /// Deliberately unbounded. `suggested` comes from `eth_maxPriorityFeePerGas`,
@@ -1001,6 +1315,9 @@ class EthereumChainWallet extends CryptoWallet {
     return tipFloor * BigInt.from(mult);
   }
 
+  @visibleForTesting
+  bool get holdsPrivateKey => _privateKeyHex != null;
+
   @override
   Future<PendingTransaction> createTx(
     String destinationAddress,
@@ -1008,6 +1325,7 @@ class EthereumChainWallet extends CryptoWallet {
     bool isSweepAll, {
     int priority = 0,
   }) async {
+    final since = locks;
     await waitForSpendKeys();
     // Order of magnitude only. It still distinguishes dust from a sweep, which
     // is what send bugs turn on.
@@ -1032,17 +1350,14 @@ class EthereumChainWallet extends CryptoWallet {
     // EIP-1559 (type-2) fees. Base fee, tip suggestion, nonce, and gas limit
     // are the same across priorities → fetched once and cached; only the tip
     // is re-scaled here.
-    final ({BigInt baseFee, BigInt tipBase, int nonce, BigInt gasLimit}) inputs;
+    final ({int nonce, BigInt tip, BigInt maxFeePerGas, BigInt gasLimit}) fees;
     try {
-      inputs = await _resolveFeeInputs(from, destinationAddress);
+      fees = await _resolveFees(from, destinationAddress, priority);
     } catch (e) {
       walletLog(LogLevel.warn, 'createTx fee RPC failed: ${e.runtimeType}');
       rethrow;
     }
-    final tip = _scaleTip(inputs.tipBase, priority);
-    final maxFeePerGas = inputs.baseFee * BigInt.two + tip;
-    final gasLimit = inputs.gasLimit;
-    final maxFeeTotal = gasLimit * maxFeePerGas;
+    final maxFeeTotal = fees.gasLimit * fees.maxFeePerGas;
 
     final BigInt valueWei;
     if (isSweepAll) {
@@ -1071,20 +1386,21 @@ class EthereumChainWallet extends CryptoWallet {
     // Offline build + sign (no network: nonce/gas/fees/chainId all supplied).
     final Uint8List signed;
     try {
-      final credentials = await _credentials();
+      final credentials = await _credentials(since);
       final tx = Transaction(
         from: credentials.address,
         to: EthereumAddress.fromHex(destinationAddress),
         value: EtherAmount.inWei(valueWei),
-        maxGas: gasLimit.toInt(),
-        maxPriorityFeePerGas: EtherAmount.inWei(tip),
-        maxFeePerGas: EtherAmount.inWei(maxFeePerGas),
-        nonce: inputs.nonce,
+        maxGas: fees.gasLimit.toInt(),
+        maxPriorityFeePerGas: EtherAmount.inWei(fees.tip),
+        maxFeePerGas: EtherAmount.inWei(fees.maxFeePerGas),
+        nonce: fees.nonce,
       );
       signed = await Web3Client(
         _rpc.url!,
         OfflineSigningClient(),
       ).signTransaction(credentials, tx, chainId: _chainId);
+      checkNotLocked(since);
       // Length only, never the payload or the destination.
       walletLog(LogLevel.info, 'createTx signed ok (${signed.length} bytes)');
     } catch (e) {
@@ -1104,7 +1420,9 @@ class EthereumChainWallet extends CryptoWallet {
       to: destinationAddress,
       chainId: _chainId,
       tokenContractAddress: ownTokenContract,
-      nonce: inputs.nonce,
+      nonce: fees.nonce,
+      tipPerGas: fees.tip,
+      maxFeePerGas: fees.maxFeePerGas,
     );
   }
 
@@ -1135,51 +1453,61 @@ class EthereumChainWallet extends CryptoWallet {
       throw ArgumentError('pending tx destination does not match the confirmed address');
     }
 
+    // Kept from here on, whatever the answer: once the bytes have gone, only the
+    // chain can say what became of them.
+    await _checkBeforeSending(tx);
+    final sends = _ownSends;
+    final earlier = await _keepSend(tx, sends);
+
     final String hash;
     try {
       hash = await _rpc.sendRawTransaction(tx.rawHex);
     } on EthereumRpcException catch (e) {
-      if (e.fromNode && _isAlreadyKnown(e.message)) {
+      if (e.fromNode && (_isAlreadyKnown(e.message) || await _nodeHas(tx.txHash) == true)) {
         // Our exact bytes are already in the node's pool (a retry after a lost
-        // first reply lands here). The transaction *is* in the network, so this
-        // is success, not a failure: record it and advance the nonce.
+        // first reply lands here), or in a block, or it passed them on and then
+        // answered with an error of its own. The transaction *is* in the network,
+        // so this is success, not a failure: record it and advance the nonce.
         walletLog(LogLevel.info, 'broadcast: node already had the transaction');
-        _recordOutgoing(tx, unresolved: false);
-        _feeInputs = null;
+        await _answered(tx, _Answer.accepted, earlier, sends);
         await _safePostBroadcastRefresh();
         return;
       }
-      if (e.fromNode) {
-        // The node refused it: nothing moved, the inputs and nonce are untouched,
-        // so the cached fee inputs (nonce) are deliberately kept. (A retry after
-        // a lost reply can arrive here as "nonce too low", which actually means
-        // the first attempt is in the network; the unresolved record and the
-        // app's "check history" message are what cover that case.)
+      // Closed or moved to another node meanwhile, the question above got no
+      // answer, which is not a "no".
+      if (e.fromNode && _rpc.isConfigured) {
+        // The node says it refused it, and that is all we know. The record stays,
+        // out of the history, and the next send takes the same nonce. (A retry
+        // after a lost reply can arrive here as "nonce too low", which means that
+        // the first attempt was mined: its receipt brings it into the history.)
         walletLog(LogLevel.warn, 'broadcast rejected by node');
+        await _answered(tx, _Answer.refused, earlier, sends);
         throw const BroadcastFailure(
           BroadcastOutcome.rejected,
           detail: 'the node refused the transaction',
         );
       }
-      // The node gave no usable answer (malformed / non-JSON): treat as unknown.
+      // The node gave no usable answer (malformed / non-JSON, or cut short):
+      // treat as unknown.
       walletLog(LogLevel.warn, 'broadcast: no usable reply from node');
-      await _recordUnknownAndRefresh(tx);
+      await _answered(tx, _Answer.none, earlier, sends);
+      await _safePostBroadcastRefresh();
       throw const BroadcastFailure(BroadcastOutcome.unknown, detail: _lostReplyDetail);
     } on RequestNotSentException {
       // Nothing was transmitted (no connection, no Tor circuit): the tx did not go
       // out, the nonce is untouched, and there is nothing to record. An ordinary
-      // connectivity failure — rethrow so the app shows it and the sheet stays open
-      // for a safe retry.
+      // connectivity failure: rethrown for the app to say so, and safe to retry.
       walletLog(LogLevel.warn, 'broadcast not sent: could not reach the node');
+      await _answered(tx, _Answer.notSent, earlier, sends);
       rethrow;
     } catch (e) {
-      if (e is BroadcastFailure) rethrow;
       // A transport failure: a dropped socket, a timeout, a refused channel. The
-      // bytes may or may not have gone out, so this must not be guessed. Record
-      // it unresolved, keep the cached nonce so a retry reuses this slot rather
-      // than queueing a second payment behind it, and report unknown.
+      // bytes may or may not have gone out, so this must not be guessed. It stays
+      // in the history as unresolved, and the next send takes the same nonce, so
+      // that it replaces this one rather than queueing a second payment behind it.
       walletLog(LogLevel.warn, 'broadcast transport failure: ${e.runtimeType}');
-      await _recordUnknownAndRefresh(tx);
+      await _answered(tx, _Answer.none, earlier, sends);
+      await _safePostBroadcastRefresh();
       throw const BroadcastFailure(BroadcastOutcome.unknown, detail: _lostReplyDetail);
     }
 
@@ -1197,9 +1525,8 @@ class EthereumChainWallet extends CryptoWallet {
     } else {
       walletLog(LogLevel.info, 'broadcast ok: ${Redact.id(hash)}');
     }
-    _feeInputs = null; // nonce advanced; force a fresh fetch next time
 
-    _recordOutgoing(tx, unresolved: !agreed);
+    await _answered(tx, agreed ? _Answer.accepted : _Answer.none, earlier, sends);
     await _safePostBroadcastRefresh();
 
     if (!agreed) {
@@ -1210,31 +1537,132 @@ class EthereumChainWallet extends CryptoWallet {
     }
   }
 
-  /// Records an outgoing send keyed on our own hash. [unresolved] marks a
-  /// broadcast we never saw accepted (lost reply or hash mismatch), which
-  /// [readTxHistory] surfaces as [TxStatus.unknown].
-  void _recordOutgoing(EthereumPendingTx tx, {required bool unresolved}) {
-    _txRecords[tx.txHash.toLowerCase()] = _EthTxRecord(
-      hash: tx.txHash,
-      direction: txDirectionOutgoing,
-      to: tx.to,
-      valueWei: tx.amountBaseUnits,
-      feeWei: tx.feeBaseUnits,
-      blockNumber: 0,
-      status: -1,
-      timestamp: DateTime.now().millisecondsSinceEpoch ~/ 1000,
-      broadcastUnresolved: unresolved,
-      nonce: tx.nonce,
+  /// Throws, before anything is sent, when an earlier payment is news to the user
+  /// ([_lookAgain]), and when [tx] has to be built again because of one:
+  ///
+  ///  - it was built before that one became open, and would not exclude it. A form
+  ///    can hold a transaction signed for another fee while the first goes out;
+  ///  - that one was accepted at the same nonce, and this one would take its place.
+  Future<void> _checkBeforeSending(EthereumPendingTx tx) async {
+    // Closed, nothing could be kept of it.
+    if (_address == null) throw Exception('Wallet is not loaded.');
+    final key = tx.txHash.toLowerCase();
+    final sends = await _lookAgain(_address!, sending: key);
+    final slot = OwnSends.openSlot(sends, _minedNonce);
+    var fits = slot == null || slot.nonce == tx.nonce || _isPastGap(slot, tx.nonce);
+    for (final s in sends) {
+      if (!fits || !s.accepted || s.nonce != tx.nonce || s.hash == key) continue;
+      fits = await _nodeHas(s.hash) != true;
+    }
+    if (_address == null) throw Exception('Wallet is not loaded.');
+    if (fits) return;
+    walletLog(LogLevel.warn, 'not sent: built before an earlier send of the account');
+    // Or the next build would take the same nonce again.
+    _feeInputs = null;
+    throw const TxBuildFailure(
+      TxBuildProblem.other,
+      detail: 'an earlier payment came first; build this one again',
     );
   }
 
-  /// Records a lost-reply broadcast *without* clearing [_feeInputs] — the nonce is
-  /// kept so a retry reuses this transaction's slot instead of queueing a second,
-  /// separate payment after it — then refreshes the history so the unresolved tx
-  /// is visible.
-  Future<void> _recordUnknownAndRefresh(EthereumPendingTx tx) async {
-    _recordOutgoing(tx, unresolved: true);
-    await _safePostBroadcastRefresh();
+  /// Records [tx], in memory and on disk, before its bytes go out. Returns what
+  /// an earlier try with the same bytes came to, or null for the first.
+  Future<_Answer?> _keepSend(EthereumPendingTx tx, OwnSends sends) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final key = tx.txHash.toLowerCase();
+    final before = _txRecords[key];
+    final _Answer? earlier;
+    if (before == null) {
+      earlier = null;
+    } else if (before.refused) {
+      earlier = _Answer.refused;
+    } else {
+      earlier = before.broadcastUnresolved ? _Answer.none : _Answer.accepted;
+    }
+    if (earlier != _Answer.accepted) {
+      (before ?? (_txRecords[key] = _EthTxRecord.sent(tx, now ~/ 1000)))
+        ..refused = false
+        ..broadcastUnresolved = true
+        // One already in the history stays there meanwhile.
+        ..sending = earlier != _Answer.none;
+    }
+    await sends.note(
+      OwnSend(
+        hash: key,
+        nonce: tx.nonce,
+        tip: tx.tipPerGas,
+        maxFee: tx.maxFeePerGas,
+        server: _serverTag,
+        at: now,
+      ),
+    );
+    await _saveRecords();
+    if (_address == null) {
+      // Closed meanwhile, and its record with it. It has not gone out, and must
+      // not go out unrecorded.
+      if (earlier == null) await sends.forget(key);
+      throw Exception('Wallet is not loaded.');
+    }
+    return earlier;
+  }
+
+  /// What the server said of [tx], after [earlier] on a try before this one. A
+  /// refusal does not undo a try that was never answered, nor what a refresh has
+  /// found in the network meanwhile.
+  Future<void> _answered(
+    EthereumPendingTx tx,
+    _Answer answer,
+    _Answer? earlier,
+    OwnSends sends,
+  ) async {
+    final key = tx.txHash.toLowerCase();
+    switch ((answer, earlier)) {
+      case (_Answer.accepted, _):
+        await sends.markAccepted(key);
+      case (_Answer.refused, null || _Answer.refused) || (_Answer.notSent, _Answer.refused):
+        await sends.markRefused(key);
+      case (_Answer.notSent, null):
+        await sends.forget(key);
+      case _:
+        break;
+    }
+    if (answer != _Answer.notSent) _feeInputs = null; // the next send asks again
+    // Closed meanwhile: the saved record says "no answer yet", and the next open
+    // goes on from there.
+    final r = _txRecords[key];
+    if (r == null) return;
+    r.sending = false;
+    if (r.blockNumber == 0 && r.broadcastUnresolved) {
+      switch ((answer, earlier)) {
+        case (_Answer.accepted, _):
+          r.broadcastUnresolved = false;
+        case (_Answer.refused, null || _Answer.refused) || (_Answer.notSent, _Answer.refused):
+          r
+            ..refused = true
+            ..broadcastUnresolved = false;
+        case (_Answer.notSent, null):
+          _removeRecord(r);
+        case _:
+          break;
+      }
+    }
+    await _saveRecords();
+  }
+
+  void _removeRecord(_EthTxRecord r) {
+    _txRecords.remove(r.key);
+    _recordsEmptied = _txRecords.isEmpty;
+  }
+
+  /// Writes the records to the encrypted cache now, not at the next sync. A send
+  /// goes on without it: the nonce is in [OwnSends] either way.
+  Future<void> _saveRecords() async {
+    _cacheRecords();
+    try {
+      await persistCache();
+    } catch (e) {
+      walletLog(LogLevel.warn, 'saving a send failed: ${e.runtimeType}');
+    }
   }
 
   /// Post-broadcast sync, isolated so it can never turn a committed send into a
@@ -1271,14 +1699,29 @@ class EthereumChainWallet extends CryptoWallet {
   @override
   Future<void> persistWalletSnapshot() async {
     await super.persistWalletSnapshot();
-    // An empty list is written too once logs have been read: a reorganization
-    // can take the last record away, and the cursor moves on past it.
-    if (_txRecords.isEmpty && _historyCursor == null) return;
+    _cacheRecords();
+  }
+
+  void _cacheRecords() {
+    // An empty list is written too once logs have been read, or once the last
+    // record is gone: a reorganization can take it away, and the cursor moves on
+    // past it.
+    if (_txRecords.isEmpty && _historyCursor == null && !_recordsEmptied) return;
     try {
+      // Apart from the others: the history is none of theirs, and a version that
+      // does not know them would show them as sent.
+      final refused = [
+        for (final r in _txRecords.values)
+          if (r.refused) r.toJson(),
+      ];
+      cachePut('refusedEthTxs', refused.isEmpty ? null : jsonEncode(refused));
       // The records and how far the logs behind them were read, in one entry
       // and one write: whatever saves the cache saves a matching pair.
       final json = jsonEncode({
-        'txs': [for (final r in _txRecords.values) r.toJson()],
+        'txs': [
+          for (final r in _txRecords.values)
+            if (!r.refused) r.toJson(),
+        ],
         'log_cursor': ?_historyCursor,
       });
       cachePut('cachedEthTxs', json);
@@ -1292,6 +1735,25 @@ class EthereumChainWallet extends CryptoWallet {
   @override
   Future<void> loadPersistedSnapshot() async {
     await super.loadPersistedSnapshot();
+    _loadRecords();
+    _loadRefused();
+  }
+
+  void _loadRefused() {
+    try {
+      final stored = jsonDecode(cacheGetString('refusedEthTxs') ?? '[]');
+      if (stored is! List<dynamic>) return;
+      for (final t in stored) {
+        if (t is! Map<dynamic, dynamic>) continue;
+        final r = _EthTxRecord.fromJson(t.cast<String, dynamic>());
+        if (r != null && r.nonce != null) _txRecords.putIfAbsent(r.key, () => r..refused = true);
+      }
+    } catch (e) {
+      walletLog(LogLevel.warn, 'load refused sends failed: ${e.runtimeType}');
+    }
+  }
+
+  void _loadRecords() {
     try {
       final raw = cacheGetString('cachedEthTxs');
       if (raw == null || raw.isEmpty) return;
@@ -1317,6 +1779,10 @@ class EthereumChainWallet extends CryptoWallet {
   }
 }
 
+/// How a try to send ended: the server took it, refused it, or was never heard
+/// from, or the bytes never left the device.
+enum _Answer { accepted, refused, none, notSent }
+
 /// Locally-tracked EVM transaction (outgoing recorded at broadcast; incoming
 /// added by the optional explorer). Mutable fields are updated when the receipt
 /// resolves.
@@ -1334,7 +1800,24 @@ class _EthTxRecord {
     this.broadcastUnresolved = false,
     this.nonce,
     this.fromLog = false,
+    this.rawHex,
+    this.passedAt,
   }) : key = key ?? hash.toLowerCase();
+
+  /// Our own [tx], as its bytes go out at [timestamp].
+  _EthTxRecord.sent(EthereumPendingTx tx, int timestamp)
+    : this(
+        hash: tx.txHash,
+        direction: txDirectionOutgoing,
+        to: tx.to,
+        valueWei: tx.amountBaseUnits,
+        feeWei: tx.feeBaseUnits,
+        blockNumber: 0,
+        status: -1,
+        timestamp: timestamp,
+        nonce: tx.nonce,
+        rawHex: tx.rawHex,
+      );
 
   /// Where it sits in the wallet's records: the transaction hash, or for one
   /// of several transfers in a transaction, `hash:logIndex` (a token
@@ -1371,6 +1854,22 @@ class _EthTxRecord {
   /// the same false receipt the broadcast checks exist to prevent.
   bool broadcastUnresolved;
 
+  /// The server said it refused this send. It is not in the history, and is kept
+  /// because a refusal is no proof: found in the network after all, it becomes
+  /// an ordinary send.
+  bool refused = false;
+
+  /// Its bytes are on their way for the first time. Not in the history yet; one
+  /// that the app does not live to see answered is read back as unresolved.
+  bool sending = false;
+
+  /// The signed bytes of a send that no server has confirmed.
+  final String? rawHex;
+
+  /// The first block at which the account was seen past [nonce] with this one in
+  /// no block, or null.
+  int? passedAt;
+
   /// Unix seconds; broadcast time, or block time from the explorer.
   final int timestamp;
 
@@ -1385,6 +1884,8 @@ class _EthTxRecord {
     'ts': timestamp,
     // Omitted in the common case, so an older reader sees the same bytes.
     if (broadcastUnresolved) 'unresolved': true,
+    if (rawHex != null && (broadcastUnresolved || refused)) 'raw': rawHex,
+    if (passedAt != null) 'passed_at': passedAt,
     if (nonce != null) 'nonce': nonce,
     if (key != hash.toLowerCase()) 'key': key,
     if (fromLog) 'log': true,
@@ -1406,6 +1907,8 @@ class _EthTxRecord {
       broadcastUnresolved: j['unresolved'] == true,
       nonce: (j['nonce'] as num?)?.toInt(),
       fromLog: j['log'] == true,
+      rawHex: j['raw'] as String?,
+      passedAt: (j['passed_at'] as num?)?.toInt(),
     );
   }
 }

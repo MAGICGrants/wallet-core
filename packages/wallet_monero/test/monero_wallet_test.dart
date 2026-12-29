@@ -828,6 +828,28 @@ void main() {
       );
     });
 
+    test('a refused payment that went out stops each build until the user is told', () async {
+      await openWallet();
+      await wallet.connectToDaemon();
+      backend.refusedSendWentOut = true;
+      final told = isA<TxBuildFailure>().having(
+        (e) => e.problem,
+        'problem',
+        TxBuildProblem.refusedPaymentWentOut,
+      );
+
+      // One that only shows a fee does not use it up.
+      await expectLater(wallet.createTx(theirs, BigInt.from(1000), true), throwsA(told));
+      try {
+        await wallet.createTx(theirs, BigInt.from(1000), true);
+        fail('built');
+      } on TxBuildFailure catch (failure) {
+        expect(failure, told);
+        await failure.shown();
+      }
+      expect(await wallet.createTx(theirs, BigInt.from(1000), true), isA<PendingTransaction>());
+    });
+
     test('the reason stays in the text the apps match low funds on', () async {
       await openWallet();
       await wallet.connectToDaemon();

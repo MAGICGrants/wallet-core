@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' show max;
 import 'dart:typed_data';
 
 import 'package:bip39/bip39.dart' as bip39;
@@ -18,6 +19,7 @@ import 'coin_selection.dart';
 import 'electrum_api.dart';
 import 'electrum_client.dart';
 import 'fees.dart';
+import 'open_send.dart';
 
 /// BIP84 (P2WPKH) Bitcoin-family wallet backed by a user-supplied Electrum server.
 ///
@@ -79,6 +81,13 @@ class BitcoinChainWallet extends CryptoWallet {
   static const int _inputVsize = 68;
   static const int _outputVsize = 31;
   static const int _dustThresholdSats = 546;
+
+  /// The most any output takes: Taproot, P2WSH.
+  static const int _largestOutputVsize = 43;
+
+  /// How long a transaction waits unconfirmed before nodes drop it: Bitcoin
+  /// Core's default `mempoolexpiry`.
+  static const Duration _mempoolExpiry = Duration(days: 14);
 
   /// 21M BTC in satoshis, the ceiling [_satsFromBaseUnits] checks against.
   static final BigInt _maxSats = BigInt.from(21000000) * BigInt.from(_satsPerBtc);
@@ -170,6 +179,28 @@ class BitcoinChainWallet extends CryptoWallet {
   /// Cache of fully-decoded transactions keyed by txid; populated lazily
   /// by [loadTxHistory].
   final Map<String, _TxCacheEntry> _txCache = {};
+
+  /// Our sends that no server has confirmed, by txid: what the next payment must
+  /// exclude ([OpenSend]). In the encrypted cache too, from before their bytes
+  /// go out.
+  final Map<String, OpenSend> _openSends = {};
+
+  /// Refused sends, by txid, that are in the network after all, while the user
+  /// does not know: no other payment before that. In the encrypted cache too.
+  final Set<String> _toTell = {};
+
+  /// The server in use, as [OpenSend.server] names it; empty without one.
+  String get _serverTag {
+    final live = _liveConnection;
+    if (live == null) return '';
+    return _hex(sha256d(utf8.encode('${live.host}:${live.port}'))).substring(0, 16);
+  }
+
+  /// The server that last showed it knows an open send's coins, by the send's
+  /// txid, and the transactions seen not to be ours ([isSignedSpendOf]): each is
+  /// asked about once.
+  final Map<String, String> _coinsKnownTo = {};
+  final Set<String> _notOurs = {};
 
   /// What each coin this wallet has tried to spend really is, by outpoint
   /// (`txid:vout`): the output as its own parent transaction states it. Only
@@ -320,6 +351,7 @@ class BitcoinChainWallet extends CryptoWallet {
     _clearHdCache();
     _accountXprv = result.accountXprv;
     _lastPassword = password;
+    _openSends.removeWhere((_, s) => !_isOurs(s));
     setIsLoaded(true);
   }
 
@@ -420,6 +452,26 @@ class BitcoinChainWallet extends CryptoWallet {
     await _persistTo(password);
   }
 
+  /// A damaged file is made again, and what was read with it is read again. The
+  /// open sends cannot be, and still bind this wallet.
+  @override
+  Future<void> rebuildFromSeed({
+    required SeedSource seed,
+    required RestorePoint from,
+    required String password,
+  }) async {
+    final open = _openSends.values.toList();
+    await super.rebuildFromSeed(seed: seed, from: from, password: password);
+    open.where(_isOurs).forEach(_addOpenSend);
+  }
+
+  /// Whether this wallet's keys are the ones [send] spends with. Not so for what
+  /// another wallet left here before this one was restored over it.
+  bool _isOurs(OpenSend send) => send.coins.every((c) {
+    final chain = c.isChange ? _internalChain : _externalChain;
+    return _generateAddress(chain, c.index).address == c.address;
+  });
+
   /// Maps a [RestorePoint] onto the only thing a Bitcoin wallet can record.
   ///
   /// Electrum walks the gap limit from index 0 on every refresh regardless of
@@ -444,8 +496,10 @@ class BitcoinChainWallet extends CryptoWallet {
   }
 
   Future<void> _persistTo(String password) async {
+    // Taken before the first wait: a lock may drop the keys during one, and a
+    // file written without them opens no more.
+    if (_mnemonic == null) throw StateError('Wallet is not loaded.');
     _lastPassword = password;
-    final file = await _walletFile();
     // Holds the mnemonic and the account xprv: encrypted from bytes, with no
     // string of the whole file ([WalletFileCrypto.encryptJsonToBase64]).
     final json = {
@@ -464,7 +518,8 @@ class BitcoinChainWallet extends CryptoWallet {
           },
       ],
     };
-    await writeStringAtomic(file, await WalletFileCrypto.encryptJsonToBase64(json, password));
+    final sealed = await WalletFileCrypto.encryptJsonToBase64(json, password);
+    await writeStringAtomic(await _walletFile(), sealed);
   }
 
   /// This wallet's file holds the mnemonic, the account xprv, the two
@@ -523,6 +578,54 @@ class BitcoinChainWallet extends CryptoWallet {
     await super.loadPersistedSnapshot();
     await _loadTxCache();
     await _loadScripthashState();
+    _loadOpenSends();
+  }
+
+  /// Writes the open sends and the transactions to the encrypted cache now, not
+  /// at the next sync. A send goes on without it.
+  Future<void> _saveSends() async {
+    await _persistTxCache();
+    _cacheSends();
+    try {
+      await persistCache();
+    } catch (e) {
+      walletLog(LogLevel.warn, 'saving a send failed: ${e.runtimeType}');
+    }
+  }
+
+  /// The open sends as they are now, for the next save of the cache.
+  void _cacheSends() {
+    final open = [for (final s in _openSends.values) s.toJson()];
+    cachePut('openSends', open.isEmpty ? null : jsonEncode(open));
+    cachePut('refusedWentOut', _toTell.isEmpty ? null : jsonEncode(_toTell.toList()));
+  }
+
+  void _loadOpenSends() {
+    try {
+      final stored = jsonDecode(cacheGetString('openSends') ?? '[]');
+      if (stored is! List<dynamic>) return;
+      for (final j in stored) {
+        final send = OpenSend.fromJson(j);
+        if (send != null && !_openSends.containsKey(send.txid)) _addOpenSend(send);
+      }
+      final toTell = jsonDecode(cacheGetString('refusedWentOut') ?? '[]');
+      if (toTell is List<dynamic>) _toTell.addAll(toTell.whereType<String>());
+    } catch (e) {
+      walletLog(LogLevel.warn, 'load open sends failed: ${e.runtimeType}');
+    }
+  }
+
+  void _addOpenSend(OpenSend send) {
+    _openSends[send.txid] = send;
+    // Checked against their parents when it was built.
+    for (final c in send.coins) {
+      _checkedPrevouts[_outpointKey(c.txHash, c.vout)] = ParsedBtcOutput(
+        c.valueSats,
+        _p2wpkhScript(c.address),
+      );
+    }
+    // One the app did not live to see answered: it may have gone out.
+    if (!send.refused) _txCache.putIfAbsent(send.txid, () => _entryOf(send, TxStatus.unknown));
   }
 
   Future<void> _persistTxCache() async {
@@ -699,23 +802,33 @@ class BitcoinChainWallet extends CryptoWallet {
   /// leave memory; the addresses already derived stay, and new ones come from
   /// the xpub. [store] then writes nothing, and a send fails as "not loaded".
   @override
-  Future<bool> enterViewOnlyMode() => runWithSyncSuspended(() async {
+  Future<bool> enterViewOnlyMode() async {
     if (_mnemonic == null) return false;
-    // While the private node can still give it.
+    // While the private node can still give it. All in one go, so a refresh
+    // under way needs no waiting for: it finds the one or the other.
     final xpub = _requireAccountHd().publicKey.toExtended;
+    forgetSpendKeys();
+    _accountXpub = xpub;
+    return true;
+  }
+
+  @override
+  void forgetSpendKeys() {
     _mnemonic = null;
     _lastPassword = null;
     _clearHdCache();
-    _accountXpub = xpub;
-    return true;
-  });
+  }
 
-  /// Back with the password: the file opens as usual, keys and all.
+  @override
+  Future<void> stopNetworkWork() async => unawaited(_client.close().catchError((Object _) {}));
+
+  /// Back with the password: the file opens as usual, keys and all, whether or
+  /// not a refresh still waits for the server.
   @override
   Future<bool> leaveViewOnlyMode(String password) => runWithSyncSuspended(() async {
     await openExisting(password: password);
     return _mnemonic != null;
-  });
+  }, patience: CryptoWallet.lockPatience);
 
   /// Loads the account xpub only, and derives the addresses the walk starts
   /// from. Refresh, balance and history work; with no mnemonic [store] writes
@@ -743,18 +856,24 @@ class BitcoinChainWallet extends CryptoWallet {
     return true;
   }
 
+  /// Everything the password opened goes: the phrase, the keys, the password
+  /// itself, and the addresses with what was read for them. The connection goes
+  /// too, since the server pushes news of those addresses; it is not waited for,
+  /// so that a dead one cannot hold up a lock.
   @override
-  Future<void> deleteFiles() async {
-    try {
-      await _client.close();
-    } catch (_) {}
-    final file = await _walletFile();
-    if (await file.exists()) await file.delete();
-    await WalletSecrets.store.delete(_viewOnlyKey);
+  Future<void> closeFiles() async {
+    _forgetWallet();
+    _liveConnection = null;
+    unawaited(_client.close().catchError((Object _) {}));
+  }
+
+  void _forgetWallet() {
     _mnemonic = null;
     _accountXpub = null;
     _clearHdCache();
     _lastPassword = null;
+    _nextReceiveIndex = 0;
+    _nextChangeIndex = 0;
     _addresses.clear();
     _scripthashState.clear();
     _subscribedScripthashes.clear();
@@ -763,6 +882,20 @@ class BitcoinChainWallet extends CryptoWallet {
     _pushDebounce = null;
     _pushPending = false;
     _txCache.clear();
+    _openSends.clear();
+    _toTell.clear();
+    _coinsKnownTo.clear();
+    _notOurs.clear();
+    _checkedPrevouts.clear();
+  }
+
+  @override
+  Future<void> deleteFiles() async {
+    unawaited(_client.close().catchError((Object _) {}));
+    final file = await _walletFile();
+    if (await file.exists()) await file.delete();
+    await WalletSecrets.store.delete(_viewOnlyKey);
+    _forgetWallet();
     // Block times are public chain data, so keeping
     // them leaks nothing, but a deleted wallet followed by a restore should
     // not inherit timestamps for heights the new wallet has not seen.
@@ -1435,9 +1568,13 @@ class BitcoinChainWallet extends CryptoWallet {
         toFetch.add(txid);
         continue;
       }
-      // A cached entry without outputs is a placeholder (e.g. a just-broadcast
-      // tx) and must be replaced with the real fetched tx data.
-      final incomplete = (cached.verbose['vout'] as List<dynamic>?)?.isNotEmpty != true;
+      // A cached entry without outputs is a placeholder (a just-broadcast tx, in
+      // a cache from before they were kept whole) and must be replaced with the
+      // real fetched tx data. So is one that was never seen accepted, now that the
+      // server lists it.
+      final incomplete =
+          (cached.verbose['vout'] as List<dynamic>?)?.isNotEmpty != true ||
+          cached.status == TxStatus.unknown;
       // Monotonic height: don't downgrade a known confirmation back to mempool
       // (0) on a transient/stale history read.
       final effectiveHeight = height > 0 ? height : cached.height;
@@ -1542,6 +1679,12 @@ class BitcoinChainWallet extends CryptoWallet {
           walletLog(LogLevel.warn, 'loadTxHistory batch fetch failed: ${e.runtimeType}');
         }
       }
+    }
+
+    try {
+      await _settleOpenSends(newHashes);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'settling open sends failed: ${e.runtimeType}');
     }
 
     // Step 3: block headers for verbose-less timestamps.
@@ -1680,12 +1823,14 @@ class BitcoinChainWallet extends CryptoWallet {
 
   @override
   String getPrimaryAddress() {
+    if (!_canDeriveAddresses) return '';
     _ensureAddressesUpTo(_externalChain, 1);
     return _addressFor(_externalChain, 0).address;
   }
 
   @override
   String? getReceiveAddress() {
+    if (!_canDeriveAddresses) return null;
     _ensureAddressesUpTo(_externalChain, _nextReceiveIndex + 1);
     return _addressFor(_externalChain, _nextReceiveIndex).address;
   }
@@ -1749,11 +1894,27 @@ class BitcoinChainWallet extends CryptoWallet {
     bool isSweepAll, {
     int priority = 0,
   }) async {
+    final since = locks;
     await waitForSpendKeys();
     _requireAccountHd();
+    await _lookAgain();
 
-    final feeRateSatVb = await _resolveFeeRateSatVb(priority);
-    final allUtxos = _collectSpendableUtxos();
+    var feeRateSatVb = await _resolveFeeRateSatVb(priority);
+    checkNotLocked(since);
+
+    // What this payment must exclude, and one coin of each, which it therefore
+    // spends whatever else it does.
+    final open = [
+      for (final s in _openSends.values)
+        if (s.replacedBy == null) s,
+    ];
+    final listed = _collectSpendableUtxos();
+    final required = _coinsThatExclude(open, listed);
+    final allUtxos = [
+      ...required,
+      for (final u in listed)
+        if (!required.any((r) => r.isSameCoin(u))) u,
+    ];
     if (allUtxos.isEmpty) {
       throw Exception('No spendable outputs available.');
     }
@@ -1765,21 +1926,47 @@ class BitcoinChainWallet extends CryptoWallet {
         // and a snackbar, and a destination address is pseudonymous-only.
         (throw const FormatException('Invalid Bitcoin address'));
 
-    final List<_SpendableUtxo> selection;
-    final bool useChange;
+    // A node that has one of the open sends takes this one in its place only for
+    // a higher rate, and for its fee and 1 sat/vB of this one's own size on top.
+    // They exclude each other already, so it is one of them at most. The server
+    // does not have one of which it lists a coin as unspent.
+    final toOutbid = [
+      for (final s in open)
+        if (!listed.any((u) => s.spends(u.txHash, u.vout))) s,
+    ];
+    int leastFee(int inputs, int outputs) {
+      // Never below the real size: every output the largest, and the overhead,
+      // which is really 10.5, rounded up.
+      final size = _txOverheadVsize + 1 + inputs * _inputVsize + outputs * _largestOutputVsize;
+      return toOutbid.fold(0, (least, s) {
+        final outbids = max(s.feeSats + size, (s.feeSats / s.vsize * size).floor() + 1);
+        return max(least, outbids);
+      });
+    }
+
+    List<_SpendableUtxo> selection;
+    bool useChange;
     if (isSweepAll) {
       selection = _selectAllUtxos(allUtxos);
       useChange = false;
     } else {
-      final r = _selectCoins(allUtxos, amountSats, feeRateSatVb);
-      selection = r.inputs;
-      useChange = r.useChange;
+      while (true) {
+        final r = _selectCoins(allUtxos, required.length, amountSats, feeRateSatVb);
+        selection = r.inputs;
+        useChange = r.useChange;
+        final outputCount = useChange ? 2 : 1;
+        final size = _estimateVsize(selection.length, outputCount);
+        final least = leastFee(selection.length, outputCount);
+        if ((size * feeRateSatVb).ceil() >= least) break;
+        feeRateSatVb = least / size; // higher each time, so this ends
+      }
     }
 
     // Every value below is signed. Check each against the coin's own parent
     // transaction first: see [_checkSelectedCoins] for why the server's word is
     // not enough.
     await _checkSelectedCoins(selection);
+    checkNotLocked(since);
 
     final changeAddress = _nextChangeAddress();
     final outputs = <BitcoinOutput>[];
@@ -1791,7 +1978,7 @@ class BitcoinChainWallet extends CryptoWallet {
 
     if (isSweepAll) {
       final estSizeNoChange = _estimateVsize(selection.length, 1);
-      feeSats = (estSizeNoChange * feeRateSatVb).ceil();
+      feeSats = max((estSizeNoChange * feeRateSatVb).ceil(), leastFee(selection.length, 1));
       sendAmountSats = inputSum - feeSats;
       if (sendAmountSats <= 0) throw Exception('Insufficient funds for fee.');
       outputs.add(BitcoinOutput(address: destAddress, value: BigInt.from(sendAmountSats)));
@@ -1824,7 +2011,17 @@ class BitcoinChainWallet extends CryptoWallet {
       }
     }
 
-    final builderUtxos = selection.map((u) => u.toUtxoWithAddress(_network)).toList();
+    // The keys, only now that nothing more is waited for.
+    final keys = <String, ECPrivate>{};
+    final builderUtxos = [
+      for (final u in selection)
+        () {
+          final hd = _keyNodeOf(u);
+          final publicKey = ECPublic.fromBip32(hd.publicKey).toHex();
+          keys[publicKey] = ECPrivate(hd.privateKey);
+          return u.toUtxoWithAddress(_network, publicKey);
+        }(),
+    ];
     // RBF uses nSequence 0x00000001 (1-block relative locktime). That is
     // non-BIP68-final when spending unconfirmed parent outputs.
     final spendsUnconfirmed = selection.any((u) => !u.isConfirmed);
@@ -1838,20 +2035,16 @@ class BitcoinChainWallet extends CryptoWallet {
     );
 
     final transaction = txb.buildTransaction((txDigest, utxo, publicKey, sigHash) {
-      final spend = selection.firstWhere(
-        (u) => u.publicKeyHex == publicKey,
-        orElse: () => throw StateError('No private key for input ${Redact.id(utxo.utxo.txHash)}'),
-      );
-      return spend.privateKey.signInput(txDigest, sigHash: sigHash);
+      final key = keys[publicKey];
+      if (key == null) throw StateError('No private key for input ${Redact.id(utxo.utxo.txHash)}');
+      return key.signInput(txDigest, sigHash: sigHash);
     });
 
     return BitcoinPendingTx(
       amountBaseUnits: BigInt.from(sendAmountSats),
       feeBaseUnits: BigInt.from(feeSats),
       rawHex: transaction.toHex(),
-      spentOutpoints: selection
-          .map((u) => (txHash: u.txHash, vout: u.vout))
-          .toList(growable: false),
+      coins: [for (final u in selection) u.toSpentCoin()],
     );
   }
 
@@ -1883,6 +2076,14 @@ class BitcoinChainWallet extends CryptoWallet {
     // signed, and a server does not get to rename it.
     final txid = computeTxid(tx.rawHex);
 
+    // With no connection nothing can go out, and there is nothing to keep.
+    if (!_client.isConnected) throw const RequestNotSentException();
+    await _lookAgain(sending: txid);
+
+    // Kept from here on, whatever the answer: once the bytes have gone, only the
+    // chain can say what became of them.
+    final unanswered = await _keepSend(tx, txid);
+
     var outcome = BroadcastOutcome.accepted;
     try {
       final reported = await _client.broadcastTransaction(tx.rawHex);
@@ -1900,27 +2101,53 @@ class BitcoinChainWallet extends CryptoWallet {
     } on BroadcastFailure catch (failure) {
       outcome = failure.outcome;
       walletLog(LogLevel.warn, 'broadcast ${Redact.id(txid)}: ${outcome.name} — ${failure.detail}');
-      // Rejected means the inputs are still ours and nothing moved. Record
-      // nothing, and let the caller tell the user it did not go out.
-      if (outcome == BroadcastOutcome.rejected) rethrow;
+      // The server says it refused it, and that is all we know: the history and
+      // the coins stay as they were, and the next payment spends one of the same
+      // coins. Not so if an earlier try was never answered: that one may be out.
+      if (outcome == BroadcastOutcome.rejected) {
+        if ((await _knownToServer([txid])).isNotEmpty) {
+          // It passed the payment on, and then answered with an error of its own.
+          walletLog(LogLevel.info, 'broadcast: the server has the transaction it refused');
+          outcome = BroadcastOutcome.alreadyKnown;
+        } else if (!_canDeriveAddresses) {
+          // Closed meanwhile, and the question with it: no answer, not a "no".
+          outcome = BroadcastOutcome.unknown;
+        } else {
+          _openSends[txid]?.refused = !unanswered;
+          await _saveSends();
+          rethrow;
+        }
+      }
     }
 
     if (outcome == BroadcastOutcome.accepted) {
       walletLog(LogLevel.info, 'broadcast ok: ${Redact.id(txid)}');
     }
 
-    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final cached = _txCache[txid];
-    _txCache[txid] = _TxCacheEntry(
-      verbose: cached?.verbose ?? {'hash': txid, 'txid': txid},
-      height: cached?.height ?? 0,
-      firstSeenAt: cached?.firstSeenAt ?? now,
-      broadcastAt: now,
-      // An unresolved broadcast is recorded; that is the point. Leaving no
-      // record was the worse half of this bug: the transaction was invisible to
-      // the user while being perfectly able to confirm.
-      status: outcome.isInNetwork ? TxStatus.ok : TxStatus.unknown,
-    );
+    // Closed meanwhile, nothing is put back into it: the saved record says "no
+    // answer yet", and the next open goes on from there.
+    if (_canDeriveAddresses) {
+      final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final cached = _txCache[txid];
+      _txCache[txid] = _TxCacheEntry(
+        verbose: cached?.verbose ?? _verboseOfOwn(txid, tx.rawHex, tx.coins),
+        height: cached?.height ?? 0,
+        firstSeenAt: cached?.firstSeenAt ?? now,
+        broadcastAt: now,
+        // An unresolved broadcast is recorded; that is the point. Leaving no
+        // record was the worse half of this bug: the transaction was invisible to
+        // the user while being perfectly able to confirm. One that the server has
+        // listed meanwhile is resolved already.
+        status: outcome.isInNetwork || cached?.status == TxStatus.ok
+            ? TxStatus.ok
+            : TxStatus.unknown,
+      );
+      if (outcome.isInNetwork) {
+        _noteInNetwork(txid, tx.coins);
+        _toTell.remove(txid); // this answer tells them
+      }
+      await _saveSends();
+    }
 
     // Optimistically remove spent UTXOs from the cache so the next
     // refresh doesn't double-spend before the server has indexed the new tx.
@@ -1957,6 +2184,262 @@ class BitcoinChainWallet extends CryptoWallet {
       );
     }
   }
+
+  /// Records [tx], in memory and on disk, before its bytes go out. True when an
+  /// earlier try with the same bytes was never answered.
+  ///
+  /// Throws, before anything is sent, when [tx] was built before an earlier send
+  /// became open and spends none of its coins: a form can hold a transaction
+  /// signed for another fee while the first goes out. Built again, it does.
+  Future<bool> _keepSend(BitcoinPendingTx tx, String txid) async {
+    // Closed, nothing could be kept of it.
+    if (!_canDeriveAddresses) throw Exception('Wallet is not loaded.');
+    for (final s in _openSends.values) {
+      if (s.txid == txid || s.replacedBy != null || s.sharesCoinWith(tx.coins)) continue;
+      walletLog(LogLevel.warn, 'not sent: built before an earlier send that is still open');
+      throw const TxBuildFailure(
+        TxBuildProblem.other,
+        detail: 'an earlier payment is not settled; build this one again',
+      );
+    }
+    final cached = _txCache[txid];
+    if (cached != null && cached.status == TxStatus.ok) return false;
+    final before = _openSends[txid];
+    if (before == null) {
+      _openSends[txid] = OpenSend(
+        txid: txid,
+        rawHex: tx.rawHex,
+        coins: tx.coins,
+        server: _serverTag,
+        sentAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      );
+    }
+    final unanswered = before != null && !before.refused;
+    before?.refused = false;
+    await _saveSends();
+    // Closed meanwhile, and the record with it; or locked, and with it went the
+    // password to save it with. It must not go out unrecorded.
+    if (!_canDeriveAddresses || (_mnemonic == null && cacheDirty)) {
+      if (before == null) {
+        _openSends.remove(txid);
+      } else {
+        before.refused = !unanswered;
+      }
+      // Nor may the next save tell of a payment that was not sent.
+      if (_canDeriveAddresses) _cacheSends();
+      throw Exception('Wallet is not loaded.');
+    }
+    return unanswered;
+  }
+
+  /// Another look at the open sends: before the next payment is built, and again
+  /// before it goes out ([sending]), since the server's answer to the last may
+  /// have been wrong.
+  ///
+  /// Throws a [TxBuildFailure] that the user has to read first. They believe that
+  /// a refused payment was not sent, and may be about to make it again. The next
+  /// build goes on once they know ([TxBuildFailure.shown]):
+  ///
+  ///  - it is in the network after all, and in the history now;
+  ///  - none of its coins is there any more: each came from a transaction that
+  ///    was in no block, and that the server has no more. That happens when the
+  ///    payer raises the fee of theirs. No payment could spend such a coin, so
+  ///    none can rule the refused one out, and it is let go.
+  Future<void> _lookAgain({String? sending}) async {
+    final open = [
+      for (final s in _openSends.values)
+        if (s.txid != sending) s,
+    ];
+    final known = await _knownToServer([for (final s in open) s.txid]);
+    if (known.isNotEmpty) {
+      for (final s in open) {
+        // Not one that a close has taken away meanwhile.
+        if (known.contains(s.txid) && _openSends.containsKey(s.txid)) _foundInNetwork(s);
+      }
+      await _saveSends();
+      try {
+        await refresh();
+        await loadTxHistory();
+      } catch (e) {
+        walletLog(LogLevel.warn, 'reading a found send failed: ${e.runtimeType}');
+      }
+    }
+    if (_toTell.any((t) => t != sending)) {
+      walletLog(LogLevel.warn, 'stopped: a refused send went out after all');
+      throw TxBuildFailure(
+        TxBuildProblem.refusedPaymentWentOut,
+        detail: 'a refused payment is in the network',
+        onShown: () {
+          _toTell.clear();
+          return _saveSends();
+        },
+      );
+    }
+    final gone = [
+      for (final s in open)
+        if (_openSends.containsKey(s.txid) && s.replacedBy == null && await _coinsAreGone(s))
+          s.txid,
+    ];
+    if (gone.isNotEmpty) {
+      walletLog(LogLevel.warn, 'stopped: no coin of an open send is there any more');
+      throw TxBuildFailure(
+        TxBuildProblem.refusedPaymentCoinGone,
+        detail: 'the coins of a refused payment are gone',
+        onShown: () {
+          gone.forEach(_openSends.remove);
+          return _saveSends();
+        },
+      );
+    }
+  }
+
+  /// Which of our own [txids] the server has, in a block or waiting for one. None
+  /// when it does not say.
+  Future<Set<String>> _knownToServer(Iterable<String> txids) async {
+    if (txids.isEmpty) return const {};
+    try {
+      final raws = <String, String>{};
+      await _fetchParentRawsByTxid(txids.toSet(), raws);
+      return raws.keys.toSet();
+    } catch (e) {
+      walletLog(LogLevel.warn, 'looking for a send failed: ${e.runtimeType}');
+      return const {};
+    }
+  }
+
+  /// [send] is in the network: a send like any other from here on.
+  void _foundInNetwork(OpenSend send, {int height = 0}) {
+    final cached = _txCache[send.txid];
+    if (cached == null || cached.status == TxStatus.unknown) {
+      _txCache[send.txid] = _entryOf(send, TxStatus.ok, height: height);
+    }
+    if (send.refused) _toTell.add(send.txid);
+    _noteInNetwork(send.txid, send.coins);
+  }
+
+  /// [txid], one of ours that spends [coins], is in the network: it is open no
+  /// more, and nor does the next payment have to exclude another send of one of
+  /// these coins, since this one does.
+  void _noteInNetwork(String txid, Iterable<SpentCoin> coins) {
+    _openSends.remove(txid);
+    for (final s in _openSends.values) {
+      if (s.sharesCoinWith(coins)) s.replacedBy ??= txid;
+    }
+  }
+
+  /// What the server's histories, [listed] (heights by txid), and the time gone
+  /// by say of the open sends. One is settled, and binds the next payment no
+  /// longer, when
+  ///
+  ///  - it is listed itself: then it is a send like any other;
+  ///  - another transaction with our signature spends one of its coins. In the
+  ///    pool it only frees the next payment ([OpenSend.replacedBy]), and mined it
+  ///    ends this one;
+  ///  - it has been out for as long as nodes keep a transaction;
+  ///  - it was made on another server, and this one has never heard of one of its
+  ///    coins, so that it could never be mined.
+  Future<void> _settleOpenSends(Map<String, int> listed) async {
+    if (_openSends.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final before = jsonEncode([for (final s in _openSends.values) s.toJson()]);
+    // The listed ones first: one of them can settle another.
+    for (final send in _openSends.values.toList()) {
+      final height = listed[send.txid];
+      if (height != null) _foundInNetwork(send, height: max(height, 0));
+    }
+    for (final send in _openSends.values.toList()) {
+      if (now - send.sentAt > _mempoolExpiry.inSeconds) {
+        _openSends.remove(send.txid);
+        continue;
+      }
+      send.replacedBy ??= await _findReplacement(send);
+      final mined = (_txCache[send.replacedBy]?.height ?? 0) > 0;
+      if (mined || await _coinNeverExisted(send)) {
+        // It can never be mined, so it was never a payment.
+        _openSends.remove(send.txid);
+        if (_txCache[send.txid]?.status == TxStatus.unknown) _txCache.remove(send.txid);
+        walletLog(LogLevel.info, 'settled ${Redact.id(send.txid)}: it cannot be mined');
+      }
+    }
+    if (jsonEncode([for (final s in _openSends.values) s.toJson()]) != before) await _saveSends();
+  }
+
+  /// A transaction in the history that spends a coin of [send] and really is
+  /// ours: from this wallet on another device, or from before [send] was noted.
+  Future<String?> _findReplacement(OpenSend send) async {
+    for (final MapEntry(key: txid, value: entry) in _txCache.entries.toList()) {
+      if (_openSends.containsKey(txid) || _notOurs.contains(txid)) continue;
+      final spent = entry.verbose['spent'];
+      if (spent is! List<dynamic>) continue;
+      final coins = [
+        for (final c in send.coins)
+          if (spent.contains(_outpointKey(c.txHash, c.vout))) c,
+      ];
+      if (coins.isEmpty) continue;
+      final raws = <String, String>{};
+      await _fetchParentRawsByTxid({txid}, raws);
+      final raw = raws[txid];
+      if (raw == null) continue;
+      if (coins.any((c) => isSignedSpendOf(raw, c, _network))) return txid;
+      _notOurs.add(txid);
+    }
+    return null;
+  }
+
+  /// Whether [send], made on another server, spends a coin that this one has
+  /// never heard of: no history of the coin's address has its parent. Asked only
+  /// once this server has a block from after the send, so that it covers every
+  /// block the coin could be in.
+  Future<bool> _coinNeverExisted(OpenSend send) async {
+    final here = _serverTag;
+    if (send.server == here || _coinsKnownTo[send.txid] == here) return false;
+    if ((_blockTimeByHeight[_bestHeight] ?? 0) <= send.sentAt) return false;
+    final known = await _parentsKnown(send);
+    if (known.every((k) => k == true)) _coinsKnownTo[send.txid] = here;
+    return known.contains(false);
+  }
+
+  /// Whether every coin [send] spends came from a transaction that was in no
+  /// block, and that the server does not have now, in one or waiting for one.
+  Future<bool> _coinsAreGone(OpenSend send) async {
+    if (send.coins.any((c) => c.height > 0)) return false;
+    try {
+      return (await _parentsKnown(send)).every((k) => k == false);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'looking for coins failed: ${e.runtimeType}');
+      return false;
+    }
+  }
+
+  /// For each coin of [send], whether the server has its parent in the history of
+  /// the coin's address; null where it did not say.
+  Future<List<bool?>> _parentsKnown(OpenSend send) async {
+    final results = await _client.callBatchTolerant([
+      for (final c in send.coins)
+        BatchRpc('blockchain.scripthash.get_history', [
+          BitcoinAddressUtils.scriptHash(c.address, network: _network),
+        ]),
+    ]);
+    return [
+      for (final (i, c) in send.coins.indexed)
+        switch (results[i]) {
+          BatchRpcResult(error: null, result: final List<dynamic> history) => _castList(
+            history,
+          ).any((h) => h['tx_hash'] == c.txHash),
+          _ => null,
+        },
+    ];
+  }
+
+  /// The history's entry for [send], whole from the start: its bytes and coins
+  /// say what it pays and what it costs.
+  _TxCacheEntry _entryOf(OpenSend send, TxStatus status, {int height = 0}) => _TxCacheEntry(
+    verbose: _verboseOfOwn(send.txid, send.rawHex, send.coins),
+    height: height,
+    firstSeenAt: send.sentAt,
+    broadcastAt: send.sentAt,
+    status: status,
+  );
 
   /// Throws [TxBuildFailure] unless every coin in [selection] is what the
   /// server's `listunspent` said: that value, paid to that address's P2WPKH
@@ -2024,11 +2507,7 @@ class BitcoinChainWallet extends CryptoWallet {
           detail: 'an input\'s transaction was unavailable, or has no such output',
         );
       }
-      final script = P2wpkhAddress.fromAddress(
-        address: u.address,
-        network: _network,
-      ).toScriptPubKey().toHex();
-      if (prevout.valueSats != u.value || prevout.scriptHex != script.toLowerCase()) {
+      if (prevout.valueSats != u.value || prevout.scriptHex != _p2wpkhScript(u.address)) {
         walletLog(LogLevel.warn, 'server misreported input $where; not signing');
         throw const TxBuildFailure(
           TxBuildProblem.coinsNotVerified,
@@ -2040,6 +2519,13 @@ class BitcoinChainWallet extends CryptoWallet {
 
   static String _outpointKey(String txHash, int vout) => '$txHash:$vout';
 
+  String _p2wpkhScript(String address) => P2wpkhAddress.fromAddress(
+    address: address,
+    network: _network,
+  ).toScriptPubKey().toHex().toLowerCase();
+
+  static String _hex(List<int> bytes) => BytesUtils.toHexString(bytes);
+
   // ----- Coin selection -----
 
   List<_SpendableUtxo> _collectSpendableUtxos() {
@@ -2047,11 +2533,6 @@ class BitcoinChainWallet extends CryptoWallet {
     for (final addr in _addresses) {
       final state = _scripthashState[addr.scriptHash];
       if (state == null) continue;
-      final hd = _requireAccountHd()
-          .childKey(Bip32KeyIndex(addr.isChange ? _internalChain : _externalChain))
-          .childKey(Bip32KeyIndex(addr.index));
-      final priv = ECPrivate(hd.privateKey);
-      final pub = ECPublic.fromBip32(hd.publicKey);
       for (final u in state.unspent) {
         final value = (u['value'] as num?)?.toInt() ?? 0;
         if (value <= 0) continue;
@@ -2062,8 +2543,8 @@ class BitcoinChainWallet extends CryptoWallet {
             value: value,
             height: (u['height'] as num?)?.toInt() ?? 0,
             address: addr.address,
-            publicKeyHex: pub.toHex(),
-            privateKey: priv,
+            isChange: addr.isChange,
+            index: addr.index,
           ),
         );
       }
@@ -2071,21 +2552,51 @@ class BitcoinChainWallet extends CryptoWallet {
     return out;
   }
 
-  /// Selects inputs for [amountSats]. Tries branch-and-bound for a changeless
-  /// spend first; falls back to largest-first (which yields a change output).
+  /// The private node for [u]'s address. For signing only.
+  Bip32Slip10Secp256k1 _keyNodeOf(_SpendableUtxo u) => _requireAccountHd()
+      .childKey(Bip32KeyIndex(u.isChange ? _internalChain : _externalChain))
+      .childKey(Bip32KeyIndex(u.index));
+
+  /// One coin of each of the [open] sends, so that a payment spending them all
+  /// can never be mined beside any of those. By the wallet's own copy, with the
+  /// value it checked. A coin the server still lists comes first, being the more
+  /// likely to be there still; then one that several of the sends spend.
+  List<_SpendableUtxo> _coinsThatExclude(List<OpenSend> open, List<_SpendableUtxo> listed) {
+    final chosen = <_SpendableUtxo>[];
+    for (final send in open) {
+      if (chosen.any((u) => send.spends(u.txHash, u.vout))) continue;
+      final coins = [for (final c in send.coins) _SpendableUtxo.of(c)];
+      int rank(_SpendableUtxo u) =>
+          (listed.any(u.isSameCoin) ? open.length + 1 : 0) +
+          open.where((s) => s.spends(u.txHash, u.vout)).length;
+      coins.sort((a, b) {
+        final byRank = rank(b).compareTo(rank(a));
+        return byRank != 0 ? byRank : b.value.compareTo(a.value);
+      });
+      chosen.add(coins.first);
+    }
+    return chosen;
+  }
+
+  /// Selects inputs for [amountSats], the first [required] of [utxos] always
+  /// among them. Tries branch-and-bound for a changeless spend first; falls back
+  /// to largest-first (which yields a change output).
   ({List<_SpendableUtxo> inputs, bool useChange}) _selectCoins(
     List<_SpendableUtxo> utxos,
+    int required,
     int amountSats,
     double feeRateSatVb,
   ) {
-    final exact = _selectBranchAndBound(utxos, amountSats, feeRateSatVb);
+    final always = utxos.sublist(0, required), others = utxos.sublist(required);
+    final exact = _selectBranchAndBound(always, others, amountSats, feeRateSatVb);
     if (exact != null && exact.isNotEmpty) return (inputs: exact, useChange: false);
-    return (inputs: _selectLargestFirst(utxos, amountSats, feeRateSatVb), useChange: true);
+    return (inputs: _selectLargestFirst(always, others, amountSats, feeRateSatVb), useChange: true);
   }
 
   /// Branch-and-bound: a changeless input set, or null if none fits the window.
   List<_SpendableUtxo>? _selectBranchAndBound(
-    List<_SpendableUtxo> utxos,
+    List<_SpendableUtxo> always,
+    List<_SpendableUtxo> others,
     int amountSats,
     double feeRateSatVb,
   ) {
@@ -2094,7 +2605,7 @@ class BitcoinChainWallet extends CryptoWallet {
     // cost more to spend than they're worth.
     final keep = <_SpendableUtxo>[];
     final eff = <int>[];
-    for (final u in utxos) {
+    for (final u in others) {
       final ev = u.value - inputFee;
       if (ev > 0) {
         keep.add(u);
@@ -2105,28 +2616,35 @@ class BitcoinChainWallet extends CryptoWallet {
     final fixedFee = (feeRateSatVb * (_txOverheadVsize + _outputVsize)).ceil();
     final costOfChange = (feeRateSatVb * (_outputVsize + _inputVsize)).ceil();
 
+    // What is left to find beside the coins that are in it anyway.
+    final target =
+        amountSats + fixedFee - always.fold<int>(0, (sum, u) => sum + u.value - inputFee);
+    if (always.isNotEmpty && target <= 0) return -target <= costOfChange ? always : null;
+
     final picked = branchAndBoundSelect(
       effectiveValues: eff,
-      target: amountSats + fixedFee,
+      target: target,
       costOfChange: costOfChange,
     );
     if (picked == null) return null;
-    return [for (final i in picked) keep[i]];
+    return [...always, for (final i in picked) keep[i]];
   }
 
   /// Largest-first accumulation. Yields a change output; used when
   /// branch-and-bound finds no changeless match.
   List<_SpendableUtxo> _selectLargestFirst(
-    List<_SpendableUtxo> utxos,
+    List<_SpendableUtxo> always,
+    List<_SpendableUtxo> others,
     int amountSats,
     double feeRateSatVb,
   ) {
-    final sorted = [...utxos]..sort((a, b) => b.value.compareTo(a.value));
+    final sorted = [...others]..sort((a, b) => b.value.compareTo(a.value));
     final selected = <_SpendableUtxo>[];
     var sum = 0;
-    for (final u in sorted) {
+    for (final u in [...always, ...sorted]) {
       selected.add(u);
       sum += u.value;
+      if (selected.length < always.length) continue;
       final estFee = (_estimateVsize(selected.length, 2) * feeRateSatVb).ceil();
       if (sum >= amountSats + estFee) return selected;
     }
@@ -2458,16 +2976,6 @@ class BitcoinChainWallet extends CryptoWallet {
     final tx = parseBtcTx(rawHex);
     await _ensureParentRaws(tx, rawHexByTxid);
 
-    final vout = <Map<String, dynamic>>[];
-    for (final o in tx.outputs) {
-      vout.add({
-        // BTC, matching what a verbose server sends; see [_btcToSats] for why
-        // the round-trip through a double is exact at Bitcoin's scale.
-        'value': o.valueSats / _satsPerBtc,
-        'scriptPubKey': {'address': _addressFromScript(o.scriptHex)},
-      });
-    }
-
     final vin = <Map<String, dynamic>>[];
     for (final i in tx.inputs) {
       if (_isNullPreviousOutpoint(i.prevTxid)) {
@@ -2486,25 +2994,39 @@ class BitcoinChainWallet extends CryptoWallet {
           continue;
         }
         final po = parent.outputs[i.prevIndex];
-        vin.add({
-          'prevout': {
-            'value': po.valueSats / _satsPerBtc,
-            'scriptPubKey': {'address': _addressFromScript(po.scriptHex)},
-          },
-        });
+        vin.add({'prevout': _verboseOutput(po.valueSats, _addressFromScript(po.scriptHex))});
       } catch (_) {
         vin.add({});
       }
     }
 
-    return {
-      'hash': txHash,
-      'txid': txHash,
-      if (blockHeight > 0) 'height': blockHeight,
-      'vout': vout,
-      'vin': vin,
-    };
+    return {..._verboseMap(txHash, tx, vin), if (blockHeight > 0) 'height': blockHeight};
   }
+
+  /// The same for a transaction this wallet signed, which spends [coins].
+  Map<String, dynamic> _verboseOfOwn(String txHash, String rawHex, List<SpentCoin> coins) =>
+      _verboseMap(txHash, parseBtcTx(rawHex), [
+        for (final c in coins) {'prevout': _verboseOutput(c.valueSats, c.address)},
+      ]);
+
+  Map<String, dynamic> _verboseMap(String txHash, ParsedBtcTx tx, List<Map<String, dynamic>> vin) =>
+      {
+        'hash': txHash,
+        'txid': txHash,
+        'vout': [
+          for (final o in tx.outputs) _verboseOutput(o.valueSats, _addressFromScript(o.scriptHex)),
+        ],
+        'vin': vin,
+        // Not a server's field: which coins it spends, for [_findReplacement].
+        'spent': [for (final i in tx.inputs) _outpointKey(i.prevTxid, i.prevIndex)],
+      };
+
+  /// BTC, matching what a verbose server sends; see [_btcToSats] for why the
+  /// round-trip through a double is exact at Bitcoin's scale.
+  static Map<String, dynamic> _verboseOutput(int valueSats, String address) => {
+    'value': valueSats / _satsPerBtc,
+    'scriptPubKey': {'address': address},
+  };
 }
 
 // ----- Internal value types -----
@@ -2569,21 +3091,44 @@ class _SpendableUtxo {
     required this.value,
     required this.height,
     required this.address,
-    required this.publicKeyHex,
-    required this.privateKey,
+    required this.isChange,
+    required this.index,
   });
+
+  _SpendableUtxo.of(SpentCoin c)
+    : this(
+        txHash: c.txHash,
+        vout: c.vout,
+        value: c.valueSats,
+        height: c.height,
+        address: c.address,
+        isChange: c.isChange,
+        index: c.index,
+      );
 
   final String txHash;
   final int vout;
   final int value;
   final int height;
   final String address;
-  final String publicKeyHex;
-  final ECPrivate privateKey;
+  final bool isChange;
+  final int index;
 
   bool get isConfirmed => height > 0;
 
-  UtxoWithAddress toUtxoWithAddress(BitcoinNetwork network) {
+  bool isSameCoin(_SpendableUtxo other) => txHash == other.txHash && vout == other.vout;
+
+  SpentCoin toSpentCoin() => SpentCoin(
+    txHash: txHash,
+    vout: vout,
+    valueSats: value,
+    height: height,
+    address: address,
+    isChange: isChange,
+    index: index,
+  );
+
+  UtxoWithAddress toUtxoWithAddress(BitcoinNetwork network, String publicKeyHex) {
     return UtxoWithAddress(
       utxo: BitcoinUtxo(
         txHash: txHash,

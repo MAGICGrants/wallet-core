@@ -142,6 +142,12 @@ class BackgroundSyncTaskHandler extends TaskHandler {
       await WalletManager.closeOrphanedWallets?.call(
         exceptToken: app is Map ? app['token'] as String? : null,
       );
+      // The app has had the wallets since this isolate last read the settings,
+      // and the user may have changed them there: a server or an explorer, its
+      // route, the Tor mode, the notifications. Read again before anything
+      // opens or connects; what cannot be read is not guessed at.
+      await SharedPreferencesService.reload();
+      await TorSettingsService.sharedInstance.reload();
       if (!await manager.hasAnyExistingWallet()) return;
       await manager.openAll();
       final wallets = manager.activeWallets;
@@ -251,8 +257,9 @@ Future<void> stopForegroundSync() async {
   }
 }
 
-/// Restarts the service so its isolate re-reads a changed connection. No-op when
-/// it isn't running. The new connection must already be persisted before this.
+/// Restarts the service, so that one holding the wallets on an old connection
+/// lets go of it at once (it reads the settings anew each time it takes them).
+/// No-op when it isn't running. The new connection must already be persisted.
 Future<void> restartForegroundSyncIfRunning() async {
   if (!Platform.isAndroid) return;
   if (!await FlutterForegroundTask.isRunningService) return;

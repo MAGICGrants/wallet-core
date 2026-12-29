@@ -129,15 +129,20 @@ pub struct BuiltTx {
   pub change: u64,
   pub destinations: Vec<(String, u64)>,
   pub key_images: Vec<String>,
+  /// The outputs it spends, for the record of the send.
+  pub inputs: Vec<OwnedOutput>,
   pub tx_key: Zeroizing<String>,
 }
 
-/// Everything a build needs from the wallet, copied out of the lock.
+/// Everything a build needs from the wallet, copied out of the lock. Not the
+/// spend key, which [`build`] asks for once it has something to sign.
 pub struct BuildInput {
   /// Where change goes: the wallet's own primary address.
   pub change: Change,
-  pub spend: Zeroizing<Scalar>,
   pub candidates: Vec<OwnedOutput>,
+  /// What each earlier send spends whose end is not known: one output of each
+  /// has to be spent, a candidate or not (`WalletData::unsettled`).
+  pub unsettled: Vec<Vec<OwnedOutput>>,
   pub destinations: Vec<(MoneroAddress, u64)>,
   pub sweep: bool,
   pub fee_rate: FeeRate,
@@ -447,33 +452,69 @@ fn necessary_fee(
   }
 }
 
-/// The outputs a send may use, largest first: the candidates worth more than
-/// the fee for spending them. Any other would cost money to spend, so even a
-/// sweep leaves it, as wallet2 does (`ignore-fractional-outputs`).
-fn worth_spending(input: &BuildInput) -> Result<Vec<OwnedOutput>> {
-  let mut candidates = input.candidates.clone();
-  candidates.sort_by_key(|o| core::cmp::Reverse(o.amount));
+/// One output of each unsettled earlier send. One the wallet could send anyway
+/// comes first, as another may not be on the chain; then the one that settles the
+/// most of them; then the largest.
+fn must_spend(input: &BuildInput) -> Vec<OwnedOutput> {
+  let same = |a: &OwnedOutput, b: &OwnedOutput| a.key_image == b.key_image;
+  let mut left: Vec<&Vec<OwnedOutput>> = input.unsettled.iter().collect();
+  let mut chosen = vec![];
+  loop {
+    let rank = |output: &&OwnedOutput| {
+      let settles = left.iter().filter(|inputs| inputs.iter().any(|i| same(i, output))).count();
+      (input.candidates.iter().any(|c| same(c, output)), settles, output.amount)
+    };
+    let Some(best) = left.iter().copied().flatten().max_by_key(rank).cloned() else {
+      return chosen;
+    };
+    left.retain(|inputs| !inputs.iter().any(|i| same(i, &best)));
+    chosen.push(best);
+  }
+}
+
+/// The outputs a send may use, in the order it takes them: first those it
+/// [`must_spend`], and how many they are; then the candidates worth more than
+/// the fee for spending them, largest first. Any other would cost money to
+/// spend, so even a sweep leaves it, as wallet2 does
+/// (`ignore-fractional-outputs`).
+///
+/// If the wallet could send none of those it must spend by itself, the largest
+/// candidate goes with them. There may be no such output on the chain, and then
+/// this send is refused too: the ones after it can settle it with the output
+/// that there is.
+fn worth_spending(input: &BuildInput) -> Result<(Vec<OwnedOutput>, usize)> {
+  let mut outputs = must_spend(input);
+  let must = outputs.len();
+  let taken = |o: &&OwnedOutput| outputs.iter().any(|m| m.key_image == o.key_image);
+  let mut others: Vec<_> = input.candidates.iter().filter(|o| !taken(o)).cloned().collect();
+  others.sort_by_key(|o| core::cmp::Reverse(o.amount));
+  outputs.extend(others);
   // One alone has nothing to be left out of: it covers the fee or it does not.
-  if candidates.len() > 1 {
-    let fee_for = |n: usize| necessary_fee(input, &candidates[..n], &input.destinations);
+  if outputs.len() > 1 {
+    let fee_for = |n: usize| necessary_fee(input, &outputs[..n], &input.destinations);
     let fee_per_input = fee_for(2)?.saturating_sub(fee_for(1)?);
-    candidates.retain(|o| o.amount > fee_per_input);
-    if candidates.is_empty() {
+    let mut others = outputs.split_off(must);
+    others.retain(|o| o.amount > fee_per_input);
+    outputs.extend(others);
+    if outputs.is_empty() {
       return Err(Error::msg("not enough money to pay the fee"));
     }
   }
-  Ok(candidates)
+  let is_candidate = |o: &OwnedOutput| input.candidates.iter().any(|c| c.key_image == o.key_image);
+  let alone = must > 0 && !outputs[..must].iter().any(is_candidate);
+  let with_one = if alone { (must + 1).min(outputs.len()) } else { must };
+  Ok((outputs, with_one))
 }
 
-/// Coin selection: largest first, adding inputs until they cover the amount
-/// and the fee that many inputs needs. A sweep takes every output worth
-/// spending ([`worth_spending`]). Either is refused when it needs more than
-/// [`MAX_INPUTS`].
+/// Coin selection: what has to be spent, then largest first, adding inputs until
+/// they cover the amount and the fee that many inputs needs. A sweep takes every
+/// output worth spending ([`worth_spending`]). Either is refused when it needs
+/// more than [`MAX_INPUTS`].
 pub fn select(input: &BuildInput) -> Result<(Vec<OwnedOutput>, u64)> {
-  if input.candidates.is_empty() {
+  if input.candidates.is_empty() && input.unsettled.is_empty() {
     return Err(Error::msg("not enough money: no unlocked outputs"));
   }
-  let candidates = worth_spending(input)?;
+  let (candidates, must) = worth_spending(input)?;
   if input.sweep {
     if candidates.len() > MAX_INPUTS {
       return Err(too_many_inputs());
@@ -489,7 +530,7 @@ pub fn select(input: &BuildInput) -> Result<(Vec<OwnedOutput>, u64)> {
     .iter()
     .try_fold(0u64, |sum, (_, a)| sum.checked_add(*a))
     .ok_or_else(|| Error::msg("the amounts add up to more than any wallet holds"))?;
-  for n in 1..=candidates.len().min(MAX_INPUTS) {
+  for n in must.max(1)..=candidates.len().min(MAX_INPUTS) {
     let chosen = &candidates[..n];
     if total(chosen) < wanted {
       continue;
@@ -552,14 +593,18 @@ fn tx_key(
 /// `new_rings` (by key image) as soon as the node has been asked for it, so
 /// the wallet keeps it (`WalletData::rings`) whether or not the build then
 /// succeeds.
+///
+/// `spend_key` is asked for only to sign, when the server has given everything:
+/// that can take minutes, and a wallet locked meanwhile refuses it.
 pub async fn build(
   input: BuildInput,
+  spend_key: impl Fn() -> Result<Zeroizing<Scalar>>,
   source: Source<'_>,
   tip: usize,
   new_rings: &mut Vec<(String, Vec<u64>)>,
 ) -> Result<BuiltTx> {
   let (mut chosen, _estimate) = select(&input)?;
-  let spendable = worth_spending(&input)?;
+  let (spendable, _) = worth_spending(&input)?;
   // Rings in use: the wallet's, then any chosen here, so a retry that adds an
   // input keeps the rings of the inputs it already had.
   let mut rings = input.rings.clone();
@@ -609,7 +654,7 @@ pub async fn build(
     match signable(owds.clone(), &input, payments.clone(), fresh_outgoing_view_key()) {
       Ok(stx) => {
         let tx_keys = stx.transaction_keys();
-        let tx = stx.sign(&mut OsRng, &input.spend)?;
+        let tx = stx.sign(&mut OsRng, &spend_key()?)?;
         let fee = checked_fee(&input.fee_rate, &tx)?;
         let amount: u64 = payments.iter().map(|(_, a)| *a).sum();
         let tx_key = tx_key(tx_keys, &payments, &tx)?;
@@ -620,6 +665,7 @@ pub async fn build(
           change: in_amount - amount - fee,
           destinations: payments.iter().map(|(a, v)| (a.to_string(), *v)).collect(),
           key_images: chosen.iter().map(|o| o.key_image.clone()).collect(),
+          inputs: chosen.iter().map(OwnedOutput::as_input).collect(),
           tx,
           tx_key,
         });
@@ -688,8 +734,8 @@ pub(crate) mod tests {
     let to = keys.address(0, 3).unwrap();
     BuildInput {
       change: Change::new(keys.view_pair().unwrap(), None).unwrap(),
-      spend: keys.spend_scalar().unwrap(),
       candidates,
+      unsettled: vec![],
       destinations: vec![(to, amount)],
       sweep,
       fee_rate: FeeRate::new(20_000, 10_000).unwrap(),
@@ -845,7 +891,7 @@ pub(crate) mod tests {
       let build = input(&keys, vec![out.clone()], amount, false);
       let stx =
         signable(vec![owd], &build, build.destinations.clone(), fresh_outgoing_view_key()).unwrap();
-      let tx = stx.sign(&mut OsRng, &build.spend).unwrap();
+      let tx = stx.sign(&mut OsRng, &keys.spend_scalar().unwrap()).unwrap();
       BuiltTx {
         hash: tx.hash(),
         tx,
@@ -854,6 +900,7 @@ pub(crate) mod tests {
         change: 0,
         destinations: vec![("RECIPIENT".to_owned(), amount)],
         key_images: vec![out.key_image.clone()],
+        inputs: vec![out.clone()],
         tx_key: Zeroizing::new("ab".repeat(32)),
       }
     })
@@ -872,7 +919,7 @@ pub(crate) mod tests {
       let stx =
         signable(vec![owd], &build, build.destinations.clone(), fresh_outgoing_view_key()).unwrap();
       let tx_keys = stx.transaction_keys();
-      let tx = stx.sign(&mut OsRng, &build.spend).unwrap();
+      let tx = stx.sign(&mut OsRng, &keys.spend_scalar().unwrap()).unwrap();
       let key = tx_key(tx_keys, &build.destinations, &tx).unwrap();
       assert_eq!(key.len(), 64);
     }
@@ -907,7 +954,7 @@ pub(crate) mod tests {
       build.fee_rate = FeeRate::new(20_000, mask).unwrap();
       let tx = signable(vec![owd], &build, build.destinations.clone(), fresh_outgoing_view_key())
         .unwrap()
-        .sign(&mut OsRng, &build.spend)
+        .sign(&mut OsRng, &keys.spend_scalar().unwrap())
         .unwrap();
       (checked_fee(&build.fee_rate, &tx), 20_000u128 * tx.weight() as u128)
     };

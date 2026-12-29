@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_domain/testing.dart';
@@ -49,6 +50,40 @@ class _IndexedAddressBackend extends FakeMoneroBackend {
     await super.address(wallet, accountIndex: accountIndex, addressIndex: addressIndex);
     // Index 0 of account 0 is the primary address; anything else is a subaddress.
     return addressIndex == 0 ? '4${'0' * 94}' : '8${'$addressIndex' * 94}';
+  }
+}
+
+/// One that has no address to be paid to past the last subaddress, nor for
+/// [broken], and scans for those it gave out, as the oxide backend.
+class _LimitedBackend extends _IndexedAddressBackend {
+  int? broken;
+  bool namesPayments = true;
+  int _highest = 0;
+
+  /// The last subaddress it scans for.
+  int get scansTo =>
+      min(_highest + MoneroConsts.subaddressLookahead, MoneroConsts.maxSubaddressIndex);
+
+  @override
+  Future<String> address(NativeHandle wallet, {int accountIndex = 0, int addressIndex = 0}) {
+    if (addressIndex > MoneroConsts.maxSubaddressIndex || addressIndex == broken) {
+      throw StateError('no address at $addressIndex');
+    }
+    _highest = max(_highest, addressIndex);
+    return super.address(wallet, accountIndex: accountIndex, addressIndex: addressIndex);
+  }
+
+  @override
+  Future<String> paidAddress(
+    NativeHandle wallet, {
+    int accountIndex = 0,
+    int addressIndex = 0,
+  }) async {
+    if (!namesPayments) return '';
+    if (addressIndex <= scansTo) {
+      return address(wallet, accountIndex: accountIndex, addressIndex: addressIndex);
+    }
+    return super.address(wallet, accountIndex: accountIndex, addressIndex: addressIndex);
   }
 }
 
@@ -428,6 +463,217 @@ void main() {
       await wallet.load();
 
       expect(wallet.unusedSubaddressIndex, 1);
+    });
+  });
+
+  group('an index there is no address for', () {
+    const last = MoneroConsts.maxSubaddressIndex;
+    const key = 'xmr_unusedSubaddressIndex';
+    final primary = '4${'0' * 94}';
+    late _LimitedBackend limited;
+
+    setUp(() {
+      wallet.dispose();
+      backend = limited = _LimitedBackend();
+      wallet = MoneroWallet(backend: backend)..postJson = (_, _) async => 200;
+    });
+
+    Future<int?> saved() => SharedPreferencesService.get<int>(key);
+
+    for (final type in ['node', 'lws']) {
+      test('does not keep the wallet from opening, and is picked again ($type)', () async {
+        for (final index in [last + 1, last + 2, 1 << 40, -3]) {
+          await SharedPreferencesService.set<int>(key, index);
+          await SharedPreferencesService.set<bool>('xmr_serverSupportsSubaddresses', true);
+          await SharedPreferencesService.set<bool>('xmr_unusedSubaddressIndexIsSupported', true);
+
+          await openWallet(type: type);
+          expect(wallet.isLoaded, isTrue, reason: '$index');
+          expect(wallet.getReceiveAddress(), primary, reason: '$index');
+
+          backend.transactions = [_received(hash: 'a', index: 7)];
+          await wallet.loadTxHistory();
+          expect(wallet.unusedSubaddress?.index, 8, reason: '$index');
+          expect(await saved(), 8, reason: '$index');
+
+          await wallet.setUnusedSubaddressIndex(null);
+          await wallet.close();
+        }
+      });
+
+      test('a payment far ahead is no reason to hand out the one after it ($type)', () async {
+        // Whoever has the view key can pay to any subaddress. A wallet restored
+        // from the phrase would not look for payments that far ahead.
+        backend.transactions = [
+          _received(hash: 'ours', index: 4),
+          _received(hash: 'far', index: last),
+          _received(hash: 'farther', index: 5 + MoneroConsts.subaddressLookahead + 1),
+        ];
+        await openWallet(type: type);
+        await wallet.loadTxHistory();
+        expect(wallet.unusedSubaddressIndex, 5);
+      });
+
+      test('a restored wallet catches up with a dense history ($type)', () async {
+        // Newest first, and each within what a restore looks ahead.
+        backend.transactions = [
+          for (final index in [720, 530, 340, 150]) _received(hash: '$index', index: index),
+        ];
+        await openWallet(type: type);
+        await wallet.loadTxHistory();
+        expect(wallet.unusedSubaddressIndex, 721);
+      });
+
+      test('after the last subaddress, that one is shown as a used one ($type)', () async {
+        await openWallet(type: type);
+        await wallet.setServerSupportsSubaddresses(true);
+        await wallet.setUnusedSubaddressIndex(last, isSupported: true);
+        expect(wallet.unusedSubaddress?.index, last);
+
+        backend.transactions = [
+          _received(hash: 'last', index: last),
+          // An earlier version could find one there.
+          _received(hash: 'beyond', index: last + 150),
+        ];
+        await wallet.loadTxHistory();
+        expect(wallet.unusedSubaddress?.index, last);
+        expect(wallet.unusedSubaddressIndexIsSupported, isFalse);
+
+        // And at the next start.
+        await wallet.close();
+        await openWallet(type: type);
+        expect(wallet.unusedSubaddress?.index, last);
+        await wallet.loadTxHistory();
+        expect(wallet.unusedSubaddress?.index, last);
+        expect(wallet.unusedSubaddressIndexIsSupported, isFalse);
+      });
+    }
+
+    /// The history read once the wallet is synced: all there is.
+    Future<void> sync(List<NativeTxInfo> history) async {
+      backend.transactions = history;
+      backend.synchronizedValue = true;
+      await wallet.load();
+      // Node mode reads how far its scan is in a poll.
+      await wallet.pollSyncStatus();
+      expect((wallet.isSynced, wallet.isConnected), (true, true));
+    }
+
+    Future<void> changeServer({String type = 'lws'}) async {
+      await wallet.close();
+      backend.synchronizedValue = false;
+      await openWallet(type: type);
+      await wallet.setServerSupportsSubaddresses(true);
+    }
+
+    final farPayments = [for (var i = 200; i <= last; i += 200) _received(hash: 'far$i', index: i)];
+
+    for (final type in ['node', 'lws']) {
+      test('an index that one list moved far on comes back with the next ($type)', () async {
+        // Each within the lookahead of the one before, as no wallet was ever paid.
+        await openWallet();
+        await sync([_received(hash: 'ours', index: 4), ...farPayments]);
+        expect(wallet.unusedSubaddress?.index, last);
+
+        await changeServer(type: type);
+        await sync([_received(hash: 'ours', index: 4)]);
+        expect(wallet.unusedSubaddress?.index, 5);
+      });
+
+      test('nor is one address shown for every payment from then on ($type)', () async {
+        await openWallet();
+        await sync(farPayments);
+        await changeServer(type: type);
+        final shown = <int>[];
+        for (var i = 0; i < 3; i++) {
+          final index = wallet.unusedSubaddress!.index;
+          shown.add(index);
+          await sync([_received(hash: 'p$i', index: index)]);
+        }
+        expect(shown, [last, 1, 2]);
+      });
+
+      test('an address that was shown is scanned for at the next server ($type)', () async {
+        await openWallet();
+        await wallet.setServerSupportsSubaddresses(true);
+        // As the backend lists them: in no order of index.
+        final listed = [_received(hash: 'ours', index: 4), ...farPayments]..shuffle(Random(7));
+        final shown = <int>{};
+        for (var read = 0; read < 3; read++) {
+          await sync(listed);
+          shown.add(wallet.unusedSubaddress!.index);
+        }
+        expect(shown, contains(last), reason: 'a used one, as there is none after it');
+        await changeServer(type: type);
+        await sync([_received(hash: 'ours', index: 4)]);
+        expect(shown.where((index) => index > limited.scansTo), isEmpty);
+      });
+
+      test('an address the history names does not widen the scan ($type)', () async {
+        await openWallet(type: type);
+        await wallet.setServerSupportsSubaddresses(true);
+        final listed = [_received(hash: 'ours', index: 4), _received(hash: 'far', index: 90000)];
+        // The list of used addresses names those that the history has no name for.
+        for (final named in [false, true]) {
+          limited.namesPayments = named;
+          await sync(listed);
+          expect(wallet.txHistory.every((tx) => tx.recipients.isNotEmpty), named);
+          limited.namesPayments = true;
+          expect(await wallet.loadUsedReceiveAddresses(), hasLength(2));
+          expect(limited.scansTo, 5 + MoneroConsts.subaddressLookahead);
+        }
+      });
+    }
+
+    test('an index a little further than the history knows of stays', () async {
+      await openWallet(type: 'node');
+      await wallet.setServerSupportsSubaddresses(true);
+      await wallet.setUnusedSubaddressIndex(4 + MoneroConsts.subaddressLookahead);
+      await sync([_received(hash: 'a', index: 4)]);
+      expect(wallet.unusedSubaddress?.index, 4 + MoneroConsts.subaddressLookahead);
+    });
+
+    test('addresses that were each shown and paid are not shown again', () async {
+      // The next server knows of no payment to a subaddress, as monero-lws does
+      // not unless it is asked to scan them, and says that it is synced.
+      await openWallet(type: 'node');
+      await sync([for (var i = 1; i <= 300; i++) _received(hash: '$i', index: i)]);
+      expect(wallet.unusedSubaddressIndex, 301);
+      await changeServer();
+      await sync([_received(hash: 'primary', index: 0)]);
+      expect(wallet.unusedSubaddress?.index, 301);
+
+      // Another wallet in its place starts from its own.
+      await wallet.setAsideFiles('stamp');
+      await changeServer(type: 'node');
+      await sync([_received(hash: 'primary', index: 0)]);
+      expect(wallet.unusedSubaddress?.index, 1);
+    });
+
+    test('is not saved', () async {
+      await openWallet(type: 'node');
+      await wallet.setServerSupportsSubaddresses(true);
+      await wallet.setUnusedSubaddressIndex(3, isSupported: true);
+      await expectLater(wallet.setUnusedSubaddressIndex(last + 1), throwsStateError);
+      expect((await saved(), wallet.unusedSubaddress?.index), (3, 3));
+
+      // A read of the history goes on without it.
+      limited.broken = 4;
+      backend.transactions = [_received(hash: 'a', index: 3)];
+      await wallet.loadTxHistory();
+      expect(wallet.txHistory, hasLength(1));
+      expect((await saved(), wallet.unusedSubaddress?.index), (3, 3));
+    });
+
+    test('whatever the backend has against it, the primary address is shown', () async {
+      await openWallet(type: 'node');
+      await wallet.setServerSupportsSubaddresses(true);
+      await wallet.setUnusedSubaddressIndex(3, isSupported: true);
+      await wallet.close();
+      limited.broken = 3;
+      await openWallet(type: 'node');
+      expect(wallet.isLoaded, isTrue);
+      expect(wallet.getReceiveAddress(), primary);
     });
   });
 

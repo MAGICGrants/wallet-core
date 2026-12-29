@@ -55,6 +55,7 @@ void main() {
     final checklist = SecurityChecklist(
       autoBackupOn: () async => null,
       securityKeysOn: () async => keys(),
+      serversOnTor: () => true,
       clock: () => _now,
     );
     addTearDown(checklist.dispose);

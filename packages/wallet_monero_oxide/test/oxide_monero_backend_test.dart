@@ -273,6 +273,29 @@ void main() {
     ]);
   });
 
+  test('an address to be paid to, and one that a payment came to', () async {
+    answer = '8a';
+    expect(await backend.address(wallet, addressIndex: 5), '8a');
+    expectCall('wallet.address', {'wallet': 8, 'account': 0, 'index': 5});
+    calls.clear();
+    expect(await backend.paidAddress(wallet, accountIndex: 1, addressIndex: 6), '8a');
+    expectCall('wallet.paid_address', {'wallet': 8, 'account': 1, 'index': 6});
+  });
+
+  test('a build that a refused send stopped, by its word, until the user is told', () async {
+    const tx = NativeHandle(12);
+    for (final (word, stopped) in [('refused_went_out', true), ('other', false), ('', false)]) {
+      answer = word;
+      calls.clear();
+      expect(await backend.stoppedByRefusedSend(tx), stopped);
+      expectCall('tx.error_kind', {'tx': 12});
+    }
+    answer = null;
+    calls.clear();
+    await backend.toldOfRefusedSends(wallet);
+    expectCall('wallet.told_of_refused', {'wallet': 8});
+  });
+
   test('background sync: the key comes from the native side', () async {
     answer = 'the-key';
     expect(

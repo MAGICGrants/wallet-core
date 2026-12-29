@@ -1,3 +1,4 @@
+import 'package:wallet_infra/wallet_infra.dart' show RequestNotSentException;
 import 'package:web3dart/crypto.dart';
 
 import 'ethereum_rpc_api.dart';
@@ -43,6 +44,10 @@ class FakeEthereumRpc implements EthereumRpcApi {
   /// which is what a node returns before the transaction is mined.
   final Map<String, EthReceipt> receipts = {};
 
+  /// Transactions the node has, by hash; see [hasTransaction]. One with a
+  /// receipt counts too.
+  final Set<String> known = {};
+
   /// Every token `Transfer` on chain; [tokenAt] serves those in its range that
   /// involve its address.
   final List<EthTransferLog> logs = [];
@@ -80,6 +85,15 @@ class FakeEthereumRpc implements EthereumRpcApi {
   void configure({required String url, int? socksPort}) {
     configurations.add((url: url, socksPort: socksPort));
     _url = url.startsWith('http') ? url : 'https://$url';
+    _disconnected = false;
+  }
+
+  bool _disconnected = false;
+
+  @override
+  void disconnect() {
+    _url = null;
+    _disconnected = true;
   }
 
   @override
@@ -120,7 +134,7 @@ class FakeEthereumRpc implements EthereumRpcApi {
 
   @override
   Future<String> sendRawTransaction(String rawHex) async {
-    broadcasts.add(rawHex);
+    if (!_disconnected) broadcasts.add(rawHex);
     final hash = broadcastHash ?? '0x${bytesToHex(keccak256(hexToBytes(rawHex)))}';
     return _guard('sendRawTransaction', hash);
   }
@@ -128,6 +142,10 @@ class FakeEthereumRpc implements EthereumRpcApi {
   @override
   Future<EthReceipt?> getTransactionReceipt(String hash) async =>
       _guard('getTransactionReceipt', receipts[hash]);
+
+  @override
+  Future<bool> hasTransaction(String hash) async =>
+      _guard('hasTransaction', known.contains(hash) || receipts.containsKey(hash));
 
   @override
   Future<({BigInt balance, int nonce})> accountAt(String address, int block) async {
@@ -178,6 +196,7 @@ class FakeEthereumRpc implements EthereumRpcApi {
   }
 
   T _guard<T>(String member, T value) {
+    if (_disconnected) throw const RequestNotSentException('RPC URL not configured');
     calls.add(member);
     final error = failing[member];
     if (error != null) throw error;

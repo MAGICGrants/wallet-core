@@ -51,6 +51,15 @@ class TorSettingsService {
   /// whatever the user actually chose.
   Future<void> ensureLoaded() => _loaded ??= loadSettings();
 
+  /// Loads them again, for an isolate that outlives a change made in another
+  /// one ([SharedPreferencesService.reload] first). Stops the built-in Tor of
+  /// this isolate when it is no longer the chosen mode, as [save] does.
+  Future<void> reload() async {
+    final previous = _torMode;
+    await (_loaded = loadSettings());
+    await _stopBuiltInAfter(previous);
+  }
+
   Future<void> loadSettings() async {
     final torModeString = await SharedPreferencesService.get<String>(InfraPreferenceKeys.torMode);
     final socksPortString = await SharedPreferencesService.get<String>(
@@ -108,12 +117,17 @@ class TorSettingsService {
           (Object e) => log(LogLevel.warn, 'Built-in Tor start failed: $e'),
         ),
       );
-    } else if (previous == TorMode.builtIn) {
-      try {
-        await stopBuiltIn();
-      } catch (e) {
-        log(LogLevel.warn, 'Built-in Tor stop failed: $e');
-      }
+    } else {
+      await _stopBuiltInAfter(previous);
+    }
+  }
+
+  Future<void> _stopBuiltInAfter(TorMode previous) async {
+    if (previous != TorMode.builtIn || _torMode == TorMode.builtIn) return;
+    try {
+      await stopBuiltIn();
+    } catch (e) {
+      log(LogLevel.warn, 'Built-in Tor stop failed: $e');
     }
   }
 

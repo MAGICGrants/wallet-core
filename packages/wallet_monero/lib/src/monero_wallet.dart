@@ -143,6 +143,12 @@ class MoneroWallet extends CryptoWallet {
 
   bool? _serverSupportsSubaddresses;
   int? _unusedSubaddressIndex;
+
+  /// The first subaddress index not paid yet with every one before it paid: those
+  /// were each shown in their turn. Never lowered, so that a server that does not
+  /// know of payments to subaddresses does not have them shown again.
+  int _subaddressIndexInTurn = 1;
+
   bool? _unusedSubaddressIndexIsSupported;
 
   bool? get serverSupportsSubaddresses => _serverSupportsSubaddresses;
@@ -1007,14 +1013,16 @@ class MoneroWallet extends CryptoWallet {
       // `store`, so a timer-driven
       // `store()` landing in the middle could be two writers on the same
       // files. Re-entrant, so the connection-change rebuild can still call the
-      // open path inside its own suspension.
+      // open path inside its own suspension. Not for long, since a lock waits
+      // for an open ([takingKeys]): a connect still waiting for its server does
+      // not touch the files.
       await runWithSyncSuspended(() async {
         if (enabled) {
           await _setUpBackgroundSync(wallet, password);
         } else {
           await _tearDownBackgroundSync(wallet, password);
         }
-      });
+      }, patience: CryptoWallet.lockPatience);
     } catch (e) {
       walletLog(LogLevel.warn, 'background sync setup skipped: ${e.runtimeType}');
     }
@@ -1357,10 +1365,16 @@ class MoneroWallet extends CryptoWallet {
   /// detects that a rebuild is needed; this performs it.
   @override
   Future<void> applyConnectionChange({required String password}) async {
+    final since = locks;
     if (await needsRebuildForCurrentConnection()) {
       // Hold the refresh/connection timers off while the native wallet is closed
-      // and reopened: a timer-driven store() racing the close is a use-after-free.
-      await runWithSyncSuspended(() => _rebuildForConnectionType(password));
+      // and reopened: a timer-driven store() racing the close would find it gone.
+      await runWithSyncSuspended(() async {
+        // A lock came during the wait, and has the wallet: the next unlock
+        // opens it in the new mode.
+        if (locks != since) return;
+        await takingKeys(() => _rebuildForConnectionType(password));
+      });
     }
     await load();
   }
@@ -1494,13 +1508,22 @@ class MoneroWallet extends CryptoWallet {
     if (wallet == null || !_isNodeMode || _isBackgroundWallet) return false;
     if (_inBackgroundMode) return true;
     final timer = Stopwatch()..start();
-    final ok = await runWithSyncSuspended(() => _backend.startBackgroundSync(wallet));
+    // Ends the scan and whatever else waits for the node, so that the lock does
+    // not. Scanning goes on from here, with the view key.
+    await _backend.pauseRefresh(wallet);
+    final ok = await runWithSyncSuspended(
+      () => _backend.startBackgroundSync(wallet),
+      patience: CryptoWallet.lockPatience,
+    );
     if (!ok) {
       walletLog(LogLevel.warn, 'startBackgroundSync failed: ${await _walletError()}');
       return false;
     }
+    // A full lock closed it meanwhile. The mode was that wallet's, not the next's.
+    if (!identical(_wallet, wallet)) return false;
     _inBackgroundMode = true;
     _backgroundModeFrom = syncedHeight;
+    if (_daemonInitialised) await _backend.startRefresh(wallet);
     walletLog(LogLevel.info, 'Background mode on in ${timer.elapsedMilliseconds}ms.');
     return true;
   }
@@ -1528,8 +1551,11 @@ class MoneroWallet extends CryptoWallet {
     if (wallet == null) return false;
     if (!_inBackgroundMode) return true;
     final timer = Stopwatch()..start();
+    // As in [startBackgroundMode]: an unlock waits for no node either.
+    await _backend.pauseRefresh(wallet);
     final ok = await runWithSyncSuspended(
       () => _backend.stopBackgroundSync(wallet, walletPassword: password),
+      patience: CryptoWallet.lockPatience,
     );
     if (!ok) {
       walletLog(LogLevel.warn, 'stopBackgroundSync failed: ${await _walletError()}');
@@ -1537,6 +1563,7 @@ class MoneroWallet extends CryptoWallet {
     }
     final replayed = timer.elapsedMilliseconds;
     _inBackgroundMode = false;
+    if (_daemonInitialised) await _backend.startRefresh(wallet);
     await refreshTxHistory();
     final from = _backgroundModeFrom;
     final blocks = from == null ? '?' : '${(syncedHeight ?? from) - from}';
@@ -1547,6 +1574,12 @@ class MoneroWallet extends CryptoWallet {
     );
     _backgroundModeFrom = null;
     return true;
+  }
+
+  @override
+  Future<void> stopNetworkWork() async {
+    final wallet = _wallet;
+    if (wallet != null) await _backend.pauseRefresh(wallet);
   }
 
   /// Stops the native scan thread so [pauseSyncAndStore] can checkpoint.
@@ -1572,6 +1605,9 @@ class MoneroWallet extends CryptoWallet {
   Future<void> setAsideFiles(String stamp) async {
     await _closeOpenWallet();
     await AsideFiles.setAside(await super.walletPasswordFilePaths(), stamp);
+    // The next wallet can be another phrase's; one of this phrase counts it again.
+    await SharedPreferencesService.remove(prefKey('subaddressIndexInTurn'));
+    _subaddressIndexInTurn = 1;
     if (await _probe() != MoneroWalletPresence.current) return;
     await _backend.setAsideWallet(await resolveWalletPath());
     // It was the old wallet's copy that this opened.
@@ -1585,6 +1621,7 @@ class MoneroWallet extends CryptoWallet {
       'serverSupportsSubaddresses',
       'unusedSubaddressIndex',
       'unusedSubaddressIndexIsSupported',
+      'subaddressIndexInTurn',
     ]) {
       await SharedPreferencesService.remove(prefKey(key));
     }
@@ -1599,6 +1636,7 @@ class MoneroWallet extends CryptoWallet {
     _serverSupportsSubaddresses = null;
     _unusedSubaddressIndex = null;
     _unusedSubaddressIndexIsSupported = null;
+    _subaddressIndexInTurn = 1;
     _primaryAddress = '';
     _subaddressCache = null;
     _usedSubaddresses.clear();
@@ -2349,7 +2387,7 @@ class MoneroWallet extends CryptoWallet {
         .toList();
     if (indices.isEmpty) return const [];
 
-    final address = await _backend.address(
+    final address = await _backend.paidAddress(
       wallet,
       accountIndex: info.subaddrAccount,
       addressIndex: indices.first,
@@ -2598,7 +2636,7 @@ class MoneroWallet extends CryptoWallet {
     if (known != null) return known;
     final wallet = _wallet;
     if (wallet == null) return null;
-    final address = await _backend.address(wallet, accountIndex: 0, addressIndex: index);
+    final address = await _backend.paidAddress(wallet, accountIndex: 0, addressIndex: index);
     if (address.isNotEmpty) _usedSubaddresses[index] = address;
     return address;
   }
@@ -2728,6 +2766,13 @@ class MoneroWallet extends CryptoWallet {
     final error = await _backend.pendingTxErrorString(handle);
     if (error.isNotEmpty) {
       walletLog(LogLevel.error, 'Failed to create transaction: $error');
+      if (await _backend.stoppedByRefusedSend(handle)) {
+        throw TxBuildFailure(
+          TxBuildProblem.refusedPaymentWentOut,
+          detail: error,
+          onShown: () => _backend.toldOfRefusedSends(wallet),
+        );
+      }
       // Without a connection a build fails for want of fees, a login or
       // decoys, in the transport's words (lwsf's "Tx construction: ...", a
       // bare socket error), which tell the user nothing. An account awaiting
@@ -2770,7 +2815,8 @@ class MoneroWallet extends CryptoWallet {
         break;
       case CommitOutcome.refused:
         walletLog(LogLevel.error, 'commit refused');
-        // Nothing moved; the server's reason is for the user to act on.
+        // The server's reason is for the user to act on. What the backend does
+        // about paying again is at [CommitOutcome.refused].
         throw FormatException(await _backend.pendingTxErrorString(pending.handle));
       case CommitOutcome.notSent:
         walletLog(LogLevel.error, 'commit not sent');
@@ -2903,9 +2949,24 @@ class MoneroWallet extends CryptoWallet {
     _unusedSubaddressIndexIsSupported = await SharedPreferencesService.get<bool>(
       prefKey('unusedSubaddressIndexIsSupported'),
     );
+    _subaddressIndexInTurn =
+        await SharedPreferencesService.get<int>(prefKey('subaddressIndexInTurn')) ?? 1;
+    // One no address goes with, which an earlier version could save, is
+    // forgotten; the next read of the history picks one again.
+    final index = _effectiveSubaddressIndex;
+    if (index != null && (index < 0 || index > MoneroConsts.maxSubaddressIndex)) {
+      walletLog(LogLevel.warn, 'The saved subaddress index is out of range; picking it again.');
+      _unusedSubaddressIndex = null;
+      await SharedPreferencesService.remove(prefKey('unusedSubaddressIndex'));
+    }
   }
 
+  /// Throws, with nothing changed, when the backend has no address for it: a
+  /// saved index would come back at every start.
   Future<void> setUnusedSubaddressIndex(int? index, {bool? isSupported}) async {
+    final address = await _subaddressToShow(
+      _effectiveIndex(index, isSupported ?? _unusedSubaddressIndexIsSupported),
+    );
     _unusedSubaddressIndex = index;
     if (index == null) {
       await SharedPreferencesService.remove(prefKey('unusedSubaddressIndex'));
@@ -2921,8 +2982,7 @@ class MoneroWallet extends CryptoWallet {
       );
     }
 
-    // After both fields are settled, because the address depends on each.
-    await _refreshSubaddressCache();
+    _subaddressCache = address;
     notifyListeners();
   }
 
@@ -2933,31 +2993,39 @@ class MoneroWallet extends CryptoWallet {
   }
 
   /// The address index [getReceiveAddress] should hand out, or null.
-  ///
-  /// When the server could not provision the next index, fall back one:
-  /// normally the highest index known to have received, which the server
-  /// already scans, and which the receive screen then says is a used address. Handing out an
-  /// unprovisioned subaddress means the payment arrives and the light-wallet
-  /// server never reports it.
-  int? get _effectiveSubaddressIndex {
-    final index = _unusedSubaddressIndex;
-    if (index == null) return null;
-    return _unusedSubaddressIndexIsSupported == false ? index - 1 : index;
-  }
+  int? get _effectiveSubaddressIndex =>
+      _effectiveIndex(_unusedSubaddressIndex, _unusedSubaddressIndexIsSupported);
+
+  /// When the server could not provision the next index, or there is none after
+  /// [MoneroConsts.maxSubaddressIndex], fall back one: normally the highest
+  /// index known to have received, which the server already scans, and which the
+  /// receive screen then says is a used address. Handing out an unprovisioned
+  /// subaddress means the payment arrives and the light-wallet server never
+  /// reports it.
+  static int? _effectiveIndex(int? index, bool? isSupported) =>
+      index != null && isSupported == false ? index - 1 : index;
 
   /// Resolves the current subaddress once, so the synchronous
-  /// [getReceiveAddress] has something to return.
+  /// [getReceiveAddress] has something to return. With no address for it the
+  /// primary address is what there is to show: that must not keep the wallet
+  /// from opening.
   Future<void> _refreshSubaddressCache() async {
-    final wallet = _wallet;
-    final index = _effectiveSubaddressIndex;
-    // `< 1`, not `< 0`: index 0 of account 0 is the primary address, which
-    // `_effectiveSubaddressIndex` reaches by stepping back from index 1. It is
-    // not a subaddress and must never be cached as one.
-    if (wallet == null || index == null || index < 1) {
+    try {
+      _subaddressCache = await _subaddressToShow(_effectiveSubaddressIndex);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'No address for the saved subaddress index: ${e.runtimeType}');
       _subaddressCache = null;
-      return;
     }
-    _subaddressCache = await _backend.address(wallet, accountIndex: 0, addressIndex: index);
+  }
+
+  /// The subaddress at [index], or null when there is none to show.
+  Future<String?> _subaddressToShow(int? index) async {
+    final wallet = _wallet;
+    // `< 1`, not `< 0`: index 0 of account 0 is the primary address, which
+    // `_effectiveIndex` reaches by stepping back from index 1. It is not a
+    // subaddress and must never be cached as one.
+    if (wallet == null || index == null || index < 1) return null;
+    return _backend.address(wallet, accountIndex: 0, addressIndex: index);
   }
 
   /// Whether this server can serve subaddresses at all.
@@ -2984,6 +3052,15 @@ class MoneroWallet extends CryptoWallet {
   /// provision it: the one after the highest index of account 0 known to have
   /// received, or 1 when none has (index 0 is the primary address).
   ///
+  /// Only as far as a restore from the phrase would find: in steps of
+  /// [MoneroConsts.subaddressLookahead] at most. A payment listed further ahead
+  /// counts towards the balance like any other, but an address handed out after
+  /// it would not be found again. Once the history is whole ([_historyIsWhole])
+  /// that is counted from the start, and an index that is further than the
+  /// lookahead past where it ends goes back there. After
+  /// [MoneroConsts.maxSubaddressIndex] there is none, and that one is shown
+  /// again, as a used one.
+  ///
   /// Handing out a fresh index per payment is the whole point of subaddresses;
   /// reusing one links the two payments to each other for the sender. So the
   /// index goes one past the highest used, never back into a gap below it: a
@@ -2993,27 +3070,43 @@ class MoneroWallet extends CryptoWallet {
   /// was paid. "Known to have received" is the transaction history; a spend
   /// from a subaddress names its index too, and it received first.
   ///
-  /// Both histories count: the one last read from the wallet, and [txHistory],
-  /// the one shown. At startup the second is the list saved last run, and the
-  /// first is empty until a light-wallet server answers.
+  /// Until then both histories count: the one last read from the wallet, and
+  /// [txHistory], the one shown. At startup the second is the list saved last
+  /// run, and the first is empty until a light-wallet server answers.
   Future<void> loadUnusedSubaddressIndex() async {
-    var highestUsed = 0;
-    for (final tx in [...txHistory, ...readTxHistory()]) {
-      if (tx.accountIndex != 0) continue;
-      for (final index in tx.subaddrIndexList) {
-        if (index > highestUsed) highestUsed = index;
-      }
+    final current = _unusedSubaddressIndex;
+    final whole = _historyIsWhole;
+    final used = {
+      for (final tx in [if (!whole) ...txHistory, ...readTxHistory()])
+        if (tx.accountIndex == 0) ...tx.subaddrIndexList,
+    };
+    if (whole) await _countInTurn(used);
+
+    var highestUsed = _subaddressIndexInTurn - 1;
+    var reached = whole || current == null || current < highestUsed ? highestUsed : current;
+    for (final index in used.toList()..sort()) {
+      if (index > reached + MoneroConsts.subaddressLookahead) break;
+      if (index > MoneroConsts.maxSubaddressIndex) break;
+      if (index > highestUsed) highestUsed = index;
+      if (index > reached) reached = index;
     }
     var nextSubaddrIndex = highestUsed + 1;
 
-    // The index only ever moves forward: the history can be incomplete, and a
-    // subaddress already shown may have been handed out. Never regress it. The
-    // index pref is shared across LWS and node, so right after an LWS→node
-    // switch the node's not-yet-synced (empty) history would otherwise reset
-    // it to 1 and hand out an already-used address until the next restart.
-    final current = _unusedSubaddressIndex;
-    if (current != null && current > nextSubaddrIndex) {
+    // Otherwise the index only ever moves forward: the history can be incomplete,
+    // and a subaddress already shown may have been handed out. The index pref is
+    // shared across LWS and node, so right after an LWS→node switch the node's
+    // not-yet-synced (empty) history would otherwise reset it to 1 and hand out
+    // an already-used address until the next restart.
+    final inReach = !whole || (current ?? 0) <= highestUsed + MoneroConsts.subaddressLookahead;
+    if (current != null && current > nextSubaddrIndex && inReach) {
       nextSubaddrIndex = current;
+    }
+
+    if (nextSubaddrIndex > MoneroConsts.maxSubaddressIndex) {
+      if (current != nextSubaddrIndex || _unusedSubaddressIndexIsSupported != false) {
+        await _moveSubaddressIndex(nextSubaddrIndex, isSupported: false);
+      }
+      return;
     }
 
     // A node provisions nothing; every index is already scannable. Asserted
@@ -3027,7 +3120,7 @@ class MoneroWallet extends CryptoWallet {
     // server" about a node that has no such limit.
     if (_isNodeMode) {
       if (_unusedSubaddressIndex != nextSubaddrIndex || _unusedSubaddressIndexIsSupported != true) {
-        await setUnusedSubaddressIndex(nextSubaddrIndex, isSupported: true);
+        await _moveSubaddressIndex(nextSubaddrIndex, isSupported: true);
       }
       return;
     }
@@ -3039,6 +3132,31 @@ class MoneroWallet extends CryptoWallet {
       await setUnusedSubaddressIndex(nextSubaddrIndex, isSupported: isSupported);
     } catch (e) {
       walletLog(LogLevel.warn, 'unused subaddress probe failed: ${e.runtimeType}');
+    }
+  }
+
+  /// Whether the history just read from the wallet is all there is: synced with a
+  /// server that answers, and none of it waiting for that server's operator.
+  bool get _historyIsWhole => isSynced && isConnected && _lwsPendingApproval == null;
+
+  /// Moves [_subaddressIndexInTurn] on over the [used] indexes that follow it.
+  Future<void> _countInTurn(Set<int> used) async {
+    var next = _subaddressIndexInTurn;
+    while (next <= MoneroConsts.maxSubaddressIndex && used.contains(next)) {
+      next++;
+    }
+    if (next == _subaddressIndexInTurn) return;
+    _subaddressIndexInTurn = next;
+    await SharedPreferencesService.set<int>(prefKey('subaddressIndexInTurn'), next);
+  }
+
+  /// [setUnusedSubaddressIndex] for a read of the history, which does not fail
+  /// because an address could not be made: the one shown stays.
+  Future<void> _moveSubaddressIndex(int index, {required bool isSupported}) async {
+    try {
+      await setUnusedSubaddressIndex(index, isSupported: isSupported);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'No address for the next subaddress index: ${e.runtimeType}');
     }
   }
 

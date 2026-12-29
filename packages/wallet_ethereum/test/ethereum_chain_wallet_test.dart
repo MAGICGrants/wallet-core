@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -134,6 +135,119 @@ void main() {
       expect(sepolia.aliasNetwork, isEmpty);
       expect(sepolia.fiatBaseSymbol, 'ETH');
       expect(wallet.aliasNetwork, 'eth');
+    });
+  });
+
+  group('a lock', () {
+    test('during a save does not leave a file without the phrase', () async {
+      final file = File('${tmp.path}/${WalletAppConfig.instance.walletFileNamer('ETH')}');
+      for (final lock in <Future<void> Function()>[
+        wallet.enterViewOnly,
+        wallet.close,
+        // The part of a lock that counts, at the worst moment.
+        // ignore: invalid_use_of_protected_member
+        () async => wallet.forgetSpendKeys(),
+      ]) {
+        await restore();
+        final saving = wallet.store();
+        await lock();
+        await saving;
+        final saved = await WalletFileCrypto.decryptJsonFromBase64(
+          (await file.readAsString()).trim(),
+          _password,
+        ) as Map<String, dynamic>;
+        expect(saved['mnemonic'], _mnemonic);
+        await wallet.close();
+      }
+    });
+
+    for (final full in [false, true]) {
+      test('${full ? 'closes' : 'drops the phrase'} with a node that does not answer', () async {
+        final node = _SilentRpc();
+        final w = EthereumWallet(rpc: node, explorer: explorer);
+        addTearDown(w.dispose);
+        await restore(w);
+        await connectAndRefresh(w);
+        expect(await w.store(), isTrue, reason: 'it has the phrase to save');
+        node.silent = true;
+        final refresh = w.refreshTask();
+        await pumpEventQueue();
+
+        await (full ? w.close() : w.enterViewOnly()).timeout(const Duration(seconds: 1));
+        expect(await w.store(), isFalse, reason: 'no phrase and no password');
+        expect(w.isLoaded, !full);
+        node.answer();
+        await refresh;
+        expect(await w.store(), isFalse);
+        expect(w.isLoaded, !full);
+      });
+    }
+
+    test('the unlock after it, the next lock and a delete do not wait for the node', () async {
+      for (final next in <Future<void> Function(EthereumWallet)>[
+        (w) => w.enterViewOnly(),
+        (w) => w.close(),
+        (w) => w.delete(),
+      ]) {
+        final node = _SilentRpc();
+        final w = EthereumWallet(rpc: node, explorer: explorer);
+        addTearDown(w.dispose);
+        await restore(w);
+        await connectAndRefresh(w);
+        node.silent = true;
+        final refresh = w.refreshTask();
+        await pumpEventQueue();
+        await w.enterViewOnly();
+
+        const soon = Duration(seconds: 4);
+        expect(await w.leaveViewOnly(_password).timeout(soon), isTrue);
+        expect(await w.store(), isTrue, reason: 'it has the phrase again');
+        await next(w).timeout(soon);
+        expect(await w.store(), isFalse);
+        node.answer();
+        await refresh;
+      }
+    });
+
+    test('nor for an explorer, whose late answer is not the next wallet\'s', () async {
+      await restore();
+      await connectAndRefresh();
+      wallet.setExplorerConnection(address: 'x.example.com', proxyPort: '', useTor: false);
+      final asked = Completer<void>();
+      final answer = Completer<void>();
+      explorer.before = () {
+        if (!asked.isCompleted) asked.complete();
+        return answer.future;
+      };
+      explorer.transfers = [
+        ExplorerTx(
+          hash: '0xab',
+          from: _theirs,
+          to: _me,
+          valueWei: _twoEth,
+          feeWei: BigInt.zero,
+          blockNumber: 20999999,
+          status: 1,
+          timestamp: 1700000300,
+        ),
+      ];
+      final history = wallet.loadTxHistory(persistCount: false);
+      await asked.future;
+      await wallet.close().timeout(const Duration(seconds: 4));
+
+      explorer.before = null;
+      wallet.setExplorerConnection(address: '', proxyPort: '', useTor: false);
+      await wallet.restoreFromSeed(
+        seed: const Bip39Seed(
+          'legal winner thank year wave sausage worth useful legal winner thank yellow',
+        ),
+        from: RestorePoint.date(DateTime.utc(2026, 3, 14)),
+        password: _password,
+      );
+      answer.complete();
+      await history;
+      await wallet.loadTxHistory(persistCount: false);
+      expect(wallet.txHistory, isEmpty);
     });
   });
 
@@ -753,9 +867,9 @@ void main() {
       expect(rpc.countOf('getTransactionCount'), before + 1);
     });
 
-    test('a node rejection surfaces as rejected, records nothing, and keeps the nonce', () async {
-      // The node answered with an error, so it saw and refused the tx: nothing
-      // moved, the inputs and nonce are untouched.
+    test('a node rejection surfaces as rejected, shows nothing, and keeps the nonce', () async {
+      // The node answered with an error, so it saw the tx and says it refused it:
+      // the history stays as it was, and the next send takes the same nonce.
       await funded();
       final tx = await wallet.createTx(_theirs, BigInt.parse('1000000000000000000'), false);
       rpc.failing['sendRawTransaction'] = EthereumRpcException(
@@ -769,13 +883,12 @@ void main() {
           isA<BroadcastFailure>().having((e) => e.outcome, 'outcome', BroadcastOutcome.rejected),
         ),
       );
-      expect(wallet.txHistory, isEmpty, reason: 'nothing moved, so nothing is recorded');
+      expect(wallet.txHistory, isEmpty, reason: 'as far as the user is told, nothing moved');
 
-      final before = rpc.countOf('getTransactionCount');
-      await wallet.createTx(_theirs, BigInt.parse('1000000000000000000'), false);
+      final next = await wallet.createTx(_theirs, BigInt.parse('1000000000000000000'), false);
       expect(
-        rpc.countOf('getTransactionCount'),
-        before,
+        (next as EthereumPendingTx).nonce,
+        (tx as EthereumPendingTx).nonce,
         reason: 'a refusal does not consume the nonce',
       );
     });
@@ -799,15 +912,13 @@ void main() {
       expect(entry.hash, (tx as EthereumPendingTx).txHash);
       expect(entry.status, TxStatus.unknown);
 
-      // The retry reuses this transaction's slot (cached nonce) rather than
-      // queueing a second, separate payment behind it.
-      final before = rpc.countOf('getTransactionCount');
-      await wallet.createTx(_theirs, BigInt.parse('1000000000000000000'), false);
-      expect(
-        rpc.countOf('getTransactionCount'),
-        before,
-        reason: 'cached nonce reused, not re-fetched',
-      );
+      // The retry reuses this transaction's slot rather than queueing a second,
+      // separate payment behind it, though the node now counts this one.
+      rpc
+        ..minedNonceValue = tx.nonce
+        ..nonceValue = tx.nonce + 1;
+      final next = await wallet.createTx(_theirs, BigInt.parse('1000000000000000000'), false);
+      expect((next as EthereumPendingTx).nonce, tx.nonce);
     });
 
     test('a send that never left the device records nothing and stays retryable', () async {
@@ -839,9 +950,10 @@ void main() {
       expect(entry.status, TxStatus.ok);
     });
 
-    test('an unresolved send is removed once its nonce is mined by another tx', () async {
+    test('an unresolved send is removed once its nonce was long taken by another tx', () async {
       // The lost-reply send never actually landed; a later tx took its nonce. It
-      // must stop showing rather than linger forever.
+      // must stop showing rather than linger forever, but not on the word of one
+      // empty receipt.
       await funded();
       rpc.nonceValue = 5;
       final tx = await wallet.createTx(_theirs, BigInt.parse('1000000000000000000'), false);
@@ -852,9 +964,15 @@ void main() {
       // Nonce 5 is now mined by a different tx, and this one has no receipt.
       rpc.failing.remove('sendRawTransaction');
       rpc.minedNonceValue = 6;
+      for (var block = 0; block < wallet.requiredConfirmations; block++) {
+        await wallet.refresh();
+        await wallet.loadTxHistory();
+        expect(wallet.txHistory.single.status, TxStatus.unknown, reason: '$block blocks on');
+        rpc.blockNumberValue++;
+      }
       await wallet.refresh();
       await wallet.loadTxHistory();
-      expect(wallet.txHistory, isEmpty, reason: 'superseded and never sent, so dropped');
+      expect(wallet.txHistory, isEmpty, reason: 'replaced, so dropped');
     });
 
     test('an unresolved send is kept while its nonce is not yet mined', () async {
@@ -1119,6 +1237,102 @@ void main() {
       expect(dai.connectionAddress, 'https://rpc.example.com');
     });
 
+    group('once the chain coin has another server', () {
+      late WalletManager manager;
+
+      setUp(() async {
+        await restore();
+        await fundedDai();
+        await connectAndRefresh();
+        for (final w in [wallet, dai]) {
+          w.setExplorerConnection(address: 'old.explorer.example', proxyPort: '', useTor: false);
+        }
+        manager = WalletManager(coins: () => [wallet, dai]);
+        // The wallets themselves are closed by the tearDowns around this.
+        rpc.calls.clear();
+        tokenRpc.calls.clear();
+        rpc.configurations.clear();
+        tokenRpc.configurations.clear();
+      });
+
+      Future<void> runTimers() async {
+        for (final w in [wallet, dai]) {
+          await w.checkConnectionTask();
+          await w.refreshTask();
+          await w.refresh();
+        }
+      }
+
+      test('neither asks the old one again while Tor cannot be reached', () async {
+        // External Tor with a port that cannot be one: no proxy to be had.
+        await TorSettingsService.sharedInstance.save(torMode: TorMode.external, socksPort: '0');
+        await manager.saveConnection(
+          'ETH',
+          address: 'new.example.com',
+          proxyPort: '',
+          useTor: true,
+        );
+        await runTimers();
+
+        for (final (w, r) in [(wallet, rpc), (dai, tokenRpc)]) {
+          expect(w.connectionAddress, 'new.example.com');
+          expect(r.calls, isEmpty, reason: w.coinSymbol);
+          expect(r.configurations, isEmpty, reason: w.coinSymbol);
+          expect(w.isConnected, isFalse, reason: w.coinSymbol);
+        }
+      });
+
+      test('both ask the new one, over Tor, though it does not answer at first', () async {
+        await TorSettingsService.sharedInstance.save(torMode: TorMode.external, socksPort: '9150');
+        for (final r in [rpc, tokenRpc]) {
+          r.failing['chainId'] = const SocketException('no answer');
+        }
+        await manager.saveConnection(
+          'ETH',
+          address: 'new.example.com',
+          proxyPort: '',
+          useTor: true,
+        );
+        await runTimers();
+        for (final r in [rpc, tokenRpc]) {
+          r.failing.clear();
+        }
+        for (final w in [wallet, dai]) {
+          await w.refreshTask();
+          expect(w.isConnected, isTrue, reason: w.coinSymbol);
+        }
+        for (final r in [rpc, tokenRpc]) {
+          expect(r.configurations.toSet(), {(url: 'new.example.com', socksPort: 9150)});
+        }
+      });
+
+      test('a payment built before the change is not sent, and leaves nothing behind', () async {
+        final tx = await dai.createTx(_theirs, BigInt.from(1000), false);
+        await manager.saveConnection(
+          'ETH',
+          address: 'new.example.com',
+          proxyPort: '',
+          useTor: false,
+        );
+
+        await expectLater(dai.commitTx(tx, _theirs), throwsA(isA<RequestNotSentException>()));
+        expect(tokenRpc.broadcasts, isEmpty);
+        await dai.loadTxHistory(persistCount: false);
+        expect(dai.txHistory, isEmpty);
+      });
+
+      test('a removed explorer is not asked by the token either', () async {
+        explorer.calls.clear();
+        tokenExplorer.calls.clear();
+        await manager.saveExplorerConnection('ETH', address: '', proxyPort: '', useTor: false);
+        await wallet.loadTxHistory(persistCount: false);
+        await dai.loadTxHistory(persistCount: false);
+        await dai.refreshTask();
+        expect(explorer.calls, isEmpty);
+        expect(tokenExplorer.calls, isEmpty);
+      });
+    });
+
     test('a transfer is a contract call, not a value send', () async {
       await fundedDai();
       final tx = await dai.createTx(_theirs, BigInt.parse('1000000000000000000'), false);
@@ -1298,4 +1512,36 @@ class _CacheSeedWallet extends EthereumWallet {
   _CacheSeedWallet({super.rpc});
 
   void seedEthTxs(String json) => cachePut('cachedEthTxs', json);
+}
+
+/// A node that stops answering when [silent]; [disconnect] ends what waits for
+/// it, as the real client's does.
+class _SilentRpc extends FakeEthereumRpc {
+  bool silent = false;
+  final List<Completer<void>> _waiting = [];
+
+  void answer() {
+    silent = false;
+    for (final c in _waiting) {
+      if (!c.isCompleted) c.complete();
+    }
+  }
+
+  @override
+  Future<int> blockNumber() async {
+    if (silent) {
+      final c = Completer<void>();
+      _waiting.add(c);
+      await c.future;
+    }
+    return super.blockNumber();
+  }
+
+  @override
+  void disconnect() {
+    super.disconnect();
+    for (final c in _waiting) {
+      if (!c.isCompleted) c.completeError(const SocketException('closed'));
+    }
+  }
 }

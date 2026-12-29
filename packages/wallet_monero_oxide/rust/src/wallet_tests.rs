@@ -100,6 +100,41 @@ fn subaddresses_are_handed_out_up_to_the_limit() {
   assert_eq!(w.data.max_subaddress, MAX_SUBADDRESS);
 }
 
+/// The history names the address a payment came to. That does not widen the scan
+/// to it, unless a scan would have got there. One beyond the limit can be in a
+/// scan saved by an earlier version.
+#[test]
+fn naming_the_address_of_a_payment_does_not_widen_the_scan() {
+  let keys = random_keys(Network::Testnet);
+  let address = keys.address(0, 0).unwrap().to_string();
+  let mut w = Wallet::lws_view_only(&address, &keys.secret_view_hex(), 1).unwrap();
+  for index in [MAX_SUBADDRESS + 150, 99_999, 340] {
+    assert_eq!(w.paid_address(0, index).unwrap(), keys.address(0, index).unwrap().to_string());
+    assert_eq!(w.data.max_subaddress, 0);
+  }
+  for index in [150, 340] {
+    w.paid_address(0, index).unwrap();
+    assert_eq!(w.data.max_subaddress, index);
+  }
+}
+
+/// Whoever is shown an address may be paid there, so the scan covers it however
+/// far it is, and also when it was used before.
+#[test]
+fn an_address_that_is_shown_is_scanned_for() {
+  let keys = random_keys(Network::Testnet);
+  let address = keys.address(0, 0).unwrap().to_string();
+  let mut w = Wallet::lws_view_only(&address, &keys.secret_view_hex(), 1).unwrap();
+  let output = crate::send::tests::signed_offline().inputs.remove(0);
+  w.data.outputs = vec![OwnedOutput { subaddress: 99_999, ..output }];
+  for index in [5_000, 99_999] {
+    w.address(0, index).unwrap();
+    assert_eq!(w.data.max_subaddress, index);
+  }
+  w.address(0, 1).unwrap();
+  assert_eq!(w.data.max_subaddress, 99_999);
+}
+
 /// An open wallet holds its file: a second open is refused until the first
 /// is closed, in words nothing reads as a damaged file. Two copies of the app
 /// otherwise each saved their whole state over the other's.
