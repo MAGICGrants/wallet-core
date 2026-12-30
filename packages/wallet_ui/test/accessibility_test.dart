@@ -170,12 +170,14 @@ void main() {
         ),
       );
       expect(find.semantics.byLabel(RegExp(secret)), findsNothing);
-      // The copy chip is named by the field, never by its value.
-      expect(find.semantics.byLabel('Copy Secret View Key'), findsOne);
+      // Nor can it be copied unseen.
+      expect(find.semantics.byLabel('Copy Secret View Key'), findsNothing);
 
       await tester.tap(find.text('Tap to reveal'));
       await tester.pump();
       expect(find.semantics.byLabel(RegExp(secret)), findsOne);
+      // The copy chip is named by the field, never by its value.
+      expect(find.semantics.byLabel('Copy Secret View Key'), findsOne);
       handle.dispose();
     });
   });

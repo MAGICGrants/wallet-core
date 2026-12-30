@@ -54,6 +54,63 @@ class _PollThrowsWallet extends FakeWallet {
   }
 }
 
+/// Says when it lets go of its keys and its files, and can take long to save.
+class _ClosingWallet extends FakeWallet {
+  _ClosingWallet() : super('XMR');
+
+  Completer<void>? saving;
+
+  @override
+  void forgetSpendKeys() {
+    super.forgetSpendKeys();
+    lifecycle.add('keys');
+  }
+
+  @override
+  Future<void> closeFiles() async => lifecycle.add('closed');
+
+  @override
+  Future<bool> store() async {
+    await saving?.future;
+    return super.store();
+  }
+
+  @override
+  Future<void> deleteFiles() {
+    lifecycle.add('deleted');
+    return super.deleteFiles();
+  }
+}
+
+/// A wallet whose backend can say it changed, scanning on the device when
+/// [scanning].
+class _ChangingWallet extends FakeWallet {
+  _ChangingWallet(super.symbol);
+
+  bool scanning = false;
+
+  @override
+  bool get deferStatsUntilSynced => scanning;
+
+  void backendChanged() => readAfterChange();
+
+  Future<void> suspended(Future<void> Function() action) => runWithSyncSuspended(action);
+}
+
+/// A wallet on a full disk.
+class _UnsavableWallet extends FakeWallet {
+  _UnsavableWallet() : super('XMR');
+
+  bool closed = false;
+
+  @override
+  Future<bool> store() async => throw const FileSystemException('No space left on device');
+  @override
+  Future<void> persistCache() async => throw const FileSystemException('No space left on device');
+  @override
+  Future<void> closeFiles() async => closed = true;
+}
+
 void main() {
   late Directory tmp;
 
@@ -281,6 +338,62 @@ void main() {
     });
   });
 
+  group('a read the backend asks for', () {
+    Future<void> settle() async {
+      for (var i = 0; i < 20; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    test('reads at once', () async {
+      final wallet = await readyWallet(of: _ChangingWallet('XMR')) as _ChangingWallet;
+      wallet.backendChanged();
+      await settle();
+      expect(wallet.lifecycle, ['loadAllStats']);
+    });
+
+    test('not during an on-device catch-up the user is watching', () async {
+      // It would stall the scan and save a partial balance over the snapshot.
+      final wallet = await readyWallet(of: _ChangingWallet('XMR')) as _ChangingWallet;
+      wallet.scanning = true;
+      wallet.backendChanged();
+      await settle();
+      expect(wallet.lifecycle, isEmpty);
+    });
+
+    test('but in an unattended run, whose scan is there to find payments', () async {
+      final wallet = _ChangingWallet('XMR')
+        ..markUnattended()
+        ..scanning = true;
+      await readyWallet(of: wallet);
+      wallet.backendChanged();
+      await settle();
+      expect(wallet.lifecycle, ['loadAllStats']);
+    });
+
+    test("a change during a refresh cycle is left to that cycle's own read", () async {
+      final wallet = await readyWallet(of: _ChangingWallet('XMR')) as _ChangingWallet;
+      wallet.setConnectedForTesting(false);
+      final gate = wallet.connectGate = Completer<void>();
+      final cycle = wallet.refreshTask();
+      await settle();
+      wallet.backendChanged();
+      gate.complete();
+      await cycle;
+      await settle();
+      expect(wallet.lifecycle.where((c) => c == 'loadAllStats'), hasLength(1));
+    });
+
+    test('not while the timers are held off', () async {
+      final wallet = await readyWallet(of: _ChangingWallet('XMR')) as _ChangingWallet;
+      await wallet.suspended(() async {
+        wallet.backendChanged();
+        await settle();
+      });
+      expect(wallet.lifecycle, isEmpty);
+    });
+  });
+
   group('the refresh task', () {
     test('a full cycle refreshes, loads stats and checkpoints', () async {
       final wallet = await readyWallet();
@@ -289,6 +402,26 @@ void main() {
       await wallet.refreshTask();
 
       expect(wallet.lifecycle, ['refresh', 'loadAllStats', 'store']);
+    });
+
+    test('checkNow waits out a cycle under way, then runs its own', () async {
+      // An unattended run connects and checks at once; a timer cycle already
+      // inside its connect may have read the server before that, so it is not
+      // enough to join it.
+      final wallet = await readyWallet();
+      wallet.setConnectedForTesting(false);
+      final gate = wallet.connectGate = Completer<void>();
+
+      final timerCycle = wallet.refreshTask();
+      var checked = false;
+      final check = wallet.checkNow().then((_) => checked = true);
+      await Future<void>.delayed(Duration.zero);
+      expect(checked, isFalse, reason: 'the cycle under way has not finished');
+
+      gate.complete();
+      await timerCycle;
+      await check;
+      expect(wallet.refreshCount, 2);
     });
 
     test('it connects first when the connection dropped', () async {
@@ -572,6 +705,87 @@ void main() {
 
       expect(wallet.statsCount, 0, reason: 'deferred until the sync poll flips _isSynced');
     });
+  });
+
+  test('a close lets go of the keys first, and of a connect under way for good', () async {
+    final w = _ClosingWallet()
+      ..setConnection(address: 'node.example.com:18081', proxyPort: '', useTor: false);
+    await w.openExisting(password: 'pw');
+    final gate = w.connectGate = Completer<void>();
+    final connecting = w.connectToDaemon();
+    await pumpEventQueue();
+    w.lifecycle.clear();
+
+    final closing = w.close();
+    await pumpEventQueue();
+    expect(w.lifecycle, contains('keys'));
+    expect(w.lifecycle, isNot(contains('closed')), reason: 'the connect still has the wallet');
+    await closing;
+    expect(w.lifecycle.last, 'closed');
+
+    // It connects after all: to nothing.
+    w.connected = true;
+    gate.complete();
+    await connecting;
+    expect(w.isConnected, isFalse);
+  });
+
+  test('a delete waits for a save under way, which would put a file back', () async {
+    final w = _ClosingWallet();
+    await w.openExisting(password: 'pw');
+    w.saving = Completer<void>();
+    final saved = w.pauseSyncAndStore();
+    await pumpEventQueue();
+    final deleted = w.delete();
+    await pumpEventQueue();
+    expect(w.lifecycle, isNot(contains('deleted')));
+    w.saving!.complete();
+    await Future.wait([saved, deleted]);
+    expect(w.lifecycle.where((c) => c == 'store' || c == 'deleted'), ['store', 'deleted']);
+  });
+
+  test('a lock goes on when nothing can be saved, and says so', () async {
+    final sink = MemoryLogSink();
+    WalletLog.sink = sink;
+    addTearDown(WalletLog.resetForTesting);
+    for (final lock in <Future<void> Function(CryptoWallet)>[
+      (w) => w.close(),
+      (w) => w.enterViewOnly(),
+    ]) {
+      final wallet = _UnsavableWallet();
+      addTearDown(wallet.dispose);
+      await wallet.openExisting(password: 'pw');
+      await lock(wallet);
+      expect(wallet.isLoaded, isFalse);
+      expect(wallet.closed, isTrue);
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(sink.records.map((r) => r.line).join(), contains('without having saved'));
+  });
+
+  group('work that began before a lock', () {
+    // Each counts at once, before anything it waits for.
+    for (final (name, lock) in <(String, Future<void> Function(FakeWallet))>[
+      ('a lock of the spend wallet', (w) => w.enterViewOnly()),
+      ('a close', (w) => w.close()),
+      ('a delete', (w) => w.delete()),
+    ]) {
+      test('is told of $name as it is asked for', () async {
+        final wallet = FakeWallet('XMR');
+        addTearDown(wallet.dispose);
+        await wallet.openExisting(password: 'pw');
+        // ignore: invalid_use_of_protected_member
+        final since = wallet.locks;
+        // ignore: invalid_use_of_protected_member
+        wallet.checkNotLocked(since);
+        final locking = lock(wallet);
+        // ignore: invalid_use_of_protected_member
+        expect(() => wallet.checkNotLocked(since), throwsException);
+        await locking;
+        // ignore: invalid_use_of_protected_member
+        wallet.checkNotLocked(wallet.locks);
+      });
+    }
   });
 
   group('dispose', () {

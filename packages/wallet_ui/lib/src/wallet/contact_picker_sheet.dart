@@ -6,6 +6,8 @@ import '../design/brand.dart';
 import '../design/click_cursor.dart';
 import '../design/brand_button.dart';
 import '../design/brand_card.dart';
+import '../design/contact_tile.dart';
+import '../design/list_card.dart';
 import '../design/sheet.dart';
 import '../l10n/ui_strings.dart';
 import 'coin_mark.dart';
@@ -43,7 +45,7 @@ class ContactPickerEntry<T> {
   final T value;
   final String name;
 
-  /// The address to show, already shortened. Null means the contact has no
+  /// The address to show, already shortened (`shortAddress`). Null means the contact has no
   /// usable address on this chain — the row is greyed out and unselectable,
   /// showing [disabledReason] instead.
   final String? addressShort;
@@ -172,7 +174,7 @@ class _ContactPickerSheetState<T> extends State<_ContactPickerSheet<T>> {
                 ),
               ),
               Padding(
-                padding: EdgeInsets.fromLTRB(hpad, 0, hpad, 14),
+                padding: EdgeInsets.fromLTRB(hpad, 0, hpad, 20),
                 child: BrandCard(
                   padding: const EdgeInsets.symmetric(horizontal: 14),
                   child: Row(
@@ -219,13 +221,32 @@ class _ContactPickerSheetState<T> extends State<_ContactPickerSheet<T>> {
                           ),
                         ),
                       )
-                    : ListView.builder(
-                        padding: EdgeInsets.symmetric(horizontal: hpad),
-                        itemCount: results.length,
-                        itemBuilder: (context, index) => _ContactPickRow<T>(
-                          entry: results[index],
-                          onTap: () => Navigator.of(context).pop(results[index].value),
-                        ),
+                    : CustomScrollView(
+                        slivers: [
+                          SliverPadding(
+                            padding: EdgeInsets.symmetric(horizontal: hpad),
+                            // One box around them all, and only the rows on
+                            // screen built.
+                            sliver: DecoratedSliver(
+                              decoration: BoxDecoration(
+                                color: BrandColors.card,
+                                borderRadius: BrandRadii.rField,
+                                border: Border.all(color: BrandColors.border),
+                              ),
+                              sliver: SliverList.separated(
+                                itemCount: results.length,
+                                separatorBuilder: (_, _) => const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 1),
+                                  child: ListHairline(),
+                                ),
+                                itemBuilder: (context, index) => _ContactPickRow<T>(
+                                  entry: results[index],
+                                  onTap: () => Navigator.of(context).pop(results[index].value),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
               ),
               // Desktop modal closes with the top-right X, not a Cancel button.
@@ -257,35 +278,12 @@ class _ContactPickRow<T> extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enabled = entry.enabled;
-    final initial = entry.name.isNotEmpty ? entry.name[0].toUpperCase() : '?';
 
-    final row = Container(
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: BrandColors.surfaceTinted)),
-      ),
-      padding: const EdgeInsets.symmetric(vertical: 13),
+    final row = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       child: Row(
         children: [
-          // The initial only repeats the name beside it.
-          ExcludeSemantics(
-            child: Container(
-              width: 38,
-              height: 38,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: enabled ? BrandColors.primaryDeep : BrandColors.inkDisabled,
-              ),
-              child: Text(
-                initial,
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  color: BrandColors.onPrimary,
-                ),
-              ),
-            ),
-          ),
+          ContactTile(name: entry.name, size: 38, enabled: enabled),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -316,7 +314,7 @@ class _ContactPickRow<T> extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontFamily: enabled ? 'Ubuntu Mono' : null,
+                          fontFamily: enabled ? BrandFonts.mono : null,
                           fontSize: 11,
                           color: BrandColors.inkMuted,
                         ),

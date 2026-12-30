@@ -20,13 +20,10 @@
   "securityKeysAddButton": "Adicionar uma Chave de Segurança",
   "securityKeysManageSection": "Gerenciar",
   "securityKeysRemoveTitle": "Remover uma Chave",
-  "securityKeysRemoveSubtitle": "Configurar novamente sem essa chave",
-  "securityKeysRemoveLink": "Configurar",
+  "securityKeysRemoveSubtitle": "Configurar novamente sem essa chave.",
   "securityKeysRemoveExplain": "Para remover uma chave, configure novamente só com as chaves que você quer manter. Qualquer chave que ficar de fora para de funcionar. Tenha com você todas as chaves que vai manter.",
-  "securityKeysRemoveConfirm": "Configurar novamente",
   "securityKeysTurnOff": "Desativar Chaves de Segurança",
   "securityKeysTurnOffBody": "Sua carteira voltará a abrir sem uma chave de segurança.",
-  "securityKeysTurnOffConfirm": "Desativar",
   "securityKeysTurnedOff": "As chaves de segurança estão desativadas",
   "securityKeysTurnedOn": "As chaves de segurança estão ativadas",
   "securityKeysLockSection": "Bloqueio",
@@ -157,5 +154,6 @@
   "lockLaterPasswordBody": "Um tempo maior deixa a {appName} aberta por mais tempo. Digite a senha que você usa para desbloqueá-la.",
   "appLockUseRecoveryPhraseBody": "Você pode acessar sua carteira com sua frase de recuperação. Isso só é recomendado como mecanismo de recuperação. Não deve ser a forma normal de acessar sua carteira.",
   "showPin": "Mostrar PIN",
-  "hidePin": "Ocultar PIN"
+  "hidePin": "Ocultar PIN",
+  "securityKeysOldFiles": "Uma atualização acabou de mover sua carteira para novos arquivos. Antes de ativar as chaves de segurança, deixe a carteira sincronizar e responda ao aviso sobre seu saldo, se houver."
 }

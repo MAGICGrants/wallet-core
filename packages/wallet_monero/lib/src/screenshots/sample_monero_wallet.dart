@@ -5,7 +5,7 @@ import '../monero_wallet.dart';
 /// A real Monero wallet showing a [SampleActivity], for store screenshots
 /// ([SampleWallet]). Its receive screen hands out subaddress [subaddressIndex].
 class SampleMoneroWallet extends MoneroWallet with SampleWallet {
-  SampleMoneroWallet(this.activity, {this.subaddressIndex = 15});
+  SampleMoneroWallet(this.activity, {required super.backend, this.subaddressIndex = 15});
 
   @override
   final SampleActivity activity;
@@ -16,6 +16,6 @@ class SampleMoneroWallet extends MoneroWallet with SampleWallet {
   Future<void> loadSubaddressSupport() => setServerSupportsSubaddresses(true);
 
   @override
-  Future<void> loadUnusedSubaddressIndex() =>
+  Future<void> loadUnusedSubaddressIndex({bool retryRefused = false}) =>
       setUnusedSubaddressIndex(subaddressIndex, isSupported: true);
 }

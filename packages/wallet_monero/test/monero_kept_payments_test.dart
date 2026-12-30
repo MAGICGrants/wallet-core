@@ -8,8 +8,8 @@ import 'package:wallet_infra/wallet_infra.dart';
 import 'package:wallet_monero/wallet_monero.dart';
 
 /// Payment details from an imported backup file, kept in the wallet file
-/// (`keepPaymentDetails`): wallet2 has a payment's key and destinations only
-/// when it built the payment itself.
+/// (`keepPaymentDetails`): the backend has a payment's key and destinations
+/// only when it built the payment itself.
 
 const _legacy25 =
     'sequence atlas unveil summon pebbles tuesday beer rudely snake rockets '
@@ -74,14 +74,15 @@ void main() {
   /// A synced wallet whose history has [transactions].
   Future<void> openWallet(List<NativeTxInfo> transactions) async {
     connect(wallet);
-    await wallet.restoreFromSeed(
-      seed: MoneroLegacySeed(_legacy25),
-      from: RestorePoint.height(2800000),
-      password: _password,
-    );
-    final path = await wallet.walletPathForType('lws');
-    await File(path).writeAsString('wallet');
-    backend.existingWalletPaths.add(path);
+    if (await wallet.hasExistingWallet()) {
+      await wallet.openExisting(password: _password);
+    } else {
+      await wallet.restoreFromSeed(
+        seed: MoneroLegacySeed(_legacy25),
+        from: RestorePoint.height(2800000),
+        password: _password,
+      );
+    }
     backend.synchronizedValue = true;
     backend.walletHeight = 3000000;
     backend.chainHeight = 3000000;

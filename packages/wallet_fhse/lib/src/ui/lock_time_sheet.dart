@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:wallet_ui/wallet_ui.dart';
 
-/// Asks how long before a lock, with one radio row per time in [options]
+/// Asks how long before a lock, with one [ModeSelectCard] per time in [options]
 /// named by [label], and [current] checked to start with. A tap moves the
 /// check; Save resolves to the checked time, and Cancel or a dismissal to null.
 ///
@@ -103,28 +103,13 @@ class _LockTimeSheetState extends State<_LockTimeSheet> {
               Flexible(
                 child: SingleChildScrollView(
                   padding: EdgeInsets.symmetric(horizontal: hpad),
-                  child: SettingsGroup(
-                    tiles: [
+                  child: PickCards(
+                    children: [
                       for (final minutes in widget.options)
-                        // One radio button per time, the checked one marked.
-                        Semantics(
-                          container: true,
-                          checked: minutes == _minutes,
-                          inMutuallyExclusiveGroup: true,
-                          child: InkWell(
-                            onTap: () => setState(() => _minutes = minutes),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 14),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(widget.label(minutes), style: BrandText.listTitle),
-                                  ),
-                                  RadioDot(selected: minutes == _minutes),
-                                ],
-                              ),
-                            ),
-                          ),
+                        ModeSelectCard(
+                          title: widget.label(minutes),
+                          selected: minutes == _minutes,
+                          onTap: () => setState(() => _minutes = minutes),
                         ),
                     ],
                   ),

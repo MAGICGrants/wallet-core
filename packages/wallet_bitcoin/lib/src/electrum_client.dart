@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/wallet_infra.dart';
 
@@ -110,15 +111,28 @@ class ElectrumClient implements ElectrumApi {
     int? socksPort,
   }) async {
     await close();
+    final givenUp = _givenUp = Completer<Never>()..future.ignore();
 
     if (socksPort != null && socksPort > 0) {
-      final socks = await SOCKSSocket.create(
-        proxyHost: socksHost ?? InternetAddress.loopbackIPv4.address,
-        proxyPort: socksPort,
-        sslEnabled: useSsl,
+      final socks = await _step(
+        SOCKSSocket.create(
+          proxyHost: socksHost ?? InternetAddress.loopbackIPv4.address,
+          proxyPort: socksPort,
+          sslEnabled: useSsl,
+        ),
+        discard: (s) => s.destroy(),
       );
-      await socks.connect();
-      await socks.connectTo(host, port);
+      try {
+        await _step(socks.connect());
+        await _step(socks.connectTo(host, port));
+      } catch (_) {
+        socks.destroy();
+        rethrow;
+      }
+      if (givenUp.isCompleted) {
+        socks.destroy();
+        throw const ElectrumDisconnectException();
+      }
       _socksSocket = socks;
       _socketSub = socks.inputStream.listen(
         _onData,
@@ -127,9 +141,22 @@ class ElectrumClient implements ElectrumApi {
         cancelOnError: false,
       );
     } else {
-      Socket socket = await Socket.connect(host, port, timeout: Duration(seconds: 10));
+      var socket = await _step(
+        Socket.connect(host, port, timeout: connectLimit),
+        discard: (s) => s.destroy(),
+      );
       if (useSsl) {
-        socket = await SecureSocket.secure(socket, host: host);
+        // Has no limit of its own: a server that takes the connection and says
+        // nothing would hold up this connect, and every one after it, for good.
+        socket = await _step<Socket>(
+          SecureSocket.secure(socket, host: host),
+          discard: (s) => s.destroy(),
+          limit: connectLimit,
+        );
+      }
+      if (givenUp.isCompleted) {
+        socket.destroy();
+        throw const ElectrumDisconnectException();
       }
       _plainSocket = socket;
       _socketSub = socket.listen(_onData, onError: _onError, onDone: _onDone, cancelOnError: false);
@@ -139,32 +166,78 @@ class ElectrumClient implements ElectrumApi {
     _startKeepalive();
   }
 
+  /// For the connection, and then for its TLS handshake; shorter in tests.
+  @visibleForTesting
+  static Duration connectLimit = const Duration(seconds: 10);
+
+  /// Completed by the [close] that gives up on the connect under way.
+  Completer<Never>? _givenUp;
+
+  /// Waits for one step of a [connect], for [limit] if one is given. A [close]
+  /// ends the wait at once. What comes of the step after all is [discard]ed. A
+  /// TLS handshake the server never answers comes to nothing, and dart:io has no
+  /// way to end it: its connection stays until the server hangs up, as over a
+  /// proxy ([SOCKSSocket]).
+  Future<T> _step<T>(Future<T> step, {void Function(T)? discard, Duration? limit}) async {
+    final givenUp = _givenUp!;
+    var waiting = true;
+    unawaited(
+      step.then((result) {
+        if (!waiting || givenUp.isCompleted) discard?.call(result);
+      }, onError: (Object _) {}),
+    );
+    final first = Future.any([step, givenUp.future]);
+    try {
+      return await (limit == null ? first : first.timeout(limit));
+    } finally {
+      waiting = false;
+    }
+  }
+
   @override
   Future<void> close() async {
+    final givenUp = _givenUp;
+    if (givenUp != null && !givenUp.isCompleted) {
+      givenUp.completeError(const ElectrumDisconnectException());
+    }
     _aliveTimer?.cancel();
     _aliveTimer = null;
-    await _socketSub?.cancel();
+    // Everything of this connection goes before the first wait: a socket that is
+    // dead can take its time to close, and the next connect may be done by then.
+    _failPending();
+    final subscription = _socketSub;
+    final plain = _plainSocket;
+    final socks = _socksSocket;
     _socketSub = null;
-    try {
-      await _plainSocket?.close();
-    } catch (_) {}
     _plainSocket = null;
-    try {
-      await _socksSocket?.close();
-    } catch (_) {}
     _socksSocket = null;
-
-    for (final c in _pendingById.values) {
-      if (!c.isCompleted) {
-        c.completeError(ElectrumDisconnectException());
-      }
-    }
-    _pendingById.clear();
     _onHeader = null;
     _onScripthashStatus = null;
     _buffer.clear();
     _scanned = 0;
     _setConnected(false);
+
+    await subscription?.cancel();
+    // In good order, so what was just written still goes, but not for long: a
+    // connection that is dead does not close by itself.
+    try {
+      await plain?.close().timeout(_closeLimit);
+    } catch (_) {}
+    plain?.destroy();
+    try {
+      await socks?.close().timeout(_closeLimit);
+    } catch (_) {}
+    socks?.destroy();
+  }
+
+  static const _closeLimit = Duration(seconds: 2);
+
+  void _failPending() {
+    final pending = _pendingById.values.toList();
+    _pendingById.clear();
+    for (final c in pending) {
+      if (!c.isCompleted) c.completeError(ElectrumDisconnectException());
+    }
   }
 
   void _startKeepalive() {

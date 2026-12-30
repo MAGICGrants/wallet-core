@@ -14,9 +14,19 @@ class _Manager extends WalletManager {
 
   bool open = false;
   int announced = 0;
+  final wallet = _Counted();
 
   @override
   List<CryptoWallet> get loadedWallets => open ? [_Loaded()] : const <CryptoWallet>[];
+
+  @override
+  List<CryptoWallet> get allWallets => [wallet];
+
+  /// A wallet read itself and its history now holds [count] transactions.
+  void historyIs(int count) {
+    wallet.history = List.filled(count, _Tx());
+    notifyListeners();
+  }
 
   @override
   List<CryptoWallet> get activeWallets => const [];
@@ -27,6 +37,16 @@ class _Manager extends WalletManager {
 
 /// Only its presence in [_Manager.loadedWallets] matters.
 class _Loaded extends Fake implements CryptoWallet {}
+
+/// Only the length of its history matters.
+class _Counted extends Fake implements CryptoWallet {
+  List<TxDetails> history = const [];
+
+  @override
+  List<TxDetails> get txHistory => history;
+}
+
+class _Tx extends Fake implements TxDetails {}
 
 /// The service, as the link reaches it: records what it is told, and lets go
 /// when asked unless [answers] is false.
@@ -102,7 +122,10 @@ void main() {
       service.link = link;
     });
 
-    tearDown(() => manager.dispose());
+    tearDown(() {
+      link.dispose();
+      manager.dispose();
+    });
 
     Map<String, Object> lastPong() => service.sent.lastWhere((m) => SyncMessage.opOf(m) == 'pong');
 
@@ -173,6 +196,37 @@ void main() {
       expect(manager.announced, 1);
     });
 
+    test('a payment the app reads while it holds for the service is announced at once', () {
+      manager.open = true;
+      link.onMessage(SyncMessage.ping);
+      expect(manager.announced, 1, reason: 'the ping announces, as before');
+
+      // A change notice: the wallet read itself and found a payment, 30
+      // seconds before the next ping.
+      manager.historyIs(1);
+      expect(manager.announced, 2);
+
+      manager.historyIs(1);
+      expect(manager.announced, 2, reason: 'nothing new, no keystore round trip');
+    });
+
+    test('without the service running, the app does not announce what it shows', () {
+      manager.open = true;
+      manager.historyIs(1);
+      expect(manager.announced, 0, reason: 'no ping: Continuous Sync is off');
+
+      link.onMessage(SyncMessage.ping);
+      now = now.add(const Duration(minutes: 2));
+      manager.historyIs(2);
+      expect(manager.announced, 1, reason: 'the service stopped pinging');
+    });
+
+    test('nor while the service holds the wallets', () {
+      link.onMessage(SyncMessage.ping);
+      manager.historyIs(1);
+      expect(manager.announced, 0, reason: 'the service announces then');
+    });
+
     test('a claim holds while the open it precedes runs, not forever', () async {
       await link.claim();
       link.onMessage(SyncMessage.ping);
@@ -181,6 +235,29 @@ void main() {
       now = now.add(const Duration(minutes: 3));
       link.onMessage(SyncMessage.ping);
       expect(lastPong()['holds'], isFalse, reason: 'the open never loaded anything');
+    });
+  });
+
+  group('IncomingTxWatch (the service side)', () {
+    test('announces when history grows, and only then', () {
+      final manager = _Manager();
+      final watch = IncomingTxWatch(manager);
+      addTearDown(() {
+        watch.dispose();
+        manager.dispose();
+      });
+
+      manager.historyIs(2);
+      expect(manager.announced, 1);
+      manager.historyIs(2);
+      manager.historyIs(0);
+      expect(manager.announced, 1, reason: 'a balance or height change, or a wallet closed');
+      manager.historyIs(1);
+      expect(manager.announced, 2);
+
+      watch.dispose();
+      manager.historyIs(5);
+      expect(manager.announced, 2, reason: 'released');
     });
   });
 }

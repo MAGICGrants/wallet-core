@@ -225,13 +225,25 @@ class BrandShadows {
   ];
 }
 
-/// Type scale. Ubuntu for UI text; Ubuntu Mono for every number, address, seed
-/// word, hash and technical badge. Weights 400/500/700. The Ubuntu fonts are
-/// bundled per-app (both apps ship them under the same family names).
+/// The two font families, named here and nowhere else. Each app bundles the
+/// files under these names (its `fonts/` and `pubspec.yaml`).
+class BrandFonts {
+  BrandFonts._();
+
+  /// Everything that is read as words: headings, labels, buttons, dates,
+  /// counts, server addresses.
+  static const text = 'Atkinson Hyperlegible Next';
+
+  /// Coin and fiat amounts, wallet addresses, keys, hashes, block heights.
+  static const mono = 'Ubuntu Mono';
+}
+
+/// Type scale: [BrandFonts.text] for words, [BrandFonts.mono] for amounts,
+/// addresses and keys. Weights 400/500/700.
 class BrandText {
   BrandText._();
-  static const _ui = 'Ubuntu';
-  static const _mono = 'Ubuntu Mono';
+  static const _ui = BrandFonts.text;
+  static const _mono = BrandFonts.mono;
   static const _tnum = [FontFeature.tabularFigures()];
 
   static TextStyle get balance => TextStyle(
@@ -282,12 +294,14 @@ class BrandText {
   static TextStyle get caption =>
       TextStyle(fontFamily: _ui, fontSize: 12, color: BrandColors.inkMuted);
   static const buttonLabel = TextStyle(fontFamily: _ui, fontSize: 16, fontWeight: FontWeight.w500);
+
+  /// The heading of a box or a group ([SectionHeader]).
   static TextStyle get section => TextStyle(
-    fontFamily: _mono,
-    fontSize: 10,
+    fontFamily: _ui,
+    fontSize: 15,
     fontWeight: FontWeight.w700,
-    letterSpacing: 1.2, // .12em
-    color: BrandColors.inkMuted,
+    height: 20 / 15,
+    color: BrandColors.ink,
   );
   static TextStyle get mono =>
       TextStyle(fontFamily: _mono, fontSize: 13, color: BrandColors.inkMuted, fontFeatures: _tnum);
@@ -347,6 +361,28 @@ ThemeData _brandTheme(Brightness brightness) {
   return ThemeData(
     colorScheme: scheme,
     scaffoldBackgroundColor: BrandColors.paper,
-    fontFamily: 'Ubuntu',
+    fontFamily: BrandFonts.text,
+    // Material's own tracking (0.25 px on body text) is made for Roboto; here
+    // it only widened the text.
+    textTheme: _untracked,
   );
 }
+
+const _noTracking = TextStyle(letterSpacing: 0);
+const _untracked = TextTheme(
+  displayLarge: _noTracking,
+  displayMedium: _noTracking,
+  displaySmall: _noTracking,
+  headlineLarge: _noTracking,
+  headlineMedium: _noTracking,
+  headlineSmall: _noTracking,
+  titleLarge: _noTracking,
+  titleMedium: _noTracking,
+  titleSmall: _noTracking,
+  bodyLarge: _noTracking,
+  bodyMedium: _noTracking,
+  bodySmall: _noTracking,
+  labelLarge: _noTracking,
+  labelMedium: _noTracking,
+  labelSmall: _noTracking,
+);

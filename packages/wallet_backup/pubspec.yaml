@@ -5,8 +5,8 @@ version: 0.1.0
 resolution: workspace
 
 environment:
-  sdk: 3.13.7
-  flutter: 3.47.9
+  sdk: 3.14.3
+  flutter: 3.50.3
 
 dependencies:
   flutter:
@@ -20,13 +20,13 @@ dependencies:
   # address checksums.
   pointycastle: 3.9.1
 
-  ffi: 2.1.4
+  ffi: 2.2.0
   # libsodium's XChaCha20-Poly1305, which seals every file (wfhse.h). The same
   # commit wallet_fhse pins.
   fhse_native:
     git:
       url: https://github.com/MAGICGrants/fhse_native
-      ref: 4c04becbf4d46032f097bc6a7f49a7cd8eb94a69 # main
+      ref: 0d208ebeb804c3564fa402a92bfead6066e4c6e9 # main
 
 dev_dependencies:
   flutter_test:

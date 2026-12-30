@@ -1,5 +1,7 @@
 import java.nio.file.Paths
+import javax.inject.Inject
 import org.apache.tools.ant.taskdefs.condition.Os
+import org.gradle.process.ExecOperations
 
 CargoKitPlugin.file = buildscript.sourceFile
 
@@ -39,44 +41,43 @@ abstract class CargoKitBuildTask extends DefaultTask {
     @Input
     List<String> targetPlatforms
 
+    // Resolved from the project when the task is created: Gradle 9 removed
+    // Project.exec, and reading Task.project while a task runs is deprecated.
+    @Input
+    String manifestDir
+
+    @Input
+    String rootProjectDir
+
+    @Inject
+    abstract ExecOperations getExecOperations()
+
     @TaskAction
     def build() {
-        if (project.cargokit.manifestDir == null) {
-            throw new GradleException("Property 'manifestDir' must be set on cargokit extension");
-        }
-
-        if (project.cargokit.libname == null) {
-            throw new GradleException("Property 'libname' must be set on cargokit extension");
-        }
-
         def executableName = Os.isFamily(Os.FAMILY_WINDOWS) ? "run_build_tool.cmd" : "run_build_tool.sh"
         def path = Paths.get(new File(pluginFile).parent, "..", executableName);
 
-        def manifestDir = Paths.get(project.buildscript.sourceFile.parent, project.cargokit.manifestDir)
-
-        def rootProjectDir = project.rootProject.projectDir
-
         if (!Os.isFamily(Os.FAMILY_WINDOWS)) {
-            project.exec {
-                commandLine 'chmod', '+x', path
+            execOperations.exec { spec ->
+                spec.commandLine 'chmod', '+x', path
             }
         }
 
-        project.exec {
-            executable path
-            args "build-gradle"
-            environment "CARGOKIT_ROOT_PROJECT_DIR", rootProjectDir
-            environment "CARGOKIT_TOOL_TEMP_DIR", "${buildDir}/build_tool"
-            environment "CARGOKIT_MANIFEST_DIR", manifestDir
-            environment "CARGOKIT_CONFIGURATION", buildMode
-            environment "CARGOKIT_TARGET_TEMP_DIR", buildDir
-            environment "CARGOKIT_OUTPUT_DIR", outputDir
-            environment "CARGOKIT_NDK_VERSION", ndkVersion
-            environment "CARGOKIT_SDK_DIR", sdkDirectory
-            environment "CARGOKIT_COMPILE_SDK_VERSION", compileSdkVersion
-            environment "CARGOKIT_MIN_SDK_VERSION", minSdkVersion
-            environment "CARGOKIT_TARGET_PLATFORMS", targetPlatforms.join(",")
-            environment "CARGOKIT_JAVA_HOME", System.properties['java.home']
+        execOperations.exec { spec ->
+            spec.executable path
+            spec.args "build-gradle"
+            spec.environment "CARGOKIT_ROOT_PROJECT_DIR", rootProjectDir
+            spec.environment "CARGOKIT_TOOL_TEMP_DIR", "${buildDir}/build_tool"
+            spec.environment "CARGOKIT_MANIFEST_DIR", manifestDir
+            spec.environment "CARGOKIT_CONFIGURATION", buildMode
+            spec.environment "CARGOKIT_TARGET_TEMP_DIR", buildDir
+            spec.environment "CARGOKIT_OUTPUT_DIR", outputDir
+            spec.environment "CARGOKIT_NDK_VERSION", ndkVersion
+            spec.environment "CARGOKIT_SDK_DIR", sdkDirectory
+            spec.environment "CARGOKIT_COMPILE_SDK_VERSION", compileSdkVersion
+            spec.environment "CARGOKIT_MIN_SDK_VERSION", minSdkVersion
+            spec.environment "CARGOKIT_TARGET_PLATFORMS", targetPlatforms.join(",")
+            spec.environment "CARGOKIT_JAVA_HOME", System.properties['java.home']
         }
     }
 }
@@ -140,6 +141,14 @@ class CargoKitPlugin implements Plugin<Project> {
             // The task name depends on plugin properties, which are not available
             // at this point
             project.getGradle().afterProject {
+                if (project.cargokit.manifestDir == null) {
+                    throw new GradleException("Property 'manifestDir' must be set on cargokit extension");
+                }
+
+                if (project.cargokit.libname == null) {
+                    throw new GradleException("Property 'libname' must be set on cargokit extension");
+                }
+
                 def taskName = "cargokitCargoBuild${project.cargokit.libname.capitalize()}${buildType.capitalize()}";
 
                 if (project.tasks.findByName(taskName)) {
@@ -157,9 +166,12 @@ class CargoKitPlugin implements Plugin<Project> {
                     ndkVersion = plugin.project.android.ndkVersion
                     sdkDirectory = plugin.project.android.sdkDirectory
                     minSdkVersion = plugin.project.android.defaultConfig.minSdkVersion.apiLevel as int
-                    compileSdkVersion = plugin.project.android.compileSdkVersion.substring(8) as int
+                    // The major version: from Android 37 the name has a minor one too ("android-37.0").
+                    compileSdkVersion = plugin.project.android.compileSdkVersion.substring(8).tokenize('.')[0] as int
                     targetPlatforms = platforms
                     pluginFile = CargoKitPlugin.file
+                    manifestDir = Paths.get(project.buildscript.sourceFile.parent, project.cargokit.manifestDir).toString()
+                    rootProjectDir = project.rootProject.projectDir.toString()
                 }
                 def onTask = { newTask ->
                     if (newTask.name == "merge${buildType.capitalize()}NativeLibs") {

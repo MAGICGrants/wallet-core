@@ -27,6 +27,7 @@ export 'src/home/incoming_card.dart';
 export 'src/home/security_checklist.dart';
 export 'src/home/security_checklist_card.dart';
 export 'src/home/security_checklist_sheet.dart';
+export 'src/home/wallet_files_notice.dart';
 export 'src/home/wallet_home_view.dart';
 
 // Legal pages both apps show, in each app's own chrome (SubPageChrome).
@@ -45,7 +46,9 @@ export 'src/onboarding/onboarding_scaffold.dart';
 export 'src/onboarding/restore_wallet_view.dart';
 export 'src/onboarding/scan_from_card.dart';
 export 'src/onboarding/scan_qr_view.dart';
+export 'src/onboarding/setup_step_view.dart';
 export 'src/onboarding/seed_word_slot.dart';
+export 'src/onboarding/startup_error_view.dart';
 export 'src/onboarding/tor_choice_view.dart';
 export 'src/onboarding/unlock_view.dart';
 export 'src/onboarding/welcome_view.dart';
@@ -61,6 +64,7 @@ export 'src/wallet/confirm_send_view.dart';
 export 'src/wallet/connection_address.dart';
 export 'src/wallet/connection_form.dart';
 export 'src/wallet/contact_picker_sheet.dart';
+export 'src/wallet/filter_panel_body.dart';
 export 'src/wallet/connection_pills.dart';
 export 'src/wallet/format.dart';
 export 'src/wallet/key_reveal_view.dart';

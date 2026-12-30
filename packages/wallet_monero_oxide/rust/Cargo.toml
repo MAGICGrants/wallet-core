@@ -1,0 +1,94 @@
+[package]
+name = "monero_oxide_ffi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "Proof of concept: a Monero wallet backend for wallet-core, built on monero-oxide, replacing monero_c."
+publish = false
+
+# monero-patina, the light-wallet server client, is a crate of its own: it
+# speaks the protocol and has no part of monero-oxide or of the wallet.
+# cargokit builds this package alone (`-p`), and cargo rebuilds it when
+# monero-patina changes. cargokit's crate hash covers `src/` only, which would
+# matter if precompiled binaries were ever turned on (they are not).
+[workspace]
+members = [".", "monero-patina"]
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+# monero-oxide, pinned to one commit for every crate so the workspace's
+# crates agree with each other. crates.io has monero-wallet 0.2.0, but the
+# repository's monero-interface is already 0.2.1; one git source keeps them
+# from mixing.
+monero-wallet = { git = "https://github.com/monero-oxide/monero-oxide", rev = "3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff", default-features = false, features = ["std", "compile-time-generators"] }
+monero-daemon-rpc = { git = "https://github.com/monero-oxide/monero-oxide", rev = "3c0222e319c9746dd4b94fcc7bc3f409a98ec5ff", default-features = false, features = ["std"] }
+
+# Seeds, from monero-oxide's companion repository. Its Polyseed decoder takes
+# only NFKD text and trusts the word count; `src/seed.rs` sees to both.
+polyseed = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1", default-features = false, features = ["std"] }
+monero-seed = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1", default-features = false, features = ["std"] }
+unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
+
+monero-patina = { path = "monero-patina" }
+
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
+# 1.9: `optimization_barrier` and `zeroize_stack` (`src/secret.rs`).
+zeroize = { version = "1.9", features = ["zeroize_derive", "serde"] }
+subtle = "2.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+hex = "0.4"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Wallet files: Argon2id for the password, XChaCha20-Poly1305 for the contents.
+# `zeroize` in both: neither wipes its keys without it.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+# BLAKE2b, for the files' checksum and for the keys of those not sealed with the
+# password. argon2 brings the same version.
+blake2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# CBOR (RFC 8949), what the wallet files hold. No dependencies of its own.
+minicbor = { version = "2.3", default-features = false, features = ["alloc"] }
+# Reading the wallet files of wallet2, which the apps used before (`src/legacy`).
+# CryptoNight v0, its password hash: pure Rust, by the Cuprate node's authors,
+# who publish it in their repository only.
+cuprate-cryptonight = { git = "https://github.com/Cuprate/cuprate", rev = "bc059f047651a743565330e8fe533e4f5a81d388" }
+# Its cipher: ChaCha20 with the original 8-byte nonce. The crate
+# chacha20poly1305 is built on, with that variant (`legacy`) turned on.
+chacha20 = { version = "0.10", default-features = false, features = ["cipher", "legacy", "zeroize"] }
+
+# PBKDF2-HMAC-SHA256, for wallet-core's own encrypted files (`src/kdf.rs`).
+# Not the sha2 0.10 monero-oxide uses: 0.11 finds the processor's SHA-256
+# instructions by itself on ARM too, which the round counts are chosen for.
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+# One HTTP client for the daemon (as monero-daemon-rpc's `HttpTransport`) and
+# for the light-wallet server. rustls with no bundled roots: the app hands over
+# its own CA bundle, and nothing falls back to a platform store. Held at 0.12:
+# 0.13 builds rustls-platform-verifier, the platform store, into every rustls
+# mode.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "socks", "http2"] }
+# Light-wallet mode's `/feed` websocket, over a connection reqwest opens and
+# upgrades (so the proxy, CA bundle and redirect rules above apply). No
+# connector or TLS of its own: only the framing, and the handshake's key.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+
+[dev-dependencies]
+# `net` and `io-util` for the mock daemon in node mode's tests.
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
+
+# As monero-oxide recommends: overflow checks even in release builds.
+[profile.release]
+overflow-checks = true
+[profile.dev]
+overflow-checks = true
+[profile.dev.package."*"]
+opt-level = 3

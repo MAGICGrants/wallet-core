@@ -147,18 +147,20 @@ class _TorStatusPillState extends State<TorStatusPill> {
             decoration: BoxDecoration(color: color, shape: BoxShape.circle),
           ),
           const SizedBox(width: 9),
-          Semantics(
-            container: true,
-            liveRegion: true,
-            child: Text(
-              text,
-              // "External Tor · connected" read without the dot.
-              semanticsLabel: text.replaceAll(' · ', ', '),
-              style: TextStyle(
-                fontFamily: 'Ubuntu',
-                fontSize: 12,
-                height: 1,
-                color: BrandColors.inkMuted,
+          Flexible(
+            child: Semantics(
+              container: true,
+              liveRegion: true,
+              child: Text(
+                text,
+                // "External Tor · connected" read without the dot.
+                semanticsLabel: text.replaceAll(' · ', ', '),
+                style: TextStyle(
+                  fontFamily: BrandFonts.text,
+                  fontSize: 12,
+                  height: 1,
+                  color: BrandColors.inkMuted,
+                ),
               ),
             ),
           ),

@@ -48,10 +48,16 @@ class SyncHandoff {
 
 /// The messages between the app and the Continuous Sync service, as plain maps
 /// (the plugin's channel and isolate port both carry them).
+///
+/// Each is a new map, never a `const` one: a `const` map sent to another
+/// isolate fails the VM's own check the first time the receiver looks a key up
+/// (`_ImmutableLinkedHashMapMixin._createIndex`, `_hashMask == hashMask`), so in
+/// a debug build every ping threw before the app could answer it, and the
+/// service took the wallets over from an app that held them.
 abstract final class SyncMessage {
-  static const ping = {'op': 'ping'};
-  static const hello = {'op': 'hello'};
-  static const released = {'op': 'released'};
+  static Map<String, Object> get ping => {'op': 'ping'};
+  static Map<String, Object> get hello => {'op': 'hello'};
+  static Map<String, Object> get released => {'op': 'released'};
 
   static Map<String, Object> pong({
     required bool holds,

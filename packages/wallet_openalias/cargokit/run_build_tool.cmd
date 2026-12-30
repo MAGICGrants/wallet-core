@@ -5,15 +5,19 @@ setlocal ENABLEDELAYEDEXPANSION
 
 SET BASEDIR=%~dp0
 
+REM wallet-core change: where this script is, for linking Android's Rust code
+REM through it. See run_build_tool.sh.
+SET CARGOKIT_RUN_BUILD_TOOL=%~f0
+
 if not exist "%CARGOKIT_TOOL_TEMP_DIR%" (
     mkdir "%CARGOKIT_TOOL_TEMP_DIR%"
 )
 cd /D "%CARGOKIT_TOOL_TEMP_DIR%"
 
+REM wallet-core change: a copy of build_tool beside the runner, and a committed
+REM lockfile for its dependencies. See run_build_tool.sh.
 SET BUILD_TOOL_PKG_DIR=%BASEDIR%build_tool
 SET DART=%FLUTTER_ROOT%\bin\cache\dart-sdk\bin\dart
-
-set BUILD_TOOL_PKG_DIR_POSIX=%BUILD_TOOL_PKG_DIR:\=/%
 
 (
     echo name: build_tool_runner
@@ -25,7 +29,7 @@ set BUILD_TOOL_PKG_DIR_POSIX=%BUILD_TOOL_PKG_DIR:\=/%
     echo.
     echo dependencies:
     echo   build_tool:
-    echo     path: %BUILD_TOOL_PKG_DIR_POSIX%
+    echo     path: build_tool
 ) >pubspec.yaml
 
 if not exist bin (
@@ -77,7 +81,10 @@ REM There is no CUR_PACKAGE_INFO it was renamed in previous step to %PREV_PACKAG
 REM which means  we need to do pub get and precompile
 if not exist "%PRECOMPILED%" (
     echo Running pub get in "%cd%"
-    "%DART%" pub get --no-precompile
+    if exist build_tool rmdir /S /Q build_tool
+    xcopy "%BUILD_TOOL_PKG_DIR%" build_tool\ /E /I /Q /Y > nul || exit /b 1
+    copy /Y build_tool\runner.pubspec.lock pubspec.lock > nul || exit /b 1
+    "%DART%" pub get --no-precompile --enforce-lockfile || exit /b 1
     "%DART%" compile kernel bin/build_tool_runner.dart
 )
 
@@ -85,7 +92,7 @@ if not exist "%PRECOMPILED%" (
 
 REM 253 means invalid snapshot version.
 If %ERRORLEVEL% equ 253 (
-    "%DART%" pub get --no-precompile
+    "%DART%" pub get --no-precompile --enforce-lockfile || exit /b 1
     "%DART%" compile kernel bin/build_tool_runner.dart
     "%DART%" "%PRECOMPILED%" %*
 )

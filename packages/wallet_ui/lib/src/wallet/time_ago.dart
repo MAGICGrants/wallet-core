@@ -3,8 +3,8 @@ import '../l10n/wallet_ui_localizations.dart';
 /// [then] in words, relative to [now] ("3 days ago", "about a month ago").
 ///
 /// The wording and thresholds are the `timeago` package's, which the apps
-/// used for their activity rows before the shared timeline replaced them with
-/// day headers; the strings now live in [WalletUiLocalizations], so no
+/// used for their activity rows before the shared timeline replaced them; the
+/// strings now live in [WalletUiLocalizations], so no
 /// package is needed for them. A time in the future reads as just now.
 String timeAgo(WalletUiLocalizations strings, DateTime then, {DateTime? now}) {
   final elapsed = (now ?? DateTime.now()).difference(then).inMilliseconds;

@@ -83,6 +83,8 @@ class SecurityKeyUnlockScreen extends StatelessWidget {
       body: i18n.securityKeyLostKeysBody,
       confirmLabel: i18n.securityKeyUseRecoveryPhrase,
       cancelLabel: i18n.securityKeysCancel,
+      // Turns nothing off: the phrase opens the wallet this once.
+      confirmColor: BrandColors.primary,
     );
     if (!useSeed || !context.mounted) return;
     final opened = await showRecoveryPhraseSheet(context, unlock: unlockWithRecoveryPhrase);

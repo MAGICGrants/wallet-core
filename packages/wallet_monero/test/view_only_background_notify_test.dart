@@ -80,7 +80,7 @@ void main() {
       connectionType: 'lws',
     );
     await wallet.persistCurrentConnection();
-    backend.existingWalletPaths.add(await wallet.walletPathForType('lws'));
+    backend.existingWalletPaths.add(await wallet.resolveWalletPath());
     await wallet.openExisting(password: _password);
     await wallet.prepareViewOnly();
 

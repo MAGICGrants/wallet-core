@@ -131,16 +131,17 @@ class HomeActivity {
     pending.sort((a, b) => _when(b).compareTo(_when(a)));
 
     // What the balance holds back beyond the payments listed is change from a
-    // send. A mempool receipt is counted in the total by one Monero backend
-    // (light wallet) and not by the other (local node), so it is taken off
-    // either way: a receipt is never shown as change, and the change shows in
-    // full once the receipt is in a block. Coins that spend a pending balance
-    // hold nothing back, so they never get here.
+    // send. Only a receipt in a block is in the total, still locked; one in
+    // the pool is not (Monero, both modes), so taking it off too would show
+    // the change short by that much until the receipt is mined. A pool
+    // transaction's height is -1 on some chains and 0 on Monero's, so the
+    // test is [isTxInABlock]. Coins that spend a pending balance hold nothing
+    // back, so they never get here.
     LockedChange? lockedChange;
     if (unlockedNow != null && sends.isNotEmpty && !wallet.canSpendPendingBalance) {
       var held = balanceNow - unlockedNow;
       for (final tx in pending) {
-        held -= tx.amountBaseUnits;
+        if (isTxInABlock(tx)) held -= tx.amountBaseUnits;
       }
       if (held > BigInt.zero) {
         // All of it is spendable once the send with the fewest confirmations

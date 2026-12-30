@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:polyseed/polyseed.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 
 /// Standard BIP39 all-zeros entropy vectors. Public test vectors with no value;
@@ -25,12 +25,12 @@ const _legacyTwentyFive =
     'different fuselage woven tagged bested dented pastry unusual sober '
     'hidden ritual older okay dolphin okay';
 
-String _freshPolyseed() => Polyseed.create().encode(
-  PolyseedLang.getByEnglishName('English'),
-  PolyseedCoin.POLYSEED_MONERO,
-);
+String _freshPolyseed() => MoneroSeedCodec.current.newPolyseed();
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   group('SeedSource.detect', () {
     test('classifies a polyseed', () {
       final seed = SeedSource.detect(_freshPolyseed());
@@ -76,9 +76,9 @@ void main() {
     });
 
     test('polyseed birthday decodes as a plausible date', () {
-      // Regression guard: Polyseed.birthday is Unix *seconds*, not millis and
-      // not a DateTime. Reading it as millis puts every restore in 1970 and
-      // silently rescans the whole chain.
+      // Regression guard: a polyseed's birthday is Unix *seconds*. Read as
+      // millis, it puts every restore in 1970 and silently rescans the whole
+      // chain.
       final seed = SeedSource.detect(_freshPolyseed()) as PolyseedSeed;
       final birthday = seed.birthday;
       expect(birthday.year, greaterThanOrEqualTo(2021));
@@ -91,36 +91,37 @@ void main() {
       expect(SeedSource.detect(phrase)!.mnemonic, phrase);
     });
 
-    test('rejects a 16-word phrase whose polyseed checksum fails', () {
-      // `Polyseed.isValidSeed` only checks the word count and the language, so
-      // a typo'd polyseed passes it. Without our own checksum check, detect()
-      // would report a broken phrase as a valid polyseed and the user would
-      // only find out when the restore failed.
-      final broken = _mutateUntilChecksumFails(_freshPolyseed());
+    test('sixteen words the codec does not take are no seed at all', () {
+      final words = _freshPolyseed().split(' ');
+      expect(SeedSource.detect([words.last, ...words.skip(1)].join(' ')), isNull);
+      expect(SeedSource.detect(List.filled(16, 'abandon').join(' ')), isNull);
+    });
 
-      // Precondition: the package still considers it "valid".
-      expect(Polyseed.isValidSeed(broken), isTrue);
-      // ...and we still reject it.
-      expect(SeedSource.detect(broken), isNull);
+    test('a polyseed is kept as the codec writes it, not as it was typed', () {
+      MoneroSeedCodec.current = const _Shortening();
+      addTearDown(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+      final seed = SeedSource.detect(List.filled(16, 'aban').join(' '), passphrase: 'offset');
+      expect(seed, isA<PolyseedSeed>());
+      expect(seed!.mnemonic, List.filled(16, 'abandon').join(' '));
+      expect(seed.passphrase, 'offset');
+    });
+
+    test('only sixteen words need a codec', () {
+      MoneroSeedCodec.current = null;
+      addTearDown(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+      expect(SeedSource.detect(_bip39Fifteen), isA<Bip39Seed>());
+      expect(SeedSource.detect(_legacyTwentyFive), isA<MoneroLegacySeed>());
+      expect(SeedSource.detect('not a mnemonic at all'), isNull);
+      expect(() => SeedSource.detect(List.filled(16, 'abandon').join(' ')), throwsStateError);
     });
   });
 }
 
-/// Swaps word pairs until the polyseed checksum genuinely fails, so the test
-/// never depends on a random mutation happening to be invalid.
-String _mutateUntilChecksumFails(String phrase) {
-  final words = phrase.split(' ');
-  for (var i = 0; i + 1 < words.length; i++) {
-    final candidate = [...words];
-    candidate[i] = words[i + 1];
-    candidate[i + 1] = words[i];
-    final joined = candidate.join(' ');
-    if (joined == phrase) continue;
-    try {
-      Polyseed.decode(joined, PolyseedLang.getByPhrase(joined), PolyseedCoin.POLYSEED_MONERO);
-    } catch (_) {
-      return joined;
-    }
-  }
-  fail('could not construct a checksum-failing polyseed from $phrase');
+/// Takes `aban` for `abandon`, and only that.
+class _Shortening extends RecordedSeedCodec {
+  const _Shortening();
+
+  @override
+  PolyseedInfo? decodePolyseed(String phrase) =>
+      (phrase: phrase.replaceAll(RegExp(r'\baban\b'), 'abandon'), birthday: DateTime.utc(2026));
 }

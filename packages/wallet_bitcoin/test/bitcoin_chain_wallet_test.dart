@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -57,7 +58,7 @@ void main() {
   // Real PBKDF2 at the production round count, run in pure Dart, costs seconds
   // per wallet-file round trip and most cases here do at least one.
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() {
     tmp = Directory.systemTemp.createTempSync('bitcoin_wallet');
@@ -167,6 +168,86 @@ void main() {
     await wallet.connectToDaemon();
     await wallet.refresh();
   }
+
+  group('a lock', () {
+    test('during a save does not leave a file without the phrase', () async {
+      final file = File('${tmp.path}/${WalletAppConfig.instance.walletFileNamer('BTC')}');
+      for (final lock in <Future<void> Function()>[
+        wallet.enterViewOnly,
+        wallet.close,
+        // The part of a lock that counts, at the worst moment.
+        // ignore: invalid_use_of_protected_member
+        () async => wallet.forgetSpendKeys(),
+      ]) {
+        await restore();
+        final saving = wallet.store();
+        await lock();
+        await saving;
+        final saved = await WalletFileCrypto.decryptJsonFromBase64(
+          (await file.readAsString()).trim(),
+          _password,
+        ) as Map<String, dynamic>;
+        expect(saved['mnemonic'], _mnemonic);
+        await wallet.close();
+      }
+    });
+
+    for (final full in [false, true]) {
+      test('${full ? 'closes' : 'drops the phrase'} with a server that does not answer', () async {
+        final server = _SilentElectrum();
+        final w = BitcoinWallet(client: server);
+        addTearDown(w.dispose);
+        await w.restoreFromSeed(
+          seed: const Bip39Seed(_mnemonic),
+          from: RestorePoint.date(DateTime.utc(2026, 3, 14)),
+          password: _password,
+        );
+        w.setConnection(address: 'electrum.example.com:50002', proxyPort: '', useTor: false);
+        await w.connectToDaemon();
+        expect(await w.store(), isTrue, reason: 'it has the phrase to save');
+        final refresh = w.refreshTask();
+        await server.asked.future.timeout(const Duration(seconds: 2));
+
+        await (full ? w.close() : w.enterViewOnly()).timeout(const Duration(seconds: 1));
+        expect(await w.store(), isFalse, reason: 'no phrase and no password');
+        expect(w.isLoaded, !full);
+        await server.close();
+        await refresh;
+        expect(await w.store(), isFalse);
+      });
+    }
+
+    test('the unlock after it, the next lock and a delete do not wait for the server', () async {
+      for (final next in <Future<void> Function(BitcoinWallet)>[
+        (w) => w.enterViewOnly(),
+        (w) => w.close(),
+        (w) => w.delete(),
+      ]) {
+        final server = _SilentElectrum();
+        final w = BitcoinWallet(client: server);
+        addTearDown(w.dispose);
+        await w.restoreFromSeed(
+          seed: const Bip39Seed(_mnemonic),
+          from: RestorePoint.date(DateTime.utc(2026, 3, 14)),
+          password: _password,
+        );
+        w.setConnection(address: 'electrum.example.com:50002', proxyPort: '', useTor: false);
+        await w.connectToDaemon();
+        final refresh = w.refreshTask();
+        await server.asked.future.timeout(const Duration(seconds: 2));
+        await w.enterViewOnly();
+
+        const soon = Duration(seconds: 4);
+        expect(await w.leaveViewOnly(_password).timeout(soon), isTrue);
+        expect(await w.store(), isTrue, reason: 'it has the phrase again');
+        await next(w).timeout(soon);
+        expect(await w.store(), isFalse);
+        await server.close();
+        await refresh;
+        await w.close();
+      }
+    });
+  });
 
   group('derivation is pinned to the BIP84 vectors', () {
     test('mainnet receive and change addresses', () {
@@ -1172,10 +1253,11 @@ void main() {
       expect(wallet.totalBalanceBaseUnits, BigInt.from(200000));
     });
 
-    test('a rejection leaves no record and no spent outputs', () async {
-      // Rejected means nothing moved: the inputs are still ours, and the history
-      // must not gain an entry. This is the case that was previously recorded as
-      // a completed send, because any string reply was taken as a txid.
+    test('a rejection leaves no entry and no spent outputs', () async {
+      // Rejected means, as far as the user is told, that nothing moved: the inputs
+      // are still ours, and the history must not gain an entry. This is the case
+      // that was previously recorded as a completed send, because any string reply
+      // was taken as a txid.
       await fundedWallet();
       final tx = await wallet.createTx(_theirs, BigInt.from(50000), false);
       final txid = computeTxid((tx as BitcoinPendingTx).rawHex);
@@ -1237,11 +1319,10 @@ void main() {
       final entry = wallet.readTxHistory().firstWhere((t) => t.hash == txid);
       expect(entry.status, TxStatus.unknown);
 
-      // And its inputs are not offered again.
-      await expectLater(
-        wallet.createTx(_theirs, BigInt.from(50000), false),
-        throwsA(isA<Exception>()),
-      );
+      // And the next payment spends the same coin, so that only one of the two
+      // can ever be mined.
+      final next = await wallet.createTx(_theirs, BigInt.from(50000), false);
+      expect((next as BitcoinPendingTx).spentOutpoints, tx.spentOutpoints);
     });
 
     test('a txid-shaped answer that is not ours is not trusted', () async {
@@ -1323,6 +1404,36 @@ void main() {
       await fundedWallet();
       expect(wallet.commitTx(_NotABitcoinTx(), _theirs), throwsA(isA<ArgumentError>()));
     });
+
+    test('a tx built for another address than the confirmed one is refused', () async {
+      await fundedWallet();
+      final tx = await wallet.createTx(_theirs, BigInt.from(50000), false);
+      // The change comes back to the wallet, and is not what was confirmed.
+      for (final other in [_receive0, '1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2', 'no address', '']) {
+        await expectLater(wallet.commitTx(tx, other), throwsA(isA<ArgumentError>()), reason: other);
+      }
+      expect(fake.broadcasts, isEmpty);
+      await wallet.commitTx(tx, _theirs);
+      expect(fake.broadcasts, hasLength(1));
+    });
+
+    for (final (form, address) in [
+      ('p2wpkh', _theirs),
+      ('p2wpkh in capitals', _theirs.toUpperCase()),
+      ('p2pkh', '1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2'),
+      ('p2sh', '3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy'),
+      ('p2tr', 'bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0'),
+    ]) {
+      for (final max in [false, true]) {
+        test('a tx to $form goes out to that address${max ? ', with everything' : ''}', () async {
+          await fundedWallet();
+          expect(wallet.isAddressValid(address), isTrue);
+          final tx = await wallet.createTx(address, BigInt.from(50000), max);
+          await wallet.commitTx(tx, address);
+          expect(fake.broadcasts, hasLength(1));
+        });
+      }
+    }
 
     group('each coin is checked against its parent before signing', () {
       // A SegWit v0 signature commits to its own
@@ -1523,4 +1634,23 @@ class _NotABitcoinTx implements PendingTransaction {
 
   @override
   BigInt get feeBaseUnits => BigInt.one;
+}
+
+/// A server that takes the batches a refresh sends and never answers; a [close]
+/// ends the wait for them, as the real client's does.
+class _SilentElectrum extends FakeElectrumClient {
+  final asked = Completer<void>();
+  final _answer = Completer<List<BatchRpcResult>>();
+
+  @override
+  Future<List<BatchRpcResult>> callBatchTolerant(List<BatchRpc> requests, {Duration? timeout}) {
+    if (!asked.isCompleted) asked.complete();
+    return _answer.future;
+  }
+
+  @override
+  Future<void> close() async {
+    await super.close();
+    if (!_answer.isCompleted) _answer.completeError(ElectrumDisconnectException());
+  }
 }

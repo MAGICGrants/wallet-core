@@ -88,10 +88,9 @@ the Bitcoin/Ethereum rows.
   after a saved connection has been applied (the wallet rebuilt for it), when
   the wallet home opens, and on every launch. It registers a task only when
   `syncableCoins` (the same choice a run makes) finds work for it, and updates a
-  task that stays in place rather than pushing its next run back. Never call it
-  from a connection form's save: it asks whether each wallet file exists, and a
-  Monero wallet whose just-saved mode has no file yet would switch back to the
-  mode that has one.
+  task that stays in place rather than pushing its next run back. After a
+  connection form's save, only once the wallet has been opened for the new
+  server: which jobs there are depends on it.
 - A run: `dispatchBackgroundTask` routes each task to a window, and does
   nothing unless the setting is Periodic (a task already handed to the isolate
   can arrive after the user changed it). `runTxNotifier` re-checks which coins
@@ -106,15 +105,17 @@ difference.
 
 | Coin | What a background run opens |
 |---|---|
-| Monero, node | wallet2's view-only background copy, `<wallet>_node.background` (spend key removed, its own cache password) |
-| Monero, light-wallet server | nothing: it asks the server, with the address and view key |
+| Monero, node | the wallet's view-only background copy, by a key of its own from the keystore (no spend key in it) |
+| Monero, light-wallet server | no file: a view-only session from the address and view key, which follows the server's feed (a backend without one asks the server on every refresh) |
 | Bitcoin | the account xpub |
 | Ethereum and ERC-20 | the address |
 
 - A run never loads the wallet password or decrypts the seed store
   (`WalletManager.isUnattendedRun`). A coin whose view-only material is not set
   up yet is skipped, never opened with its keys; Monero never falls back to the
-  main wallet.
+  main wallet. After an update that moves a Monero wallet to new files there is
+  no background copy until the app is unlocked once, so a node-mode run before
+  that skips Monero and says so in the log.
 - The material is kept while Sync Frequency is anything but Off
   (`unattendedRunsEnabled`) or security keys are on, and only on Android, iOS
   and macOS (`WalletManager.applyViewOnlySetting`). `applySyncFrequency` sets it
@@ -122,7 +123,30 @@ difference.
   Monero's background copy, which a node needs for any run without the user.
 - The background copy does not watch the mempool, so a payment is announced at
   its first confirmation. What it scanned merges into the main wallet the next
-  time that opens (wallet2 replays only the transactions it saved).
+  time that opens.
+
+## Acting on what a run finds
+
+The timers decide when a run starts; inside it, nothing waits on one once
+there is something to act on.
+
+- **A light wallet** (Bitcoin, Ethereum and its tokens, Monero on a
+  light-wallet server) checks as soon as it is connected
+  (`CryptoWallet.checkNow`) and announces what it found, without waiting for
+  its 20-second refresh timer or for the other wallets in the run.
+- **A Monero node scan** reports each batch that finds a payment as it is
+  applied (a change notice), and the run's `IncomingTxWatch` announces it then,
+  not when the scan or the run ends.
+- **Continuous Sync** announces as soon as a wallet's history grows: in the
+  service while it holds the wallets, and in the app while the app holds them
+  for a running service. Monero light-wallet mode follows the server's `/feed`,
+  Bitcoin its Electrum `scripthash` subscriptions. Ethereum has no such push in
+  JSON-RPC: each refresh reads the head and, at it, the balance and nonce (one
+  batched request, shared with its tokens), reads token transfers from the
+  token's `Transfer` logs, and asks the explorer only when the native balance
+  or nonce changes in a way the history does not explain.
+- Announcing is serialized per wallet, so the watch, the run and a timer asking
+  at once announce a payment once.
 
 ## One holder at a time
 

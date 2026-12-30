@@ -38,24 +38,25 @@ class BrandScreenHeader extends StatelessWidget {
     final title = center == null || center is StepDots
         ? center
         : Semantics(header: true, namesRoute: true, child: center);
-    // Stack (not Row) so the centre stays at the true middle of the width,
-    // regardless of the side elements' sizes.
+    // The centre stays at the true middle of the width, whatever is beside it.
+    // Where it has no room there it moves over, and then shrinks: never under a
+    // button.
     return SizedBox(
       height: 44,
-      child: Stack(
-        children: [
-          if (title != null) Center(child: title),
-          if (onBack != null)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: IconCircleButton(
-                icon: leadingIcon,
-                onPressed: onBack,
-                semanticLabel: backLabel,
+      child: NavigationToolbar(
+        middleSpacing: 8,
+        leading: onBack == null
+            ? null
+            : Align(
+                widthFactor: 1,
+                child: IconCircleButton(
+                  icon: leadingIcon,
+                  onPressed: onBack,
+                  semanticLabel: backLabel,
+                ),
               ),
-            ),
-          if (action != null) Align(alignment: Alignment.centerRight, child: action),
-        ],
+        middle: title == null ? null : FittedBox(fit: BoxFit.scaleDown, child: title),
+        trailing: action,
       ),
     );
   }

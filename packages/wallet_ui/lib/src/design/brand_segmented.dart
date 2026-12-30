@@ -12,12 +12,17 @@ class BrandSegmented extends StatelessWidget {
   final ValueChanged<int> onSelect;
   final bool dense;
 
+  /// Longer labels get more of the width than shorter ones, for more of them
+  /// than fit in equal parts. What still does not fit is drawn smaller.
+  final bool byLabel;
+
   const BrandSegmented({
     super.key,
     required this.labels,
     required this.selectedIndex,
     required this.onSelect,
     this.dense = false,
+    this.byLabel = false,
   });
 
   @override
@@ -33,15 +38,39 @@ class BrandSegmented extends StatelessWidget {
         children: [
           for (var i = 0; i < labels.length; i++) ...[
             if (i != 0 && dense) const SizedBox(width: 4),
-            Expanded(child: _segment(i)),
+            Expanded(flex: byLabel ? _width(context, labels[i]) : 1, child: _segment(i)),
           ],
         ],
       ),
     );
   }
 
+  TextStyle _style({required bool selected}) => TextStyle(
+    fontSize: dense ? 13.5 : 13,
+    height: 1,
+    fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+    color: selected ? BrandColors.ink : BrandColors.inkMuted,
+  );
+
+  /// Of [label] with a little room, as wide as it is when selected, so that no
+  /// segment moves when another is.
+  int _width(BuildContext context, String label) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: DefaultTextStyle.of(context).style.merge(_style(selected: true)),
+      ),
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: Directionality.of(context),
+    )..layout();
+    final width = painter.width.ceil() + 6;
+    painter.dispose();
+    return width;
+  }
+
   Widget _segment(int i) {
     final selected = i == selectedIndex;
+    final label = Text(labels[i], style: _style(selected: selected));
     return Tappable(
       behavior: HitTestBehavior.opaque,
       onTap: () => onSelect(i),
@@ -66,15 +95,7 @@ class BrandSegmented extends StatelessWidget {
                 ]
               : null,
         ),
-        child: Text(
-          labels[i],
-          style: TextStyle(
-            fontSize: dense ? 13.5 : 13,
-            height: 1,
-            fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
-            color: selected ? BrandColors.ink : BrandColors.inkMuted,
-          ),
-        ),
+        child: byLabel ? FittedBox(fit: BoxFit.scaleDown, child: label) : label,
       ),
     );
   }

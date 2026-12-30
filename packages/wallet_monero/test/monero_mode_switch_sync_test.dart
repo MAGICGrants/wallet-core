@@ -98,9 +98,7 @@ void main() {
       from: RestorePoint.height(2800000),
       password: _password,
     );
-    final path = await wallet.walletPathForType('lws');
-    await File(path).writeAsString('wallet');
-    backend.existingWalletPaths.add(path);
+    final path = await wallet.resolveWalletPath();
 
     backend.synchronizedValue = true;
     backend.walletHeight = 3000000;
@@ -117,9 +115,9 @@ void main() {
     backend.existingWalletPaths.add(path);
   }
 
-  /// The node wallet the switch recovers: nothing scanned yet. monero_c flips
-  /// `Wallet_synchronized` once its refresh thread has made a pass, which can
-  /// land before the scan has caught up to the daemon.
+  /// The wallet as the switch opens it on a node: nothing scanned there yet. A backend may
+  /// raise `synchronized` once its refresh thread has made a pass (wallet2
+  /// does), which can land before the scan has caught up to the daemon.
   void freshNodeWallet({required bool reportsSynchronized}) {
     backend.synchronizedValue = reportsSynchronized;
     backend.walletHeight = 2800000;
@@ -265,10 +263,6 @@ void main() {
         from: RestorePoint.height(2800000),
         password: _password,
       );
-      final path = await wallet.walletPathForType('lws');
-      await File(path).writeAsString('wallet');
-      backend.existingWalletPaths.add(path);
-
       // LWS built this transaction, so it holds both.
       backend.synchronizedValue = true;
       backend.walletHeight = 3000000;
@@ -286,7 +280,7 @@ void main() {
       expect(wallet.txHistory.single.recipients.single.address, _paid);
       expect(wallet.txHistory.single.key, 'the-tx-secret-key');
 
-      // The node file rescans the chain: same transaction, and neither field,
+      // A node scan that reports the same transaction with neither field,
       // because neither is on the chain to be read back.
       backend.transactions = [_sent(hash: 'sent-1')];
       await switchToSyncedNode();

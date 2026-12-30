@@ -5,8 +5,8 @@ version: 0.1.0
 resolution: workspace
 
 environment:
-  sdk: 3.13.7
-  flutter: 3.47.9
+  sdk: 3.14.3
+  flutter: 3.50.3
 
 dependencies:
   flutter:
@@ -26,18 +26,17 @@ dependencies:
   wallet_ui:
     path: ../wallet_ui
 
-  ffi: 2.1.4
+  ffi: 2.2.0
   # The C library: FHSE, libcbor and libsodium behind wfhse.h, built for each
   # platform. Pinned to a commit, as everything native is.
   fhse_native:
     git:
       url: https://github.com/MAGICGrants/fhse_native
-      ref: 4c04becbf4d46032f097bc6a7f49a7cd8eb94a69 # main
+      ref: 0d208ebeb804c3564fa402a92bfead6066e4c6e9 # main
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  polyseed: 0.0.7
 
 flutter:
   # gen-l10n for lib/src/l10n (l10n.yaml); the output is committed.

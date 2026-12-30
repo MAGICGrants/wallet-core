@@ -1,0 +1,17 @@
+[package]
+name = "monero-patina"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "A client for the light-wallet server REST API (monero-lws)."
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+zeroize = "1.5"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

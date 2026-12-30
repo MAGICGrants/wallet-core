@@ -5,6 +5,7 @@ import '../design/brand_button.dart';
 import '../design/brand_card.dart';
 import '../design/sheet.dart';
 import '../design/warning_callout.dart';
+import '../l10n/ui_strings.dart';
 import 'coin_mark.dart';
 
 /// Translated strings for [ConfirmSendView]. Injected so the view stays
@@ -14,8 +15,11 @@ class ConfirmSendLabels {
   final String description;
   final String amount;
   final String networkFee;
+  final String total;
   final String address;
   final String openAlias;
+
+  /// The button, which says what it does: "Send 0.25 XMR".
   final String send;
   final String cancel;
 
@@ -24,6 +28,7 @@ class ConfirmSendLabels {
     required this.description,
     required this.amount,
     required this.networkFee,
+    required this.total,
     required this.address,
     required this.send,
     required this.cancel,
@@ -32,15 +37,19 @@ class ConfirmSendLabels {
 }
 
 /// The "Confirm Send" review, rendered as the body of a brand bottom sheet:
-/// amount (with coin mark + fiat), network fee (+ fiat), an optional OpenAlias
-/// row, the verifiable destination address (+ optional contact name), a
-/// high-fee warning, and the Send/Cancel buttons.
+/// amount (with coin mark + fiat), network fee (+ fiat), the two together, an
+/// optional OpenAlias row, the whole destination address (+ optional contact
+/// name), a high-fee warning, and the Send/Cancel buttons.
 ///
 /// Presentational only — the app builds every display string (amounts, fees,
 /// fiat, address), decides whether to show the high-fee warning, and supplies
 /// [onConfirm] (its own tx commit). The view owns nothing but the sheet layout;
 /// [loading] is injected and blocks dismissal + the buttons.
-class ConfirmSendView extends StatelessWidget {
+///
+/// The form shows an address shortened, so this is where the whole one is
+/// checked. On a small screen or with large text it can start below the edge:
+/// Send then waits, and in its place is a button that brings the rest up.
+class ConfirmSendView extends StatefulWidget {
   final ConfirmSendLabels labels;
 
   // Amount row.
@@ -52,6 +61,11 @@ class ConfirmSendView extends StatelessWidget {
   // Network-fee row.
   final String feeText;
   final String? feeFiat;
+
+  /// Amount and fee together: in the coin, or, when the fee is paid in another
+  /// one, only in fiat ([totalFiat]). With neither there is no row.
+  final String? totalText;
+  final String? totalFiat;
 
   // Destination.
   final String address;
@@ -86,6 +100,8 @@ class ConfirmSendView extends StatelessWidget {
     this.iconAsset = '',
     this.amountFiat,
     this.feeFiat,
+    this.totalText,
+    this.totalFiat,
     this.openAlias,
     this.openAliasName,
     this.contactName,
@@ -98,7 +114,58 @@ class ConfirmSendView extends StatelessWidget {
   }) : assert(contactName == null || contactAddress != null, 'a contact name needs its address');
 
   @override
+  State<ConfirmSendView> createState() => _ConfirmSendViewState();
+}
+
+class _ConfirmSendViewState extends State<ConfirmSendView> {
+  final _scroll = ScrollController();
+
+  /// Whether the last line has been on screen; null until it is laid out.
+  bool? _seenAll;
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  bool _onMetrics(ScrollMetrics metrics) {
+    // Once seen it stays seen.
+    final seen = (_seenAll ?? false) || metrics.extentAfter < 1;
+    if (seen != _seenAll) setState(() => _seenAll = seen);
+    return false;
+  }
+
+  void _showRest() => _scroll.animateTo(
+    _scroll.position.maxScrollExtent,
+    duration: const Duration(milliseconds: 250),
+    curve: Curves.easeOut,
+  );
+
+  @override
   Widget build(BuildContext context) {
+    final ConfirmSendView(
+      :labels,
+      :coinSymbol,
+      :iconAsset,
+      :amountText,
+      :amountFiat,
+      :feeText,
+      :feeFiat,
+      :totalText,
+      :totalFiat,
+      :address,
+      :openAlias,
+      :openAliasName,
+      :contactName,
+      :contactAddress,
+      :showHighFeeWarning,
+      :highFeeWarning,
+      :highFeeToken,
+      :highFeePercent,
+      :onConfirm,
+      :loading,
+    ) = widget;
     final rows = <Widget>[
       _detailRow(
         labels.amount,
@@ -121,7 +188,7 @@ class ConfirmSendView extends StatelessWidget {
                       maxLines: 1,
                       textAlign: TextAlign.end,
                       style: TextStyle(
-                        fontFamily: 'Ubuntu Mono',
+                        fontFamily: BrandFonts.mono,
                         fontSize: 18,
                         fontWeight: FontWeight.w700,
                         letterSpacing: -0.2,
@@ -132,29 +199,15 @@ class ConfirmSendView extends StatelessWidget {
                 ),
               ],
             ),
-            if (amountFiat != null) ...[const SizedBox(height: 4), _fiatText(amountFiat!)],
+            if (amountFiat != null) ...[const SizedBox(height: 4), _fiatText(amountFiat)],
           ],
         ),
       ),
-      _detailRow(
-        labels.networkFee,
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Text(
-              feeText,
-              textAlign: TextAlign.end,
-              style: TextStyle(
-                fontFamily: 'Ubuntu Mono',
-                fontSize: 13,
-                fontWeight: FontWeight.w500,
-                color: BrandColors.ink,
-              ),
-            ),
-            if (feeFiat != null) ...[const SizedBox(height: 4), _fiatText(feeFiat!)],
-          ],
-        ),
-      ),
+      _detailRow(labels.networkFee, _amounts(feeText, feeFiat)),
+      if (totalText != null)
+        _detailRow(labels.total, _amounts(totalText, totalFiat, bold: true))
+      else if (totalFiat != null)
+        _detailRow(labels.total, _amounts(totalFiat, null, bold: true)),
       if (openAlias != null)
         _detailRow(
           labels.openAlias,
@@ -162,7 +215,7 @@ class ConfirmSendView extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Text(
-                openAlias!,
+                openAlias,
                 textAlign: TextAlign.end,
                 style: TextStyle(fontSize: 12.5, color: BrandColors.ink),
               ),
@@ -178,7 +231,7 @@ class ConfirmSendView extends StatelessWidget {
         Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            _verifiableAddress(address),
+            _wholeAddress(address),
             if (contactName != null && contactAddress == address) ...[
               const SizedBox(height: 4),
               _fiatText('($contactName)', mono: false),
@@ -191,13 +244,13 @@ class ConfirmSendView extends StatelessWidget {
     // Desktop modal: the card owns the edge padding.
     final hpad = isDesktopModal ? 0.0 : 22.0;
 
-    return PopScope(
-      // Block drag/back dismissal while the commit is in flight.
-      canPop: !loading,
+    return SheetHold(
+      // The payment is on its way: how it ended is still to be said.
+      held: loading,
       child: SafeArea(
         top: false,
         child: ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.86),
+          constraints: BoxConstraints(maxHeight: maxSheetHeight(context, fraction: 0.95)),
           child: Padding(
             padding: EdgeInsets.only(top: isDesktopModal ? 0 : 10),
             child: Column(
@@ -240,48 +293,66 @@ class ConfirmSendView extends StatelessWidget {
                   ),
                 ),
                 Flexible(
-                  child: SingleChildScrollView(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: hpad),
-                          child: BrandCard(
-                            radius: 18,
-                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                            child: Column(
-                              children: [
-                                for (var i = 0; i < rows.length; i++) ...[
-                                  if (i != 0) Container(height: 1, color: BrandColors.hairline),
-                                  rows[i],
-                                ],
-                              ],
+                  child: NotificationListener<ScrollMetricsNotification>(
+                    onNotification: (n) => _onMetrics(n.metrics),
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: (n) => _onMetrics(n.metrics),
+                      child: SingleChildScrollView(
+                        controller: _scroll,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Padding(
+                              padding: EdgeInsets.symmetric(horizontal: hpad),
+                              child: BrandCard(
+                                radius: 18,
+                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                                child: Column(
+                                  children: [
+                                    for (var i = 0; i < rows.length; i++) ...[
+                                      if (i != 0) Container(height: 1, color: BrandColors.hairline),
+                                      rows[i],
+                                    ],
+                                  ],
+                                ),
+                              ),
                             ),
-                          ),
+                            if (showHighFeeWarning && highFeeWarning != null)
+                              Padding(
+                                padding: EdgeInsets.fromLTRB(hpad, 12, hpad, 0),
+                                child: _highFeeWarning(
+                                  highFeeWarning,
+                                  highFeeToken ?? '',
+                                  highFeePercent ?? '',
+                                ),
+                              ),
+                          ],
                         ),
-                        if (showHighFeeWarning && highFeeWarning != null)
-                          Padding(
-                            padding: EdgeInsets.fromLTRB(hpad, 12, hpad, 0),
-                            child: _highFeeWarning(
-                              highFeeWarning!,
-                              highFeeToken ?? '',
-                              highFeePercent ?? '',
-                            ),
-                          ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
                 Padding(
                   padding: EdgeInsets.fromLTRB(hpad, 18, hpad, 8),
                   child: SheetActions(
-                    primary: BrandButton(
-                      label: labels.send,
-                      icon: Icons.north_east,
-                      iconTrailing: true,
-                      loading: loading,
-                      onPressed: onConfirm,
-                    ),
+                    // Two buttons, not one that changes: a key held down on the
+                    // first must not go on to send.
+                    primary: _seenAll == false
+                        ? BrandButton(
+                            key: const ValueKey('rest'),
+                            label: uiStringsOf(context)?.confirmSendShowRest ?? 'See All Details',
+                            icon: Icons.south,
+                            iconTrailing: true,
+                            onPressed: _showRest,
+                          )
+                        : BrandButton(
+                            key: const ValueKey('send'),
+                            label: labels.send,
+                            icon: Icons.north_east,
+                            iconTrailing: true,
+                            loading: loading,
+                            onPressed: _seenAll == null ? null : onConfirm,
+                          ),
                     secondary: BrandButton.ghost(
                       label: labels.cancel,
                       color: BrandColors.inkMuted,
@@ -301,7 +372,7 @@ class ConfirmSendView extends StatelessWidget {
     // Each label is read with its value, as one line.
     return MergeSemantics(
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12),
+        padding: const EdgeInsets.symmetric(vertical: 14),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -324,52 +395,49 @@ class ConfirmSendView extends StatelessWidget {
     );
   }
 
+  /// A coin amount, and its fiat value under it.
+  Widget _amounts(String text, String? fiat, {bool bold = false}) => Column(
+    crossAxisAlignment: CrossAxisAlignment.end,
+    children: [
+      Text(
+        text,
+        textAlign: TextAlign.end,
+        style: TextStyle(
+          fontFamily: BrandFonts.mono,
+          fontSize: 13,
+          fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
+          color: BrandColors.ink,
+        ),
+      ),
+      if (fiat != null) ...[const SizedBox(height: 4), _fiatText(fiat)],
+    ],
+  );
+
   Widget _fiatText(String text, {bool mono = true}) {
     return Text(
       text,
       textAlign: TextAlign.end,
       style: TextStyle(
-        fontFamily: mono ? 'Ubuntu Mono' : null,
+        fontFamily: mono ? BrandFonts.mono : null,
         fontSize: 11.5,
         color: BrandColors.inkMuted,
       ),
     );
   }
 
-  /// Address with its first/last chunks bold and the middle de-emphasised, so
-  /// the parts users actually verify stand out.
-  Widget _verifiableAddress(String address) {
-    final parts = _addressDisplayParts(address);
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 210),
-      child: Text.rich(
-        TextSpan(
-          style: TextStyle(
-            fontFamily: 'Ubuntu Mono',
-            fontSize: 12.5,
-            height: 1.5,
-            color: BrandColors.ink,
-          ),
-          children: [
-            TextSpan(
-              text: parts.$1,
-              style: const TextStyle(fontWeight: FontWeight.w700),
-            ),
-            if (parts.$2.isNotEmpty)
-              TextSpan(
-                text: parts.$2,
-                style: TextStyle(fontWeight: FontWeight.w300, color: BrandColors.inkMuted),
-              ),
-            TextSpan(
-              text: parts.$3,
-              style: const TextStyle(fontWeight: FontWeight.w700),
-            ),
-          ],
-        ),
-        textAlign: TextAlign.end,
-      ),
-    );
-  }
+  /// The whole address, all of it as strong: every character counts, not only
+  /// its ends, which a look-alike address copies.
+  Widget _wholeAddress(String address) => Text(
+    address,
+    textAlign: TextAlign.end,
+    style: TextStyle(
+      fontFamily: BrandFonts.mono,
+      fontSize: 12.5,
+      height: 1.5,
+      fontWeight: FontWeight.w500,
+      color: BrandColors.ink,
+    ),
+  );
 
   Widget _highFeeWarning(String warning, String token, String percent) {
     // Split the localized string on the placeholder token so the percentage can
@@ -397,37 +465,14 @@ class ConfirmSendView extends StatelessWidget {
   }
 }
 
-/// Splits an address into visually distinct prefix/middle/suffix regions so
-/// users can verify the start and end regardless of coin or address format.
-/// Inlined from the app-side `addressDisplayParts` so the shared view stays
-/// self-contained.
-(String, String, String) _addressDisplayParts(String address) {
-  if (address.isEmpty) return ('', '', '');
-  if (address.length <= 12) return (address, '', '');
-
-  final highlight = switch (address.length) {
-    <= 20 => 4,
-    <= 40 => 6,
-    <= 60 => 8,
-    _ => 10,
-  };
-
-  if (address.length <= highlight * 2) {
-    final mid = address.length ~/ 2;
-    return (address.substring(0, mid), '', address.substring(mid));
-  }
-
-  return (
-    address.substring(0, highlight),
-    address.substring(highlight, address.length - highlight),
-    address.substring(address.length - highlight),
-  );
-}
-
 /// Opens [ConfirmSendView] as a brand bottom sheet and resolves to `true` once
 /// [onConfirm] succeeds (mirroring the source-of-truth Spice flow), or null if
 /// the user dismisses/cancels. [onConfirm] should do the app's own tx commit;
 /// the sheet pops `true` after it returns.
+///
+/// The sheet stays while [onConfirm] runs. Should something else take it away
+/// all the same, this still resolves only once [onConfirm] is done, and to how
+/// that ended: a payment on its way must not look cancelled.
 Future<bool?> showConfirmSendSheet({
   required BuildContext context,
   required ConfirmSendLabels labels,
@@ -439,6 +484,8 @@ Future<bool?> showConfirmSendSheet({
   String iconAsset = '',
   String? amountFiat,
   String? feeFiat,
+  String? totalText,
+  String? totalFiat,
   String? openAlias,
   String? openAliasName,
   String? contactName,
@@ -447,8 +494,9 @@ Future<bool?> showConfirmSendSheet({
   String? highFeeWarning,
   String? highFeeToken,
   String? highFeePercent,
-}) {
-  return showBrandSheet<bool>(
+}) async {
+  Future<void>? sending;
+  final confirmed = await showBrandSheet<bool>(
     context: context,
     isScrollControlled: true,
     builder: (_) => _ConfirmSendSheet(
@@ -459,6 +507,8 @@ Future<bool?> showConfirmSendSheet({
       amountFiat: amountFiat,
       feeText: feeText,
       feeFiat: feeFiat,
+      totalText: totalText,
+      totalFiat: totalFiat,
       address: address,
       openAlias: openAlias,
       openAliasName: openAliasName,
@@ -468,9 +518,17 @@ Future<bool?> showConfirmSendSheet({
       highFeeWarning: highFeeWarning,
       highFeeToken: highFeeToken,
       highFeePercent: highFeePercent,
-      onConfirm: onConfirm,
+      onConfirm: () => sending = onConfirm(),
     ),
   );
+  if (confirmed != null || sending == null) return confirmed;
+  try {
+    await sending;
+    return true;
+  } catch (_) {
+    // [onConfirm] has said why.
+    return null;
+  }
 }
 
 /// Stateful wrapper that owns the in-flight [loading] flag: runs [onConfirm],
@@ -485,6 +543,8 @@ class _ConfirmSendSheet extends StatefulWidget {
   final String? amountFiat;
   final String feeText;
   final String? feeFiat;
+  final String? totalText;
+  final String? totalFiat;
   final String address;
   final String? openAlias;
   final String? openAliasName;
@@ -504,6 +564,8 @@ class _ConfirmSendSheet extends StatefulWidget {
     required this.amountFiat,
     required this.feeText,
     required this.feeFiat,
+    required this.totalText,
+    required this.totalFiat,
     required this.address,
     required this.openAlias,
     required this.openAliasName,
@@ -548,6 +610,8 @@ class _ConfirmSendSheetState extends State<_ConfirmSendSheet> {
       amountFiat: widget.amountFiat,
       feeText: widget.feeText,
       feeFiat: widget.feeFiat,
+      totalText: widget.totalText,
+      totalFiat: widget.totalFiat,
       address: widget.address,
       openAlias: widget.openAlias,
       openAliasName: widget.openAliasName,

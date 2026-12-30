@@ -3,7 +3,10 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:wallet_domain/wallet_domain.dart' show baseUnitsToDecimalString, decimalToBaseUnits;
 import 'package:wallet_fiat/wallet_fiat.dart';
-import 'package:wallet_infra/wallet_infra.dart' show SettingsKeys, SharedPreferencesService;
+import 'package:wallet_infra/wallet_infra.dart'
+    show DecimalSeparator, NumberSeparators, SettingsKeys, SharedPreferencesService;
+
+import 'amount_text.dart';
 
 /// What the send screen's amount field is typed in.
 enum AmountUnit { coin, fiat }
@@ -26,6 +29,9 @@ enum AmountUnit { coin, fiat }
 ///    coin amount, and [canSwap] turns false so the swap is hidden.
 ///  - The unit last chosen with [swap] is remembered and applied to the next
 ///    empty entry once a rate is available.
+///  - The field is in the user's [DecimalSeparator]. A number written with the
+///    other one, or with groups of digits, is [refused]: no amount at all until
+///    it is corrected, never a guess at what was meant.
 class AmountEntryController extends ChangeNotifier {
   AmountEntryController({
     required this._quotes,
@@ -36,6 +42,7 @@ class AmountEntryController extends ChangeNotifier {
     _quote = _quotes.quoteFor(_coinSymbol);
     field.addListener(_onFieldChanged);
     _quotes.addListener(_onQuotesChanged);
+    NumberSeparators.changes.addListener(_onSeparatorsChanged);
     if (restoreUnit) unawaited(_restoreUnit());
   }
 
@@ -62,6 +69,9 @@ class AmountEntryController extends ChangeNotifier {
   /// never switches the field under them.
   bool _unitSettled = false;
 
+  /// What the field is written with.
+  DecimalSeparator _decimal = NumberSeparators.current.decimal;
+
   bool _writing = false;
   String _lastText = '';
   bool _disposed = false;
@@ -77,16 +87,30 @@ class AmountEntryController extends ChangeNotifier {
 
   bool get isEmpty => _pinned == null && field.text.trim().isEmpty;
 
-  /// The amount to spend, in base units. Zero when empty or unparseable.
+  int get _fieldDecimals =>
+      _unit == AmountUnit.fiat ? _quote?.currency.decimals ?? 0 : _coinDecimals;
+
+  /// The field holds a number with the other [DecimalSeparator], or with marks
+  /// between groups of digits.
+  bool get refused => _pinned == null && amountTextRefused(field.text, decimals: _fieldDecimals);
+
+  /// The field's number as code reads one, with a point.
+  String get _typed {
+    if (refused) throw FormatException('Not an amount: ${field.text}');
+    return amountFieldText(field.text);
+  }
+
+  /// The amount to spend, in base units. Zero when empty, [refused], or
+  /// unparseable.
   BigInt get baseUnits {
     final pinned = _pinned;
     if (pinned != null) return pinned;
     try {
-      if (_unit == AmountUnit.coin) return decimalToBaseUnits(field.text, _coinDecimals);
+      if (_unit == AmountUnit.coin) return decimalToBaseUnits(_typed, _coinDecimals);
       final quote = _quote;
       if (quote == null) return BigInt.zero;
       return fiatToBaseUnits(
-        field.text,
+        _typed,
         quote.rate,
         fiatDecimals: quote.currency.decimals,
         coinDecimals: _coinDecimals,
@@ -96,8 +120,8 @@ class AmountEntryController extends ChangeNotifier {
     }
   }
 
-  /// [baseUnits] as a decimal coin string, for engines that take text. Empty
-  /// when the field is.
+  /// [baseUnits] as a decimal coin string, for engines that take text: always
+  /// with a point. Empty when the field is.
   String get coinText => isEmpty ? '' : baseUnitsToDecimalString(baseUnits, _coinDecimals);
 
   /// The amount's fiat value in minor units (cents), or null without a rate. A
@@ -107,7 +131,7 @@ class AmountEntryController extends ChangeNotifier {
     if (quote == null) return null;
     if (_unit == AmountUnit.fiat && _pinned == null) {
       try {
-        return decimalToBaseUnits(field.text, quote.currency.decimals);
+        return decimalToBaseUnits(_typed, quote.currency.decimals);
       } on FormatException {
         return BigInt.zero;
       }
@@ -122,7 +146,8 @@ class AmountEntryController extends ChangeNotifier {
 
   /// Switches the field between the coin and fiat, keeping the amount exactly.
   void swap() {
-    if (_quote == null) return;
+    // A refused number has no amount to keep: it stays to be corrected.
+    if (_quote == null || refused) return;
     final hadAmount = !isEmpty;
     final units = baseUnits;
     _unit = _unit == AmountUnit.coin ? AmountUnit.fiat : AmountUnit.coin;
@@ -146,12 +171,13 @@ class AmountEntryController extends ChangeNotifier {
 
   /// Puts [text] in the field as a coin amount, switching to the coin: for
   /// amounts that arrive denominated in it (a scanned request, a prefilled
-  /// send). The text goes in verbatim, so validation sees what arrived.
+  /// send), with a point, as those are written. Whatever else is in the text
+  /// goes in as it is, so validation sees what arrived.
   void setCoinText(String text) {
     _unit = AmountUnit.coin;
     _unitSettled = true;
     _clearPin();
-    _write(text);
+    _write(amountFieldText(text));
     notifyListeners();
   }
 
@@ -184,10 +210,26 @@ class AmountEntryController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The number in the field stays the same one, in the other style; a refused
+  /// one stays refused.
+  void _onSeparatorsChanged() {
+    final decimal = NumberSeparators.current.decimal;
+    if (decimal == _decimal) return;
+    _decimal = decimal;
+    _write(otherDecimalSeparator(field.text));
+    notifyListeners();
+  }
+
   void _onQuotesChanged() {
     final previous = _quote;
     final next = _quotes.quoteFor(_coinSymbol);
     if (previous?.rate == next?.rate && previous?.currency == next?.currency) return;
+    if (refused) {
+      _quote = next;
+      if (next == null) _unit = AmountUnit.coin;
+      notifyListeners();
+      return;
+    }
     // Taken at the old rate: the amount the user is looking at.
     final units = baseUnits;
     _quote = next;
@@ -197,7 +239,7 @@ class AmountEntryController extends ChangeNotifier {
         _unit = AmountUnit.coin;
         if (!isEmpty) {
           _pinned = null;
-          _write(baseUnitsToDecimalString(units, _coinDecimals));
+          _write(amountFieldText(baseUnitsToDecimalString(units, _coinDecimals)));
         }
       } else if (!isEmpty && previous?.currency != next.currency) {
         // A figure in the old currency means nothing in the new one.
@@ -236,7 +278,7 @@ class AmountEntryController extends ChangeNotifier {
   String _render(BigInt units) {
     final quote = _quote;
     if (_unit == AmountUnit.coin || quote == null) {
-      return baseUnitsToDecimalString(units, _coinDecimals);
+      return amountFieldText(baseUnitsToDecimalString(units, _coinDecimals));
     }
     final decimals = quote.currency.decimals;
     final minor = baseUnitsToFiatMinor(
@@ -247,7 +289,7 @@ class AmountEntryController extends ChangeNotifier {
     );
     if (decimals == 0) return minor.toString();
     final digits = minor.toString().padLeft(decimals + 1, '0');
-    return '${digits.substring(0, digits.length - decimals)}.'
+    return '${digits.substring(0, digits.length - decimals)}${_decimal.mark}'
         '${digits.substring(digits.length - decimals)}';
   }
 
@@ -270,6 +312,7 @@ class AmountEntryController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _quotes.removeListener(_onQuotesChanged);
+    NumberSeparators.changes.removeListener(_onSeparatorsChanged);
     field.removeListener(_onFieldChanged);
     field.dispose();
     super.dispose();

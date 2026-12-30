@@ -16,21 +16,7 @@
   "backupUnsupportedPassphrase": "Backup isn't available yet for recovery phrases with an offset passphrase.",
   "backupLocked": "Unlock your wallet to see its backup.",
   "backupOpening": "Opening your backup…",
-  "backupSummary": "{payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}}, and {labels, plural, =1{1 address label} other{{labels} address labels}} backed up",
-  "@backupSummary": {
-    "placeholders": {
-      "payments": {
-        "type": "int"
-      },
-      "contacts": {
-        "type": "int"
-      },
-      "labels": {
-        "type": "int"
-      }
-    }
-  },
-  "backupLastChecked": "Last checked {time}",
+  "backupLastChecked": "Checked {time}",
   "@backupLastChecked": {
     "placeholders": {
       "time": {
@@ -38,6 +24,16 @@
       }
     }
   },
+  "backupBackedUp": "Backed Up",
+  "@backupBackedUp": {"description": "Title of the box that says what the backup holds; shown while a backup is on. Title Case."},
+  "backupNotYet": "Not Backed Up Yet",
+  "@backupNotYet": {"description": "In place of backupBackedUp while no place that is on has everything. Title Case."},
+  "backupPaymentsCount": "Payments",
+  "@backupPaymentsCount": {"description": "Label over the number of payments in the backup. Title Case; short, three fit side by side."},
+  "backupContactsCount": "Contacts",
+  "@backupContactsCount": {"description": "Label over the number of contacts in the backup. Title Case."},
+  "backupLabelsCount": "Address Labels",
+  "@backupLabelsCount": {"description": "Label over the number of address labels in the backup. Title Case."},
   "backupICloud": "iCloud",
   "backupICloudDescription": "iCloud backups are performed by your operating system and are not protected with Tor.",
   "backupAndroid": "Android Backup",
@@ -65,9 +61,9 @@
   "backupStatusError": "Couldn't save there; will retry",
   "backupAndroidLarge": "Android's copy is getting close to its 25 MB limit.",
   "backupFileSection": "Backup File",
-  "backupExport": "Save a Backup File",
+  "backupExport": "Save",
   "backupExported": "Backup file saved",
-  "backupImport": "Import a Backup File",
+  "backupImport": "Import",
   "backupImported": "{count, plural, =1{Imported 1 new change} other{Imported {count} new changes}}",
   "@backupImported": {
     "placeholders": {
@@ -76,7 +72,7 @@
       }
     }
   },
-  "backupImportNothingNew": "Nothing new in that file",
+  "backupImportNothingNew": "Nothing new in that file.",
   "backupImportWrongWallet": "That file isn't a backup of this wallet",
   "backupFailed": "Something went wrong: {error}",
   "@backupFailed": {
@@ -131,10 +127,9 @@
   "backupDeleteAndroid": "Delete the Android Backup Copy",
   "backupDeleteAndroidBody": "Removes this wallet's files from Android backup on this device, so Android's next backup no longer carries them.",
   "backupDeletedAndroid": "Android backup copy deleted",
-  "backupDeleteConfirm": "Delete",
   "backupCancel": "Cancel",
   "backupDeleted": "iCloud copy deleted",
-  "backupRestoreFound": "Restored {payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}}, and {labels, plural, =1{1 address label} other{{labels} address labels}} from your backup",
+  "backupRestoreFound": "Restored {payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}}, and {labels, plural, =1{1 address label} other{{labels} address labels}} from your backup.",
   "@backupRestoreFound": {
     "placeholders": {
       "payments": {

@@ -1,4 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wallet_domain/testing.dart';
+import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_monero/wallet_monero.dart';
 
 /// Known-answer vectors for the BIP39 -> Monero legacy seed derivation.
@@ -72,6 +74,9 @@ const _expectedTwentyFourAccount0 =
     'hijack wrap vogue waist sewage';
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   group('known-answer vectors — do not update these to match a change', () {
     test('12-word BIP39, account 0', () {
       expect(getLegacySeedFromBip39(_bip39Twelve), _expectedTwelveAccount0);

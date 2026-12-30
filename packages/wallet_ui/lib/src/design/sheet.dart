@@ -58,6 +58,33 @@ Future<T?> showBrandSheet<T>({
   );
 }
 
+/// Keeps a [showBrandSheet] sheet open while [held], whatever the user does.
+///
+/// A [PopScope] alone stops Back, a tap beside the sheet, and the desktop
+/// modal's close button, which ask first. Dragging a bottom sheet down does
+/// not ask: it closes the sheet (Flutter's `BottomSheet`). So while [held],
+/// a drag that starts on [child] is taken here, before it gets there.
+class SheetHold extends StatelessWidget {
+  final bool held;
+  final Widget child;
+
+  const SheetHold({super.key, required this.held, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !held,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        // Always there, so that [child] keeps its state from one to the other.
+        onVerticalDragStart: held ? (_) {} : null,
+        excludeFromSemantics: true,
+        child: child,
+      ),
+    );
+  }
+}
+
 /// Test seam for [isDesktopModal]; null uses the real host platform.
 @visibleForTesting
 bool? debugIsDesktopModalOverride;

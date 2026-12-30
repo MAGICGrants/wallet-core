@@ -1,6 +1,10 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+// The settings on disk, beneath the plugin's copy.
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
 
@@ -32,6 +36,20 @@ void main() {
       await SharedPreferencesService.remove('i');
       expect(await SharedPreferencesService.get<int>('i'), isNull);
     });
+  });
+
+  test('reload sees what another isolate wrote since the first read', () async {
+    SharedPreferences.resetStatic();
+    addTearDown(SharedPreferences.resetStatic);
+    final disk = InMemorySharedPreferencesStore.withData({'flutter.server': 'old'});
+    SharedPreferencesStorePlatform.instance = disk;
+    SharedPreferencesService.store = const SharedPreferencesStore();
+    expect(await SharedPreferencesService.get<String>('server'), 'old');
+
+    await disk.setValue('String', 'flutter.server', 'new');
+    expect(await SharedPreferencesService.get<String>('server'), 'old', reason: 'a copy');
+    await SharedPreferencesService.reload();
+    expect(await SharedPreferencesService.get<String>('server'), 'new');
   });
 
   group('typed reads', () {

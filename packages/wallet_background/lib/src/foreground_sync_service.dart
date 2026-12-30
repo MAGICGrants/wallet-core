@@ -8,6 +8,7 @@ import 'package:wallet_infra/wallet_infra.dart';
 
 import 'background_sync.dart';
 import 'foreground_sync_link.dart' show ForegroundSyncLink;
+import 'incoming_tx_watch.dart';
 import 'sync_handoff.dart';
 import 'wallet_holders.dart';
 
@@ -25,15 +26,18 @@ const _channelName = 'Background sync';
 /// unattended ([serviceCoins]), so this isolate never holds the wallet password,
 /// the seed or a spend key. A Monero node wallet scans its view-only background
 /// copy; Monero LWS asks its server with the view key, Bitcoin checks with the
-/// account xpub, Ethereum with the address. Incoming payments are announced
-/// once confirmed (the background copy does not watch the mempool). What the
-/// copy scanned merges into the main wallet the next time that opens.
+/// account xpub, Ethereum with the address. A Monero node wallet's payments are
+/// announced once confirmed (the background copy does not watch the mempool);
+/// a light wallet's as soon as its server reports them, pool included, and with
+/// the server's feed within moments ([IncomingTxWatch]). What the copy scanned
+/// merges into the main wallet the next time that opens.
 ///
 /// It holds the wallets only when the app does not ([SyncHandoff]): while the
 /// app's are open it keeps the process alive and lets the app announce, and it
 /// lets go of its own before the app opens them ([ForegroundSyncLink]).
 class BackgroundSyncTaskHandler extends TaskHandler {
   WalletManager? _manager;
+  IncomingTxWatch? _watch;
   final _handoff = SyncHandoff();
   // What the app last said about its wallets, for the notification text.
   bool _appSynced = false;
@@ -116,6 +120,8 @@ class BackgroundSyncTaskHandler extends TaskHandler {
     if (_manager != null || !_handoff.serviceShouldHold) return;
     final manager = WalletManager(coins: serviceCoins);
     _manager = manager;
+    // From the start: what the first sync finds is announced as it lands.
+    _watch = IncomingTxWatch(manager);
     final holderPort = ReceivePort()..listen(_answerHolds);
     _holderPort = holderPort;
     WalletHolders.register(WalletHolders.serviceName, holderPort.sendPort);
@@ -136,6 +142,12 @@ class BackgroundSyncTaskHandler extends TaskHandler {
       await WalletManager.closeOrphanedWallets?.call(
         exceptToken: app is Map ? app['token'] as String? : null,
       );
+      // The app has had the wallets since this isolate last read the settings,
+      // and the user may have changed them there: a server or an explorer, its
+      // route, the Tor mode, the notifications. Read again before anything
+      // opens or connects; what cannot be read is not guessed at.
+      await SharedPreferencesService.reload();
+      await TorSettingsService.sharedInstance.reload();
       if (!await manager.hasAnyExistingWallet()) return;
       await manager.openAll();
       final wallets = manager.activeWallets;
@@ -173,6 +185,8 @@ class BackgroundSyncTaskHandler extends TaskHandler {
     final manager = _manager;
     if (manager == null) return;
     _manager = null;
+    _watch?.dispose();
+    _watch = null;
     try {
       await manager.fullyLock();
       manager.dispose();
@@ -188,7 +202,7 @@ class BackgroundSyncTaskHandler extends TaskHandler {
   }
 
   @override
-  Future<void> onDestroy(DateTime timestamp) => _change(_release);
+  Future<void> onDestroy(DateTime timestamp, bool isTimeout) => _change(_release);
 }
 
 /// The coins the Continuous Sync service opens: every one, each marked
@@ -243,8 +257,9 @@ Future<void> stopForegroundSync() async {
   }
 }
 
-/// Restarts the service so its isolate re-reads a changed connection. No-op when
-/// it isn't running. The new connection must already be persisted before this.
+/// Restarts the service, so that one holding the wallets on an old connection
+/// lets go of it at once (it reads the settings anew each time it takes them).
+/// No-op when it isn't running. The new connection must already be persisted.
 Future<void> restartForegroundSyncIfRunning() async {
   if (!Platform.isAndroid) return;
   if (!await FlutterForegroundTask.isRunningService) return;

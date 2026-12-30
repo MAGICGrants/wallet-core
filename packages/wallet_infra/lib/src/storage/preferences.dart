@@ -29,6 +29,10 @@ class SettingsKeys {
   /// cleared with the saved rates.
   static const String trimDigits = 'trimDigits';
 
+  /// "Decimal Separators": a `DecimalSeparator` and a `DigitSeparator` name.
+  static const String decimalSeparator = 'decimalSeparator';
+  static const String digitSeparator = 'digitSeparator';
+
   /// How OpenAlias names are looked up: an `OpenAliasMode` name.
   static const String openAliasMode = 'openAliasMode';
   // The unit the send screen's amount was last typed in: `coin` or `fiat`.
@@ -78,6 +82,10 @@ abstract class PreferenceStore {
   Future<void> write(String key, Object value);
 
   Future<void> remove(String key);
+
+  /// Drops what this isolate has read, so the next [read] sees what another
+  /// one wrote since. Nothing to do for a store that keeps no copy.
+  Future<void> reload() async {}
 }
 
 class SharedPreferencesStore extends PreferenceStore {
@@ -107,6 +115,11 @@ class SharedPreferencesStore extends PreferenceStore {
 
   @override
   Future<void> remove(String key) async => (await SharedPreferences.getInstance()).remove(key);
+
+  /// `shared_preferences` reads everything once per isolate and answers from
+  /// that copy from then on.
+  @override
+  Future<void> reload() async => (await SharedPreferences.getInstance()).reload();
 }
 
 /// In-memory store. For tests.
@@ -153,6 +166,10 @@ class SharedPreferencesService {
   }
 
   static Future<void> remove(String key) => store.remove(key);
+
+  /// See [PreferenceStore.reload]. For an isolate that outlives a change made
+  /// in another one: the Continuous Sync service, which runs beside the app.
+  static Future<void> reload() => store.reload();
 }
 
 /// How the wallets sync while nobody has the app open ("Sync Frequency").

@@ -89,7 +89,7 @@ void main() {
       useTor: false,
       connectionType: 'node',
     );
-    backend.existingWalletPaths.add(await wallet.walletPathForType('node'));
+    backend.existingWalletPaths.add(await wallet.resolveWalletPath());
     await wallet.openExisting(password: 'pw');
 
     expect(listed(), [

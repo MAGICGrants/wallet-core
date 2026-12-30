@@ -22,8 +22,11 @@ import '../sync_folder_location.dart';
 /// whatever is up once the backup has opened. If the backup was already on
 /// (its switches came back with the phone), it has read its locations by then,
 /// so this only says what it found, unless that was nothing.
+///
+/// [logo] is the app's mark, as its other desktop setup steps show it.
 void scheduleImportWalletData(
   BuildContext context, {
+  required Widget logo,
   Duration timeout = const Duration(seconds: 30),
   @visibleForTesting MetadataBackupService? service,
 }) {
@@ -62,13 +65,15 @@ void scheduleImportWalletData(
     await navigator.push(
       MaterialPageRoute<void>(
         fullscreenDialog: true,
-        builder: (_) => ImportWalletDataScreen(service: service),
+        builder: (_) => ImportWalletDataScreen(logo: logo, service: service),
       ),
     );
   }());
 }
 
-/// "Import Wallet Data", after a restore from the seed:
+/// "Import Wallet Data", after a restore from the seed. One choice is picked,
+/// as in the setup steps before it, and Continue goes on with it; nothing is
+/// picked at first.
 ///
 /// - **From iCloud / Android Backup**: looks there first without writing
 ///   anything ([MetadataBackupService.findBackups]). Only when a backup is
@@ -89,7 +94,21 @@ void scheduleImportWalletData(
 /// Desktop has no other automatic location, so it offers the sync folder, the
 /// file and Skip.
 class ImportWalletDataScreen extends StatefulWidget {
-  const ImportWalletDataScreen({super.key, this.service, this.pickFile});
+  const ImportWalletDataScreen({
+    super.key,
+    required this.logo,
+    this.service,
+    this.pickFile,
+    @visibleForTesting this.desktop,
+  });
+
+  /// The app's mark, on the desktop step's dark panel
+  /// ([DesktopOnboardingScaffold.logo]).
+  final Widget logo;
+
+  /// The desktop step or the phone's; null goes by the host
+  /// ([isDesktopLayout]).
+  final bool? desktop;
 
   /// For tests; [MetadataBackupSetup]'s service, app name and file picker
   /// otherwise.
@@ -102,8 +121,13 @@ class ImportWalletDataScreen extends StatefulWidget {
 
 enum _Step { choose, looking, reading, done }
 
+enum _Choice { location, syncFolder, file, skip }
+
 class _ImportWalletDataScreenState extends State<ImportWalletDataScreen> {
   _Step _step = _Step.choose;
+
+  /// Null until one is picked.
+  _Choice? _choice;
   String? _error;
   bool _fromFile = false;
   bool _nothingNew = false;
@@ -280,51 +304,61 @@ class _ImportWalletDataScreenState extends State<ImportWalletDataScreen> {
 
   void _close() => Navigator.pop(context);
 
-  Widget _note(String text) => Padding(
-    padding: const EdgeInsets.fromLTRB(4, BrandSpacing.sm, 4, 0),
-    child: Text(text, style: BrandText.caption.copyWith(color: BrandColors.inkMuted)),
-  );
+  void _pick(_Choice choice) => setState(() => _choice = choice);
 
-  /// The three ways on, as the create/restore screen lays out its two.
-  List<Widget> _choices(BackupLocalizations i18n) {
+  /// What Continue does with the picked choice; null while none is.
+  VoidCallback? _go(BackupLocalizations i18n) {
     final where = _locationNames(i18n, _service);
     final syncFolder = _syncFolder;
+    return switch (_choice) {
+      null => null,
+      _Choice.location => where == null ? null : () => _fromLocation(where),
+      _Choice.syncFolder => syncFolder == null ? null : () => _fromSyncFolder(syncFolder),
+      _Choice.file => _fromBackupFile,
+      _Choice.skip => _close,
+    };
+  }
+
+  /// The ways on, as cards like the setup steps before this one.
+  List<Widget> _choices(BackupLocalizations i18n, {required bool desktop}) {
+    final where = _locationNames(i18n, _service);
+    final options = [
+      if (where != null)
+        (
+          _Choice.location,
+          Icons.cloud_download_outlined,
+          i18n.importFromLocation(where),
+          i18n.importFromLocationNote(_locationNames(i18n, _service, short: true) ?? where),
+        ),
+      if (_syncFolder != null)
+        (
+          _Choice.syncFolder,
+          Icons.folder_open_outlined,
+          i18n.importFromSyncFolder,
+          i18n.importFromSyncFolderNote,
+        ),
+      (_Choice.file, Icons.description_outlined, i18n.importFromFile, i18n.importFromFileNote),
+      (_Choice.skip, Icons.arrow_forward, i18n.importNo, i18n.importNoNote),
+    ];
     return [
-      Text(i18n.importIntro, style: BrandText.bodyMuted),
-      const SizedBox(height: BrandSpacing.xl),
-      if (where != null) ...[
-        OptionCard(
-          icon: Icons.cloud_download_outlined,
-          title: i18n.importFromLocation(where),
-          description: i18n.importFromLocationNote(
-            _locationNames(i18n, _service, short: true) ?? where,
+      for (final (i, (choice, icon, title, note)) in options.indexed) ...[
+        if (i > 0) SizedBox(height: desktop ? 10 : 9),
+        if (desktop)
+          OnboardingRadioCard(
+            selected: _choice == choice,
+            icon: icon,
+            title: title,
+            description: note,
+            onTap: () => _pick(choice),
+          )
+        else
+          ModeSelectCard(
+            selected: _choice == choice,
+            title: title,
+            description: note,
+            onTap: () => _pick(choice),
           ),
-          onTap: () => _fromLocation(where),
-        ),
-        const SizedBox(height: BrandSpacing.md),
       ],
-      if (syncFolder != null) ...[
-        OptionCard(
-          icon: Icons.folder_open_outlined,
-          title: i18n.importFromSyncFolder,
-          description: i18n.importFromSyncFolderNote,
-          onTap: () => _fromSyncFolder(syncFolder),
-        ),
-        const SizedBox(height: BrandSpacing.md),
-      ],
-      OptionCard(
-        icon: Icons.description_outlined,
-        title: i18n.importFromFile,
-        description: i18n.importFromFileNote,
-        onTap: _fromBackupFile,
-      ),
-      const SizedBox(height: BrandSpacing.md),
-      OptionCard(
-        icon: Icons.arrow_forward,
-        title: i18n.importNo,
-        description: i18n.importNoNote,
-        onTap: _close,
-      ),
       if (_error != null) ...[
         const SizedBox(height: BrandSpacing.md),
         // Spoken as it appears.
@@ -354,83 +388,82 @@ class _ImportWalletDataScreenState extends State<ImportWalletDataScreen> {
     Semantics(
       container: true,
       liveRegion: true,
-      child: BrandCard(
-        padding: const EdgeInsets.all(BrandSpacing.lg),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(i18n.importDoneTitle, style: BrandText.listTitle),
-            const SizedBox(height: BrandSpacing.xs),
-            Text(
-              _fromFile && _nothingNew
-                  ? i18n.backupImportNothingNew
-                  : i18n.backupRestoreFound(_payments, _contacts, _labels),
-              style: BrandText.body,
-            ),
-          ],
+      child: SectionCard(
+        label: i18n.importDoneTitle,
+        icon: Icons.check_circle_outline,
+        child: Text(
+          _fromFile && _nothingNew
+              ? i18n.backupImportNothingNew
+              : i18n.backupRestoreFound(_payments, _contacts, _labels),
+          style: BrandText.body,
         ),
       ),
     ),
-    _note(i18n.importScanNote),
-    _note(
-      _fromFile || _turnedOnAt == null
-          ? i18n.importFileBackupNote
-          : i18n.importLocationOn(_turnedOnAt!),
+    Padding(
+      padding: const EdgeInsets.fromLTRB(4, BrandSpacing.sm, 4, 0),
+      child: Text(
+        _fromFile || _turnedOnAt == null
+            ? i18n.importFileBackupNote
+            : i18n.importLocationOn(_turnedOnAt!),
+        style: BrandText.caption,
+      ),
     ),
-    const SizedBox(height: BrandSpacing.xl),
-    BrandButton(label: i18n.importDone, onPressed: _close),
   ];
 
   @override
   Widget build(BuildContext context) {
     final i18n = BackupLocalizations.of(context);
+    // Back and Continue are the shared strings, looked up by locale so the
+    // screen needs no delegate beyond the one that gives it its own strings.
+    final ui = lookupWalletUiLocalizations(Localizations.localeOf(context));
+    final desktop = widget.desktop ?? isDesktopLayout;
     final busy = _step == _Step.looking || _step == _Step.reading;
+    final done = _step == _Step.done;
     final content = switch (_step) {
-      _Step.choose => _choices(i18n),
+      _Step.choose => _choices(i18n, desktop: desktop),
       _Step.looking => _working(
         i18n.importLooking(_lookingIn ?? _locationNames(i18n, _service) ?? ''),
       ),
       _Step.reading => _working(i18n.importReading),
       _Step.done => _done(i18n),
     };
+    // Once it is done, what to expect next.
+    final about = done ? i18n.importScanNote : i18n.importIntro;
+    final continueText = done ? i18n.importDone : ui.lwsSetupContinueButton;
+    final onContinue = switch (_step) {
+      _Step.choose => _go(i18n),
+      _Step.looking || _Step.reading => null,
+      _Step.done => _close,
+    };
     return PopScope(
       canPop: !busy,
-      child: Scaffold(
-        backgroundColor: BrandColors.paper,
-        body: SafeArea(
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 520),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                    child: BrandScreenHeader(onBack: busy ? () {} : _close),
-                  ),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Semantics(
-                            header: true,
-                            namesRoute: true,
-                            child: Text(i18n.importTitle, style: BrandText.title),
-                          ),
-                          const SizedBox(height: BrandSpacing.sm),
-                          ...content,
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
+      child: desktop
+          ? DesktopOnboardingScaffold(
+              logo: widget.logo,
+              title: i18n.importTitle,
+              description: about,
+              // After the numbered steps.
+              step: 1,
+              totalSteps: 1,
+              showSteps: false,
+              onBack: busy ? null : _close,
+              continueLabel: continueText,
+              continueEnabled: onContinue != null,
+              onContinue: onContinue,
+              content: ListView(
+                // Where the cards of a numbered step start.
+                padding: const EdgeInsets.only(top: 48),
+                children: content,
               ),
+            )
+          : SetupStepView(
+              onBack: busy ? () {} : _close,
+              title: i18n.importTitle,
+              subtitle: about,
+              continueText: continueText,
+              onContinue: onContinue,
+              children: content,
             ),
-          ),
-        ),
-      ),
     );
   }
 }

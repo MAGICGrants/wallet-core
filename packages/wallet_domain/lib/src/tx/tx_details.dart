@@ -49,9 +49,11 @@ enum TxStatus {
   /// reports it) successful.
   ok,
 
-  /// Mined and reverted. On Ethereum this is receipt `status == 0`: the
-  /// transaction is on chain, the gas was spent, and the transfer did not
-  /// happen. Displaying this as completed is the bug this enum closes.
+  /// The transfer did not happen. On Ethereum, mined and reverted (receipt
+  /// `status == 0`): the transaction is on chain and the gas was spent.
+  /// Displaying this as completed is the bug this enum closes. On Monero, a
+  /// send that was never mined and that the wallet gave up on: no fee was
+  /// paid, and its inputs are spendable again.
   failed,
 
   /// Genuinely unknown. The broadcast's outcome was never observed; the bytes

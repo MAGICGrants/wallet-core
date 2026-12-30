@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wallet_infra/wallet_infra.dart' show TorMode;
 import 'package:wallet_ui/wallet_ui.dart';
 
 void main() {
@@ -224,5 +225,17 @@ void main() {
         isNull,
       );
     });
+  });
+
+  test('"Use Tor" starts as saved, and on for a new server when Tor is on', () {
+    bool starts(String address, {required bool saved, TorMode mode = TorMode.builtIn}) =>
+        startsWithTor(savedAddress: address, savedUseTor: saved, torMode: mode);
+
+    expect(starts('', saved: false), isTrue);
+    expect(starts('', saved: false, mode: TorMode.external), isTrue);
+    expect(starts('', saved: false, mode: TorMode.disabled), isFalse);
+    expect(starts('node.example.com', saved: false), isFalse, reason: 'the user turned it off');
+    expect(starts('node.example.com', saved: true), isTrue);
+    expect(starts('node.example.com', saved: true, mode: TorMode.disabled), isFalse);
   });
 }

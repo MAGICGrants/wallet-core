@@ -86,26 +86,17 @@ class FhseLocalizationsEn extends FhseLocalizations {
   String get securityKeysRemoveTitle => 'Remove a Key';
 
   @override
-  String get securityKeysRemoveSubtitle => 'Set up again without that key';
-
-  @override
-  String get securityKeysRemoveLink => 'Set Up';
+  String get securityKeysRemoveSubtitle => 'Set up again without that key.';
 
   @override
   String get securityKeysRemoveExplain =>
       'To remove a key, set up again with only the keys you want to keep. Any key you leave out stops working. Have all the keys you\'re keeping with you.';
 
   @override
-  String get securityKeysRemoveConfirm => 'Set up again';
-
-  @override
   String get securityKeysTurnOff => 'Turn Off Security Keys';
 
   @override
   String get securityKeysTurnOffBody => 'Your wallet will open without a security key again.';
-
-  @override
-  String get securityKeysTurnOffConfirm => 'Turn off';
 
   @override
   String get securityKeysTurnedOff => 'Security keys are off';
@@ -596,4 +587,8 @@ class FhseLocalizationsEn extends FhseLocalizations {
 
   @override
   String get hidePin => 'Hide PIN';
+
+  @override
+  String get securityKeysOldFiles =>
+      'An update just moved your wallet to new files. Before you turn security keys on, let the wallet sync, and answer the notice about your balance if there is one.';
 }

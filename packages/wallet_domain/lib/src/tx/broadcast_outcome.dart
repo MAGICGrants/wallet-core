@@ -19,8 +19,10 @@ enum BroadcastOutcome {
   /// every purpose except "we are the reason it got there".
   alreadyKnown,
 
-  /// The server refused it. The transaction is not in the network and the funds
-  /// have not moved; the inputs are still spendable.
+  /// The server refused it. That is the server's word, and no proof that the
+  /// transaction is not in the network: it is left out of the history and its
+  /// coins stay free, and the wallet keeps a record, so that the next payment
+  /// spends one of the same coins and both can never be mined.
   rejected,
 
   /// The bytes went out and no answer came back: a dropped socket, a timeout, a

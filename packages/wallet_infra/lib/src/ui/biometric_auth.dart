@@ -15,16 +15,27 @@ class BiometricAuth {
   BiometricAuth._();
 
   /// Prompts for device authentication with [reason]. Returns [authenticated] on
-  /// success, [failed] when the user declines or fails, and [error] when the
-  /// platform throws (no enrolment, lockout, unavailable); errors are logged
-  /// here, not thrown.
+  /// success, [failed] when the user declines or fails or the prompt goes away
+  /// unanswered, and [error] when the platform cannot ask (no enrolment,
+  /// lockout, unavailable); errors are logged here, not thrown.
   static Future<BiometricAuthResult> authenticate({required String reason}) async {
     try {
       final ok = await LocalAuthentication().authenticate(
         localizedReason: reason,
-        options: const AuthenticationOptions(useErrorDialogs: true, sensitiveTransaction: true),
+        sensitiveTransaction: true,
       );
       return ok ? BiometricAuthResult.authenticated : BiometricAuthResult.failed;
+    } on LocalAuthException catch (error) {
+      switch (error.code) {
+        // The prompt was shown and closed without an answer.
+        case LocalAuthExceptionCode.userCanceled:
+        case LocalAuthExceptionCode.systemCanceled:
+        case LocalAuthExceptionCode.timeout:
+          return BiometricAuthResult.failed;
+        default:
+          log(LogLevel.error, 'Biometric authentication failed: $error');
+          return BiometricAuthResult.error;
+      }
     } catch (error) {
       log(LogLevel.error, 'Biometric authentication failed: $error');
       return BiometricAuthResult.error;

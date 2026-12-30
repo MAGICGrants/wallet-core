@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:wallet_infra/wallet_infra.dart' show NumberSeparators;
 
 import 'brand.dart';
 
@@ -17,8 +18,10 @@ class BalanceText extends StatelessWidget {
     this.style,
   });
 
-  /// Splits a formatted amount on its last [separator] ("$99,412.65" / ".").
-  factory BalanceText.split(String amount, {String separator = '.', TextStyle? style}) {
+  /// Splits an amount, formatted for the user, on its decimal separator
+  /// ("$99,412.65").
+  factory BalanceText.split(String amount, {TextStyle? style}) {
+    final separator = NumberSeparators.current.decimal.mark;
     final i = amount.lastIndexOf(separator);
     if (i < 0) return BalanceText(whole: amount, fraction: '', separator: separator, style: style);
     return BalanceText(

@@ -17,9 +17,9 @@ const ownerOnlyDirMode = 0x1C0; // 0700
 /// be able to copy them.
 ///
 /// - Sets the process's umask to `077`, so every file and folder made from now
-///   on is the owner's only, whoever makes it: Dart, wallet2, Tor. Files
-///   outside [dir] that the app writes for the user (an export, say) are
-///   private to them too.
+///   on is the owner's only, whoever makes it: Dart, the native libraries,
+///   Tor. Files outside [dir] that the app writes for the user (an export,
+///   say) are private to them too.
 /// - Tightens what is already there, from builds that made it `0755`/`0644`:
 ///   [dir] and its folders to `0700`, its files to `0600`. Symbolic links are
 ///   left alone, and so is whatever they point to.

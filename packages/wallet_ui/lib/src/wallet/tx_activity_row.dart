@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_fiat/wallet_fiat.dart' show FiatRateModel;
 
@@ -20,18 +19,22 @@ class TxActivityLabels {
   const TxActivityLabels({required this.received, required this.sent});
 }
 
-/// One activity row: asset icon + direction badge, "Received/Sent" + time·chain,
-/// and the signed amount with its fiat value.
+/// One activity row: the day, the coin or the direction, "Received/Sent" with
+/// the time under it, and the signed amount with its fiat value.
 class TxActivityRow extends StatelessWidget {
   final TxDetails tx;
   final CryptoWallet asset;
   final TxActivityLabels labels;
   final FiatRateModel fiatRate;
-  final bool showDivider;
 
-  /// When false, the leading badge is a coin-agnostic direction circle (no
-  /// [CoinMark]) — used by single-coin apps (Skylight/Monero). Default true so
-  /// multicoin (Spice) is unchanged.
+  /// Shows the day's number, on the first transaction of a day, and the month
+  /// under it, on the newest of a month (`TxItemRow`). Every row says its date
+  /// to screen readers.
+  final bool showDay;
+  final bool showMonth;
+
+  /// When false, a plain arrow stands in for the coin — for a list with one
+  /// coin only.
   final bool showCoinIcon;
   final VoidCallback onTap;
 
@@ -41,10 +44,30 @@ class TxActivityRow extends StatelessWidget {
     required this.asset,
     required this.labels,
     required this.fiatRate,
-    required this.showDivider,
+    required this.showDay,
+    required this.showMonth,
     this.showCoinIcon = true,
     required this.onTap,
   });
+
+  static const padding = EdgeInsets.symmetric(horizontal: 15, vertical: 9);
+  static const _dayColumn = 26.0;
+  static double _gap(bool coinIcon) => coinIcon ? 10 : 6;
+
+  /// From the box's edge to the end of the day column, where the line between
+  /// two transactions of one day starts.
+  static double dayWidth({required bool coinIcon}) => padding.left + _dayColumn + _gap(coinIcon);
+
+  /// The day's number, and an earlier year.
+  static TextStyle get dayStyle => TextStyle(
+    fontSize: 14,
+    fontWeight: FontWeight.w500,
+    height: _line / 14,
+    color: BrandColors.ink,
+  );
+
+  /// Both lines of a row are this high.
+  static const _line = 18.0;
 
   @override
   Widget build(BuildContext context) {
@@ -52,7 +75,7 @@ class TxActivityRow extends StatelessWidget {
     final coinRate = fiatRate.rateFor(asset.coinSymbol);
     // The fiat figure only; the coin amount is written from base units below.
     final amount = displayAmount(tx.amountBaseUnits, asset.baseUnitDecimals);
-    final amountFiat = coinRate != null ? amount * coinRate : null;
+    final amountFiat = coinRate != null && !fiatRate.isDisabled ? amount * coinRate : null;
     final amountText = formatTrimmedAmount(
       tx.amountBaseUnits.abs(),
       asset.baseUnitDecimals,
@@ -60,7 +83,6 @@ class TxActivityRow extends StatelessWidget {
       symbol: asset.coinSymbol,
     );
     final confirmed = asset.isTxConfirmed(tx);
-    final date = DateTime.fromMillisecondsSinceEpoch(tx.timestamp * 1000);
     final amountColor = incoming ? BrandColors.success : BrandColors.ink;
 
     // Leading status cue: a failed or unresolved send must not read as an
@@ -69,7 +91,7 @@ class TxActivityRow extends StatelessWidget {
     final (IconData, Color)? statusCue = switch (tx.status) {
       TxStatus.failed => (Icons.error_outline_rounded, BrandColors.error),
       TxStatus.unknown => (Icons.warning_rounded, BrandColors.warning),
-      TxStatus.ok => confirmed ? null : (Icons.hourglass_top_rounded, BrandColors.warning),
+      TxStatus.ok => confirmed ? null : (Icons.hourglass_top_rounded, BrandColors.primaryDeep),
     };
     // The cue in words, read with the row: the icon alone says nothing to a
     // screen reader, and a failed send must not sound like a sent one.
@@ -79,93 +101,121 @@ class TxActivityRow extends StatelessWidget {
       TxStatus.unknown => strings?.a11yTxUnknown,
       TxStatus.ok => confirmed ? null : strings?.pending,
     };
-    final time = DateFormat('HH:mm').format(date);
+    // Not in a block yet, and the server gave no time for it.
+    final date = tx.timestamp <= 0
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(tx.timestamp * 1000);
+    final gap = SizedBox(width: _gap(showCoinIcon));
+    final locale = dateLocaleOf(context);
+
+    TextStyle amountStyle({required bool bold, required Color color}) => TextStyle(
+      fontFamily: BrandFonts.mono,
+      fontSize: 13.5,
+      fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
+      height: _line / 13.5,
+      color: color,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
 
     return Tappable(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
-      child: Container(
-        decoration: showDivider
-            ? BoxDecoration(
-                border: Border(bottom: BorderSide(color: BrandColors.surfaceTinted)),
-              )
-            : null,
-        padding: const EdgeInsets.symmetric(vertical: 11),
+      child: Padding(
+        padding: padding,
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            TxActivityIcon(asset: asset, incoming: incoming, showCoinIcon: showCoinIcon),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    incoming ? labels.received : labels.sent,
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                      height: 1.25,
-                      color: BrandColors.ink,
-                    ),
+            Semantics(
+              label: date == null ? null : formatDate(date, locale: locale),
+              child: ExcludeSemantics(
+                child: ConstrainedBox(
+                  // Wider only when large text needs it. Beside a logo the day
+                  // is centered on it; beside an arrow it is on the first line.
+                  constraints: BoxConstraints(
+                    minWidth: _dayColumn,
+                    minHeight: showCoinIcon ? TxActivityIcon.logoSize : 0,
                   ),
-                  const SizedBox(height: 2),
-                  Row(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (statusCue != null) ...[
-                        Icon(
-                          statusCue.$1,
-                          size: 12,
-                          color: statusCue.$2,
-                          semanticLabel: statusWords,
+                      if (date != null && showDay) Text('${date.day}', style: dayStyle),
+                      if (date != null && showMonth)
+                        Text(
+                          formatShortMonth(date, locale: locale),
+                          style: dayStyle.copyWith(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            height: _line / 12,
+                          ),
                         ),
-                        const SizedBox(width: 4),
-                      ],
-                      Text(
-                        // Default (en) symbols: initializeDateFormatting isn't wired, so a
-                        // locale arg would throw for pt. Single-coin apps
-                        // (showCoinIcon false) drop the redundant coin name.
-                        showCoinIcon ? '$time · ${asset.assetName}' : time,
-                        // Read without the dot between time and coin.
-                        semanticsLabel: showCoinIcon ? '$time, ${asset.assetName}' : null,
-                        style: TextStyle(fontSize: 11, height: 1.3, color: BrandColors.inkMuted),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            gap,
+            TxActivityIcon(asset: asset, incoming: incoming, showCoinIcon: showCoinIcon),
+            gap,
+            Expanded(
+              child: Wrap(
+                // With large text the amounts go under the label rather than
+                // squeeze it.
+                alignment: WrapAlignment.spaceBetween,
+                spacing: 8,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(incoming ? labels.received : labels.sent, style: dayStyle),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (statusCue != null) ...[
+                            Icon(
+                              statusCue.$1,
+                              size: 12,
+                              color: statusCue.$2,
+                              semanticLabel: statusWords,
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          Flexible(
+                            child: Text(
+                              date == null ? '' : formatTime(date),
+                              style: TextStyle(
+                                fontSize: 12,
+                                height: _line / 12,
+                                color: BrandColors.inkMuted,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            // Every digit of an 18-decimal amount is long: past this width it
-            // wraps instead of squeezing the label column to nothing.
-            LimitedBox(
-              maxWidth: 200,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text(
-                    '${incoming ? '+' : '−'}$amountText',
-                    textAlign: TextAlign.end,
-                    style: TextStyle(
-                      fontFamily: 'Ubuntu Mono',
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                      height: 1.25,
-                      color: amountColor,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                  // Every digit of an 18-decimal amount is long: past this width it
+                  // wraps too.
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: _line * 2, maxWidth: 200),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          '${incoming ? '+' : '−'}$amountText',
+                          textAlign: TextAlign.end,
+                          style: amountStyle(bold: amountFiat == null, color: amountColor),
+                        ),
+                        if (amountFiat != null)
+                          Text(
+                            formatFiat(amountFiat, fiatRate.fiatCurrency),
+                            textAlign: TextAlign.end,
+                            style: amountStyle(bold: true, color: BrandColors.inkMuted),
+                          ),
+                      ],
                     ),
                   ),
-                  if (amountFiat != null && !fiatRate.isDisabled) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      formatFiat(amountFiat, fiatRate.fiatCurrency),
-                      style: TextStyle(
-                        fontFamily: 'Ubuntu Mono',
-                        fontSize: 11,
-                        height: 1.3,
-                        color: BrandColors.inkMuted,
-                      ),
-                    ),
-                  ],
                 ],
               ),
             ),
@@ -177,12 +227,13 @@ class TxActivityRow extends StatelessWidget {
 }
 
 /// The asset's chain tile with a small direction badge (receive / send). When
-/// [showCoinIcon] is false, renders just a direction circle (no [CoinMark]) for
-/// single-coin apps.
+/// [showCoinIcon] is false, just the arrow, beside the row's first line.
 class TxActivityIcon extends StatelessWidget {
   final CryptoWallet asset;
   final bool incoming;
   final bool showCoinIcon;
+
+  static const logoSize = 36.0;
 
   const TxActivityIcon({
     super.key,
@@ -194,11 +245,8 @@ class TxActivityIcon extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (!showCoinIcon) {
-      return Container(
-        width: 32,
-        height: 32,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(color: BrandColors.surfaceSunken, shape: BoxShape.circle),
+      return SizedBox(
+        height: 18,
         child: Icon(
           incoming ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded,
           size: 16,
@@ -208,14 +256,14 @@ class TxActivityIcon extends StatelessWidget {
     }
     return SizedBox(
       width: 38,
-      height: 38,
+      height: logoSize,
       child: Stack(
         clipBehavior: Clip.none,
         children: [
-          CoinMark(coinSymbol: asset.coinSymbol, iconAsset: asset.iconAsset, size: 36),
+          CoinMark(coinSymbol: asset.coinSymbol, iconAsset: asset.iconAsset, size: logoSize),
           Positioned(
             right: -2,
-            bottom: -2,
+            bottom: -4,
             child: Container(
               width: 17,
               height: 17,

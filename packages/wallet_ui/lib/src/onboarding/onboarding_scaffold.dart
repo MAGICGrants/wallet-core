@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../design/brand.dart';
 import '../design/brand_button.dart';
 import '../design/click_cursor.dart';
+import '../design/radio_dot.dart';
 import '../l10n/ui_strings.dart';
 
 /// A footnote row in the dark left pane: small accent icon + muted line.
@@ -20,14 +21,13 @@ class OnboardingNote {
 class DesktopOnboardingScaffold extends StatelessWidget {
   final Widget logo;
   final String title;
-  final String description;
+  final String? description;
   final List<OnboardingNote> notes;
   final int step; // 1-based
   final int totalSteps;
   final Widget content;
   final VoidCallback? onBack;
   final VoidCallback? onContinue;
-  final String backLabel;
   final String continueLabel;
   final bool continueEnabled;
   final bool loading;
@@ -44,7 +44,7 @@ class DesktopOnboardingScaffold extends StatelessWidget {
     super.key,
     required this.logo,
     required this.title,
-    required this.description,
+    this.description,
     required this.step,
     required this.totalSteps,
     required this.content,
@@ -52,7 +52,6 @@ class DesktopOnboardingScaffold extends StatelessWidget {
     this.notes = const [],
     this.onBack,
     this.onContinue,
-    this.backLabel = 'Back',
     this.continueEnabled = true,
     this.loading = false,
     this.showContinue = true,
@@ -136,7 +135,7 @@ class DesktopOnboardingScaffold extends StatelessWidget {
               child: Text(
                 title,
                 style: TextStyle(
-                  fontFamily: 'Ubuntu',
+                  fontFamily: BrandFonts.text,
                   fontSize: 30,
                   height: 1.18,
                   fontWeight: FontWeight.w700,
@@ -145,16 +144,18 @@ class DesktopOnboardingScaffold extends StatelessWidget {
                 ),
               ),
             ),
-            const SizedBox(height: 14),
-            Text(
-              description,
-              style: TextStyle(
-                fontFamily: 'Ubuntu',
-                fontSize: 14,
-                height: 1.7,
-                color: Colors.white70,
+            if (description case final description?) ...[
+              const SizedBox(height: 14),
+              Text(
+                description,
+                style: TextStyle(
+                  fontFamily: BrandFonts.text,
+                  fontSize: 14,
+                  height: 1.7,
+                  color: Colors.white70,
+                ),
               ),
-            ),
+            ],
             const Spacer(),
             for (final note in notes) ...[
               Padding(
@@ -171,7 +172,7 @@ class DesktopOnboardingScaffold extends StatelessWidget {
                       child: Text(
                         note.text,
                         style: TextStyle(
-                          fontFamily: 'Ubuntu',
+                          fontFamily: BrandFonts.text,
                           fontSize: 13,
                           height: 1.6,
                           color: Colors.white60,
@@ -211,7 +212,7 @@ class DesktopOnboardingScaffold extends StatelessWidget {
                 children: [
                   if (onBack != null)
                     BrandButton(
-                      label: backLabel,
+                      label: uiStringsOf(context)?.back ?? 'Back',
                       onPressed: onBack,
                       variant: BrandButtonVariant.ghost,
                       expand: false,
@@ -238,17 +239,18 @@ class DesktopOnboardingScaffold extends StatelessWidget {
   Widget _stepRow(BuildContext context) {
     return Row(
       children: [
-        Text(
-          // Translated; the English fallback reads the same where no app
-          // registered the shared strings.
-          uiStringsOf(context)?.a11yStepOfCount(step, totalSteps) ?? 'Step $step of $totalSteps',
-          style: TextStyle(
-            fontFamily: 'Ubuntu Mono',
-            fontSize: 10,
-            height: 1,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 1.4,
-            color: BrandColors.inkFaint,
+        Flexible(
+          child: Text(
+            // Translated; the English fallback reads the same where no app
+            // registered the shared strings.
+            uiStringsOf(context)?.a11yStepOfCount(step, totalSteps) ?? 'Step $step of $totalSteps',
+            style: TextStyle(
+              fontFamily: BrandFonts.text,
+              fontSize: 13,
+              height: 1.4,
+              fontWeight: FontWeight.w500,
+              color: BrandColors.inkFaint,
+            ),
           ),
         ),
         const SizedBox(width: 14),
@@ -319,7 +321,7 @@ class OnboardingRadioCard extends StatelessWidget {
           children: [
             Padding(
               padding: const EdgeInsets.only(top: 2),
-              child: _Radio(selected: selected),
+              child: RadioDot(selected: selected, size: 19, ringColor: BrandColors.borderStrong),
             ),
             const SizedBox(width: 15),
             Expanded(
@@ -330,14 +332,16 @@ class OnboardingRadioCard extends StatelessWidget {
                     children: [
                       Icon(icon, size: 16, color: accent),
                       const SizedBox(width: 9),
-                      Text(
-                        title,
-                        style: TextStyle(
-                          fontFamily: 'Ubuntu',
-                          fontSize: 15,
-                          height: 1.3,
-                          fontWeight: FontWeight.w500,
-                          color: BrandColors.ink,
+                      Flexible(
+                        child: Text(
+                          title,
+                          style: TextStyle(
+                            fontFamily: BrandFonts.text,
+                            fontSize: 15,
+                            height: 1.3,
+                            fontWeight: FontWeight.w500,
+                            color: BrandColors.ink,
+                          ),
                         ),
                       ),
                     ],
@@ -346,7 +350,7 @@ class OnboardingRadioCard extends StatelessWidget {
                   Text(
                     description,
                     style: TextStyle(
-                      fontFamily: 'Ubuntu',
+                      fontFamily: BrandFonts.text,
                       fontSize: 13,
                       height: 1.6,
                       color: BrandColors.inkMuted,
@@ -361,27 +365,6 @@ class OnboardingRadioCard extends StatelessWidget {
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-}
-
-class _Radio extends StatelessWidget {
-  final bool selected;
-  const _Radio({required this.selected});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 19,
-      height: 19,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: BrandColors.card,
-        border: Border.all(
-          color: selected ? BrandColors.primary : BrandColors.frameEdge,
-          width: selected ? 5.5 : 1.5,
         ),
       ),
     );

@@ -7,6 +7,7 @@ library;
 
 export 'src/crypto/hashes.dart';
 export 'src/crypto/pbkdf2.dart';
+export 'src/crypto/secret_bytes.dart';
 export 'src/crypto/wallet_file_crypto.dart';
 export 'src/log_files.dart';
 export 'src/logging.dart';
@@ -17,6 +18,7 @@ export 'src/net/socks_http.dart';
 export 'src/net/socks_socket.dart';
 export 'src/paths.dart';
 export 'src/settings/language_model.dart';
+export 'src/settings/number_separators.dart';
 export 'src/settings/theme_model.dart';
 export 'src/storage/atomic_file.dart';
 export 'src/storage/backup_exclusion.dart';

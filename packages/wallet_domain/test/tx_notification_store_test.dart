@@ -211,6 +211,24 @@ void main() {
       expect(seen.map((t) => t.hash), ['new']);
     });
 
+    test('callers asking at the same moment announce a receipt once', () async {
+      // A run's own call and a history-growth watch can ask together; each
+      // reads the state before the other writes it unless they take turns.
+      installSpice();
+      final wallet = FakeWallet('XMR');
+      addTearDown(wallet.dispose);
+      final seen = captureNotifications();
+      secrets.values['xmr_txNotificationState'] = jsonEncode({
+        'cutoff': 1000,
+        'announcedHashes': <String>[],
+      });
+      wallet.history = [_tx(hash: 'new', timestamp: 2000)];
+      await wallet.loadTxHistory(persistCount: false);
+
+      await Future.wait([wallet.notifyNewIncomingTxs(), wallet.notifyNewIncomingTxs()]);
+      expect(seen.map((t) => t.hash), ['new']);
+    });
+
     test('announce:false records the receipt as seen without firing the notifier', () async {
       installSpice();
       final wallet = FakeWallet('XMR');

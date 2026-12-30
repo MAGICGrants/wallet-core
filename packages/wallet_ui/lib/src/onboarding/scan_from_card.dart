@@ -100,20 +100,21 @@ class ScanFromCard extends StatelessWidget {
   }
 }
 
-/// Bottom sheet for the restore point — pick a month/year, or "I'm not sure"
-/// (scan from genesis). Returns the chosen [DateTime] on Done (null = "not
-/// sure"), or null if the sheet was dismissed. Presentational: strings injected
-/// via [labels].
+/// Bottom sheet for the restore point — "I'm not sure" (scan everything), or a
+/// month and year. It opens on "not sure": a month filled in for the user would
+/// hide every payment before it. [initial] is a month picked before, which it
+/// opens on again. Returns the chosen [DateTime] on Done (null = "not sure"),
+/// or null if the sheet was dismissed. Presentational: strings injected via
+/// [labels].
 Future<({DateTime? date})?> showScanFromSheet({
   required BuildContext context,
   required DateTime? initial,
   required ScanFromSheetLabels labels,
-  bool chosen = false,
 }) {
   return showBrandSheet<({DateTime? date})>(
     context: context,
     isScrollControlled: true,
-    builder: (_) => _ScanFromSheet(initial: initial, labels: labels, chosen: chosen),
+    builder: (_) => _ScanFromSheet(initial: initial, labels: labels),
   );
 }
 
@@ -121,32 +122,24 @@ class _ScanFromSheet extends StatefulWidget {
   final DateTime? initial;
   final ScanFromSheetLabels labels;
 
-  /// Whether a restore point was already picked — with a null [initial], reopens
-  /// on "I'm not sure" rather than the month picker.
-  final bool chosen;
-
-  const _ScanFromSheet({required this.initial, required this.labels, required this.chosen});
+  const _ScanFromSheet({required this.initial, required this.labels});
 
   @override
   State<_ScanFromSheet> createState() => _ScanFromSheetState();
 }
 
 class _ScanFromSheetState extends State<_ScanFromSheet> {
-  late bool _pickMonth;
-  late int _month;
-  late int _year;
+  late bool _pickMonth = widget.initial != null;
 
-  @override
-  void initState() {
-    super.initState();
-    _pickMonth = !(widget.chosen && widget.initial == null);
-    final d = widget.initial ?? DateTime.now();
-    _month = d.month;
-    _year = d.year;
-  }
+  /// Null until picked: Done waits for both.
+  late int? _month = widget.initial?.month;
+  late int? _year = widget.initial?.year;
 
-  void _done() {
-    Navigator.pop(context, (date: _pickMonth ? DateTime(_year, _month) : null));
+  VoidCallback? get _done {
+    if (!_pickMonth) return () => Navigator.pop(context, (date: null));
+    final (month, year) = (_month, _year);
+    if (month == null || year == null) return null;
+    return () => Navigator.pop(context, (date: DateTime(year, month)));
   }
 
   @override
@@ -313,7 +306,8 @@ class _SheetOption extends StatelessWidget {
 
 /// Tinted select used inside the scan-from sheet.
 class _ScanDropdown<T> extends StatelessWidget {
-  final T value;
+  /// Null while nothing is picked: [semanticLabel] is then shown in its place.
+  final T? value;
   final List<T> items;
   final String Function(T) label;
   final ValueChanged<T> onChanged;
@@ -344,11 +338,18 @@ class _ScanDropdown<T> extends StatelessWidget {
         child: DropdownButtonHideUnderline(
           child: DropdownButton<T>(
             value: value,
+            // The box is already named by it.
+            hint: ExcludeSemantics(
+              child: Text(
+                semanticLabel ?? '',
+                style: TextStyle(fontSize: 14, color: BrandColors.inkFaint),
+              ),
+            ),
             isExpanded: true,
             icon: Icon(Icons.keyboard_arrow_down, color: BrandColors.inkFaint),
             borderRadius: BrandRadii.rField,
             dropdownColor: BrandColors.card,
-            style: TextStyle(fontFamily: 'Ubuntu', fontSize: 14, color: BrandColors.ink),
+            style: TextStyle(fontFamily: BrandFonts.text, fontSize: 14, color: BrandColors.ink),
             items: [for (final it in items) DropdownMenuItem<T>(value: it, child: Text(label(it)))],
             onChanged: (v) {
               if (v != null) onChanged(v);

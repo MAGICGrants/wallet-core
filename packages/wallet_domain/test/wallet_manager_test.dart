@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
@@ -50,12 +51,15 @@ class _RefusingSecretStore extends MemorySecretStore {
 }
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   late Directory tmp;
   late MemoryPreferenceStore prefs;
   late MemorySecretStore secrets;
 
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() {
     tmp = Directory.systemTemp.createTempSync('wallet_manager');
@@ -166,6 +170,27 @@ void main() {
       expect(await m.unlockWithRecoveryPhrase('not a phrase'), isFalse);
       expect(await m.unlockWithRecoveryPhrase(''), isFalse);
       expect(m.hasPassword, isFalse, reason: 'a wrong phrase must not load the keystore copy');
+      m.dispose();
+    });
+
+    test('a polyseed stored as an earlier version took it is the same phrase', () async {
+      // An accented letter is one character or two in Unicode. The stored
+      // phrase has two, the typed one is one, and the codec writes one.
+      MoneroSeedCodec.current = const _Composing();
+      addTearDown(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+      installSkylight();
+      WalletSecrets.holdsWalletPassword = true;
+      final m = manager([
+        FakeWallet('XMR', seedFormats: {SeedFormat.polyseed}),
+      ])..useGeneratedPassword();
+      await m.restoreAll(
+        seed: PolyseedSeed(List.filled(16, 'a\u0301baco').join(' ')),
+        from: RestorePoint.date(DateTime.utc(2026)),
+      );
+      m.clearPassword();
+
+      expect(await m.unlockWithRecoveryPhrase(List.filled(16, '\u00e1baco').join(' ')), isTrue);
+      expect(await m.unlockWithRecoveryPhrase(List.filled(16, 'abeto').join(' ')), isFalse);
       m.dispose();
     });
 
@@ -516,6 +541,8 @@ void main() {
       );
       expect(fresh.unlockedBalanceBaseUnits, BigInt.zero);
       expect(fresh.totalBalanceBaseUnits, BigInt.zero);
+      // A restore never writes over a wallet that is there.
+      await m.deleteAll();
       m.dispose();
 
       // A typed seed may hold funds the scan has not reached; zero would lie.
@@ -697,7 +724,7 @@ void main() {
 
     test('bootstraps a coin with no file from the stored seed', () async {
       installSpice();
-      final btc = FakeWallet('BTC', existing: true);
+      final btc = FakeWallet('BTC');
       final m = manager([btc])..setWalletPassword('pw');
       await m.restoreAll(
         seed: const Bip39Seed(_bip39),
@@ -717,7 +744,7 @@ void main() {
 
     test('a corrupt wallet file is removed and re-bootstrapped', () async {
       installSpice();
-      final btc = FakeWallet('BTC', existing: true);
+      final btc = FakeWallet('BTC');
       final m = manager([btc])..setWalletPassword('pw');
       await m.restoreAll(
         seed: const Bip39Seed(_bip39),
@@ -737,17 +764,15 @@ void main() {
     });
 
     test('a corrupt-file rebuild removes only what the wallet says is corrupt', () async {
-      // Monero keeps its other mode's file: it opened fine last time and holds
-      // that mode's own transaction keys. Wholesale deletion would lose them.
       installSpice();
-      final xmr = _DeletesCorruptOnly('XMR', existing: true);
+      final xmr = _DeletesCorruptOnly('XMR');
       final m = manager([xmr])..setWalletPassword('pw');
       await m.restoreAll(
         seed: const Bip39Seed(_bip39),
         from: RestorePoint.date(DateTime.utc(2026)),
       );
 
-      xmr.openError = const FormatException('LWS wallet file is corrupt or unreadable: x');
+      xmr.openError = const FormatException('Wallet file is corrupt: x');
       xmr.restores.clear();
       await m.openAll();
 
@@ -859,6 +884,84 @@ void main() {
     // No balances loaded, so the total is zero rather than a crash.
     expect(m.totalUnlockedFiat({'BTC': 50000}), 0);
     m.dispose();
+  });
+
+  group('saving a connection', () {
+    late FakeExplorerWallet eth;
+    late _TokenWallet dai;
+    late FakeWallet btc;
+    late WalletManager m;
+
+    setUp(() {
+      installSpice();
+      eth = FakeExplorerWallet('ETH');
+      dai = _TokenWallet('DAI', chain: 'ETH');
+      btc = FakeWallet('BTC');
+      m = manager([eth, dai, btc]);
+      for (final w in [eth, dai, btc]) {
+        w.setConnection(address: 'old.example.com', proxyPort: '', useTor: false);
+        w.setExplorerConnection(address: 'old.example.com', proxyPort: '', useTor: false);
+      }
+    });
+    tearDown(() => m.dispose());
+
+    test('gives every coin on that server the new one, before the disk has it', () async {
+      final saving = m.saveConnection(
+        'ETH',
+        address: 'new.example.com',
+        proxyPort: '',
+        useTor: true,
+      );
+      for (final w in [eth, dai]) {
+        expect((w.connectionAddress, w.connectionUseTor), ('new.example.com', true));
+        expect(w.explorerAddress, 'old.example.com', reason: 'saved on its own');
+      }
+      expect(btc.connectionAddress, 'old.example.com');
+
+      await saving;
+      final reread = _TokenWallet('DAI', chain: 'ETH');
+      addTearDown(reread.dispose);
+      await reread.loadPersistedConnection();
+      expect((reread.connectionAddress, reread.connectionUseTor), ('new.example.com', true));
+    });
+
+    test('the same for the explorer, and for removing it', () async {
+      await m.saveExplorerConnection('ETH', address: 'x.example', proxyPort: '', useTor: true);
+      expect((dai.explorerAddress, dai.explorerUseTor), ('x.example', true));
+      expect(dai.connectionAddress, 'old.example.com');
+
+      final removing = m.saveExplorerConnection('ETH', address: '', proxyPort: '', useTor: false);
+      expect((eth.explorerAddress, dai.explorerAddress), ('', ''));
+      await removing;
+      expect((await dai.getPersistedExplorerConnection()).address, isEmpty);
+    });
+
+    test('from the token it reaches the chain coin', () async {
+      await m.saveConnection('DAI', address: 'new.example.com', proxyPort: '', useTor: true);
+      expect(eth.connectionAddress, 'new.example.com');
+    });
+  });
+
+  test('a server skips Tor when Tor could reach it and is not used', () {
+    installSpice();
+    final w = FakeExplorerWallet('ETH');
+    addTearDown(w.dispose);
+    final onion = '${'a' * 56}.onion';
+    for (final (address, tor, skips) in [
+      ('', false, false),
+      ('node.example.com:18081', false, true),
+      ('node.example.com:18081', true, false),
+      ('node.example.com/path', false, true),
+      ('192.168.1.5:18081', false, false),
+      ('node.local', false, false),
+      (onion, false, false),
+    ]) {
+      w.setConnection(address: address, proxyPort: '', useTor: tor);
+      expect(w.serverSkipsTor, skips, reason: '$address tor=$tor');
+      expect(w.explorerSkipsTor, isFalse, reason: 'none set');
+    }
+    w.setExplorerConnection(address: 'explorer.example.com', proxyPort: '', useTor: false);
+    expect(w.explorerSkipsTor, isTrue);
   });
 
   group('applyConnectionChange', () {
@@ -1034,10 +1137,9 @@ class _LockableWallet extends FakeWallet {
   }
 }
 
-/// A wallet whose corrupt-file cleanup is narrower than [deleteFiles], as
-/// Monero's is.
+/// A wallet whose corrupt-file cleanup is narrower than [deleteFiles].
 class _DeletesCorruptOnly extends FakeWallet {
-  _DeletesCorruptOnly(super.symbol, {super.existing});
+  _DeletesCorruptOnly(super.symbol);
 
   int corruptDeletes = 0;
 
@@ -1046,4 +1148,23 @@ class _DeletesCorruptOnly extends FakeWallet {
     corruptDeletes++;
     existing = false;
   }
+}
+
+/// Takes any sixteen words, and writes their accented letters composed.
+class _Composing extends RecordedSeedCodec {
+  const _Composing();
+
+  @override
+  PolyseedInfo? decodePolyseed(String phrase) =>
+      (phrase: phrase.replaceAll('a\u0301', '\u00e1'), birthday: DateTime.utc(2026));
+}
+
+/// On the server of [chain], as an ERC-20 token is.
+class _TokenWallet extends FakeExplorerWallet {
+  _TokenWallet(super.symbol, {required this.chain});
+
+  final String chain;
+
+  @override
+  String get connectionPrefSymbol => chain;
 }

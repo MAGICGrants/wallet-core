@@ -5,7 +5,6 @@ import 'package:wallet_infra/wallet_infra.dart' show TorMode, TorSettingsService
 import '../design/brand.dart';
 import '../design/brand_button.dart';
 import '../design/mode_select_card.dart';
-import '../design/section_header.dart';
 import '../design/sheet.dart';
 
 /// The OpenAlias sheet's strings, from the app's own l10n.
@@ -13,7 +12,6 @@ class OpenAliasSettingsLabels {
   const OpenAliasSettingsLabels({
     required this.title,
     required this.subtitle,
-    required this.modeLabel,
     required this.torOnly,
     required this.torOnlyDesc,
     required this.clearnet,
@@ -26,7 +24,6 @@ class OpenAliasSettingsLabels {
 
   final String title;
   final String subtitle;
-  final String modeLabel;
   final String torOnly;
   final String torOnlyDesc;
   final String clearnet;
@@ -155,8 +152,6 @@ class _OpenAliasSettingsSheetState extends State<_OpenAliasSettingsSheet> {
                       : Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            SectionHeader(label: l.modeLabel),
-                            const SizedBox(height: BrandSpacing.md),
                             if (!_torOff) ...[
                               _card(OpenAliasMode.torOnly, l.torOnly, l.torOnlyDesc),
                               const SizedBox(height: BrandSpacing.md),

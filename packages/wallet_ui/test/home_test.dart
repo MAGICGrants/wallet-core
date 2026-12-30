@@ -119,8 +119,6 @@ const _labels = HomeLabels(
   change: _change,
   chartTitle: 'Balance · 90 days',
   chartToday: 'Today',
-  chartEachCoin: "Each coin's balance",
-  chartNew: 'New',
   chartEmpty: 'Nothing yet',
 );
 String _incomingMore(int others) => 'Incoming (+$others)';
@@ -317,8 +315,7 @@ void main() {
       final history = [
         _tx(daysAgo: 0, amount: 200, confirmations: 3, direction: txDirectionOutgoing, hash: 'out'),
         _tx(daysAgo: 0, amount: 300, confirmations: 4, hash: 'in'),
-        // In the total for a light wallet, not for a local node: taken off
-        // either way, so a receipt is never called change.
+        // Not in the total while in the pool, so nothing of it is taken off.
         _tx(daysAgo: 0, amount: 50, confirmations: 0, height: -1, hash: 'pool'),
         _tx(daysAgo: 5, amount: 9, direction: txDirectionOutgoing, hash: 'old-out'),
       ];
@@ -330,9 +327,55 @@ void main() {
         unlockedNow: BigInt.from(500),
       );
       final change = a.lockedChange!;
-      expect(change.amount, BigInt.from(450));
+      expect(change.amount, BigInt.from(500));
       expect(change.send.hash, 'out');
       expect(change.sends, 1, reason: 'a confirmed send has nothing left to unlock');
+    });
+
+    test('a receipt in the pool does not cut the change short, nor once mined', () {
+      // A send of 0.1 XMR leaves 0.59963472 change while a 0.25 XMR payment
+      // waits in the pool, then the payment is mined.
+      final coin = _Coin('XMR');
+      final send = _tx(
+        daysAgo: 0,
+        amount: 100000000000,
+        fee: 122080000,
+        confirmations: 0,
+        height: -1,
+        direction: txDirectionOutgoing,
+        hash: 'out',
+      );
+      final unlocked = BigInt.from(247900000000);
+      final change = BigInt.from(599634720000);
+      LockedChange? of(TxDetails receipt, BigInt total) => HomeActivity.compute(
+        coin,
+        [receipt, send],
+        total,
+        _now,
+        unlockedNow: unlocked,
+      ).lockedChange;
+
+      // Monero's history gives a pool transaction height 0; other chains -1.
+      for (final height in [0, -1]) {
+        final pool = _tx(
+          daysAgo: 0,
+          amount: 250000000000,
+          confirmations: 0,
+          height: height,
+          hash: 'in',
+        );
+        expect(
+          of(pool, unlocked + change)?.amount,
+          change,
+          reason: 'a pool receipt (height $height) is not in the total',
+        );
+      }
+      final mined = _tx(daysAgo: 0, amount: 250000000000, confirmations: 1, hash: 'in');
+      expect(
+        of(mined, unlocked + change + BigInt.from(250000000000))?.amount,
+        change,
+        reason: 'mined, it is in the total, and taken off',
+      );
     });
 
     test('no locked change without a send still locking, or once it unlocks', () {
@@ -581,7 +624,7 @@ void main() {
       expect(sections.incoming([(wallet: xmr, tokens: const <CryptoWallet>[])], now: _now), isNull);
     });
 
-    test('one coin: its change in coins; several: a percentage or "New"', () {
+    test('the change is in coins, for one coin and for each of several', () {
       final sections = HomeSections(activity: HomeActivity(), labels: _labels);
       final xmr = _Coin('XMR')
         ..total = BigInt.from(8100000000000)
@@ -597,8 +640,27 @@ void main() {
         (wallet: xmr, tokens: const <CryptoWallet>[]),
         (wallet: btc, tokens: const <CryptoWallet>[]),
       ], now: _now);
-      expect(several.note, "Each coin's balance");
-      expect(several.series.map((s) => s.change), ['+170%', 'New']);
+      expect(several.note, isNull);
+      expect(several.series.map((s) => s.change), ['+5.1 XMR', '+0.00001 BTC']);
+      expect(several.series.map((s) => s.up), [true, true]);
+    });
+
+    test('a coin keeps its line, whatever else is on the chart', () {
+      final sections = HomeSections(activity: HomeActivity(), labels: _labels);
+      HomeCoin held(String symbol) => (
+        wallet: _Coin(symbol)
+          ..total = BigInt.from(8100000000000)
+          ..history = [_tx(daysAgo: 30, amount: 5100000000000)],
+        tokens: const <CryptoWallet>[],
+      );
+      List<List<double>?> dashes(List<String> coins) => [
+        for (final s in sections.chart(coins.map(held).toList(), now: _now).series) s.dash,
+      ];
+      final all = dashes(['BTC', 'ETH', 'DAI', 'XMR']);
+      expect(all.map((d) => '$d').toSet(), hasLength(4), reason: 'each its own');
+      expect(all.last, isNull, reason: "Monero's is solid");
+      expect(dashes(['XMR', 'BTC']), [null, all.first]);
+      expect(dashes(['TBTC', 'XMR']), [all.first, null]);
     });
 
     test('before any transaction the chart says so instead of drawing', () {
@@ -752,6 +814,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => null,
         securityKeysOn: () async => false,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);
@@ -770,6 +833,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => true,
         securityKeysOn: () async => true,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);
@@ -800,6 +864,7 @@ void main() {
       final later = SecurityChecklist(
         autoBackupOn: () async => true,
         securityKeysOn: () async => true,
+        serversOnTor: () => true,
         clock: () => _now.add(const Duration(days: 200)),
       );
       addTearDown(later.dispose);
@@ -807,10 +872,29 @@ void main() {
       expect(later.steps![SecurityStep.verifySeed], isFalse);
     });
 
+    test('Tor being on is not enough while a server is reached without it', () async {
+      var serversOnTor = false;
+      final checklist = SecurityChecklist(
+        autoBackupOn: () async => true,
+        securityKeysOn: () async => true,
+        serversOnTor: () => serversOnTor,
+        clock: () => _now,
+      );
+      addTearDown(checklist.dispose);
+      await checklist.refresh();
+      expect(TorSettingsService.sharedInstance.torMode, TorMode.builtIn);
+      expect(checklist.steps![SecurityStep.tor], isFalse);
+
+      serversOnTor = true;
+      await checklist.refresh();
+      expect(checklist.steps![SecurityStep.tor], isTrue);
+    });
+
     test('a step that cannot be read is left out, not shown undone', () async {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => throw StateError('no service'),
         securityKeysOn: () async => false,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);
@@ -822,6 +906,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => true,
         securityKeysOn: () async => true,
+        serversOnTor: () => true,
         canVerifySeed: () async => false,
         clock: () => _now,
       );
@@ -836,6 +921,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => true,
         securityKeysOn: () async => true,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);
@@ -847,6 +933,7 @@ void main() {
       final checklist = SecurityChecklist(
         autoBackupOn: () async => false,
         securityKeysOn: () async => false,
+        serversOnTor: () => true,
         clock: () => _now,
       );
       addTearDown(checklist.dispose);

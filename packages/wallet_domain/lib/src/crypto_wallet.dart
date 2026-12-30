@@ -17,6 +17,7 @@ import 'stores/tx_notification_store.dart';
 import 'stores/wallet_cache_store.dart';
 import 'tx/tx_details.dart';
 import 'tx/tx_notifications.dart';
+import 'wallet_files.dart';
 
 /// Transaction direction, matching monero_c's convention.
 const int txDirectionIncoming = 0;
@@ -216,6 +217,22 @@ abstract class CryptoWallet with ChangeNotifier {
   bool _viewOnly = false;
   Future<bool>? _leavingViewOnly;
 
+  int _locks = 0;
+
+  /// How many times this wallet was told to lock, close or go. Counted as it
+  /// is asked, before anything is waited for. Work that takes the spending keys
+  /// reads it first, and checks it after each await ([checkNotLocked]).
+  @protected
+  int get locks => _locks;
+
+  /// Throws, as for a wallet that is not open, once a lock or a close has come
+  /// since [locks] was [since]: what began before it must not keep a key it
+  /// has just derived, nor sign with one.
+  @protected
+  void checkNotLocked(int since) {
+    if (_locks != since) throw Exception('Wallet is not loaded.');
+  }
+
   /// True while the spend wallet is locked and this wallet holds no spending
   /// key and not the wallet password, only what it needs to keep watching
   /// ([enterViewOnly]). Sends fail, and a scan's approximate balance is not
@@ -229,19 +246,61 @@ abstract class CryptoWallet with ChangeNotifier {
   /// first and its password dropped. Nothing to do for a wallet that is not
   /// loaded, already view-only, or part of an unattended run (view-only from
   /// the start).
+  ///
+  /// Waits for an open under way ([takingKeys]): until that is done there is
+  /// nothing here to take the keys from.
   Future<void> enterViewOnly() async {
-    if (!_isLoaded || _viewOnly || _unattended) return;
-    await persistCache();
-    var kept = false;
+    _locks++;
+    if (_unattended) return;
+    await _suspended(() async {
+      if (_takingKeys case final opening?) await opening;
+      if (!_isLoaded) {
+        // Not open, but its cache was read with the password.
+        _cachePassword = null;
+        return;
+      }
+      if (_viewOnly) {
+        // The next unlock may have read the cache already.
+        _cachePassword = null;
+        // One that failed halfway may have left a key behind.
+        return _keysHalfBack ? close() : null;
+      }
+      // What cannot be saved now stays in memory, and is saved after an unlock.
+      await _saveOrLog('the cache', persistCache);
+      _cachePassword = null;
+      var kept = false;
+      try {
+        kept = await enterViewOnlyMode();
+      } catch (e) {
+        walletLog(LogLevel.warn, 'Could not stay open view-only; closing: $e');
+      }
+      if (!kept) return close();
+      _viewOnly = true;
+      notifyListeners();
+    });
+  }
+
+  /// Work under way that ends with this wallet's keys in memory.
+  Future<void>? _takingKeys;
+
+  /// Runs [work], which ends with this wallet's keys in memory: an open, the
+  /// keys taken back, a rebuild for another kind of server. A lock or a close
+  /// that comes meanwhile waits for it, and then takes them away again. So
+  /// [work] waits for a server no longer than [lockPatience], and closes this
+  /// wallet by no other way than [closeFiles]. One at a time: two would open
+  /// the wallet twice, and [work] never calls this itself.
+  Future<T> takingKeys<T>(Future<T> Function() work) async {
+    final done = Completer<void>();
+    final before = _takingKeys;
+    final under = before == null ? done.future : before.then((_) => done.future);
+    _takingKeys = under;
     try {
-      kept = await enterViewOnlyMode();
-    } catch (e) {
-      walletLog(LogLevel.warn, 'Could not stay open view-only; closing: $e');
+      if (before != null) await before;
+      return await work();
+    } finally {
+      done.complete();
+      if (identical(_takingKeys, under)) _takingKeys = null;
     }
-    if (!kept) return close();
-    _cachePassword = null;
-    _viewOnly = true;
-    notifyListeners();
   }
 
   /// Back from [enterViewOnly] with [password]: true once this wallet holds
@@ -249,9 +308,13 @@ abstract class CryptoWallet with ChangeNotifier {
   /// it again. Callers at once share one attempt.
   Future<bool> leaveViewOnly(String password) {
     if (!_viewOnly) return Future.value(true);
-    return _leavingViewOnly ??= _leaveViewOnly(password)
+    return _leavingViewOnly ??= takingKeys(() => _leaveViewOnly(password))
         .whenComplete(() => _leavingViewOnly = null);
   }
+
+  /// A [leaveViewOnly] failed. It may have got as far as the keys, so the next
+  /// lock closes this wallet rather than take it for view-only.
+  bool _keysHalfBack = false;
 
   Future<bool> _leaveViewOnly(String password) async {
     var ok = false;
@@ -260,6 +323,7 @@ abstract class CryptoWallet with ChangeNotifier {
     } catch (e) {
       walletLog(LogLevel.warn, 'Could not take the keys back: $e');
     }
+    _keysHalfBack = !ok;
     if (!ok) return false;
     _cachePassword = password;
     _viewOnly = false;
@@ -448,6 +512,14 @@ abstract class CryptoWallet with ChangeNotifier {
   bool _disposed = false;
   bool _connectionCheckInFlight = false;
   bool _refreshInFlight = false;
+
+  /// Completes when the [refreshTask] under way ends; see [checkNow].
+  Completer<void>? _refreshDone;
+
+  /// The [refreshTask] under way has not yet started its read of balances and
+  /// history, so a change the backend reports now is covered by that read
+  /// ([readAfterChange]).
+  bool _refreshReadAhead = false;
   // Held during a connection-change rebuild that closes and reopens the native
   // wallet: the refresh/connection timers must not touch a handle being freed.
   bool _syncSuspended = false;
@@ -511,6 +583,19 @@ abstract class CryptoWallet with ChangeNotifier {
   /// second endpoint and overrides this.
   bool get supportsExplorerUrl => false;
 
+  /// Whether a server is set up and reached without Tor. Not one on the local
+  /// network, which Tor cannot reach, nor an onion service, which only Tor can.
+  bool get serverSkipsTor => _skipsTor(_connectionAddress, _connectionUseTor);
+
+  /// The same for the optional explorer.
+  bool get explorerSkipsTor => supportsExplorerUrl && _skipsTor(_explorerAddress, _explorerUseTor);
+
+  static bool _skipsTor(String address, bool useTor) {
+    if (address.isEmpty || useTor) return false;
+    final host = Uri.tryParse('http://$address')?.host ?? '';
+    return !isOnionHost(host) && !isLocalHost(host);
+  }
+
   /// Placeholder shown in the explorer address field.
   String get explorerAddressExample => '';
   bool get torRequirementBroken => _torRequirementBroken;
@@ -521,6 +606,12 @@ abstract class CryptoWallet with ChangeNotifier {
 
   BigInt? get unlockedBalanceBaseUnits => _unlockedBalanceBaseUnits;
   BigInt? get totalBalanceBaseUnits => _totalBalanceBaseUnits;
+
+  /// Coins that are this wallet's and that the app cannot send, in base units.
+  /// They are in neither balance and not in the history, so a screen that shows
+  /// a balance says so beside it (wallet_ui's `UnsendableCoinsNote`): without a
+  /// word they look lost. Zero for a coin that has no such thing.
+  BigInt get unsendableBaseUnits => BigInt.zero;
 
   /// Display-only. Lossy above 2^53 base units; use the base-unit getters for
   /// anything that is arithmetic on money.
@@ -587,11 +678,55 @@ abstract class CryptoWallet with ChangeNotifier {
   String connPrefKey(String name) =>
       WalletAppConfig.instance.prefKeyNamer(connectionPrefSymbol, name);
 
+  /// Whether this wallet and [other] use the same saved server and explorer: a
+  /// token and its chain's coin, or a wallet and itself. Each holds its own
+  /// copy in memory, so a change is given to all of them
+  /// (`WalletManager.saveConnection`, `WalletManager.saveExplorerConnection`).
+  bool sharesConnectionWith(CryptoWallet other) =>
+      connectionPrefSymbol == other.connectionPrefSymbol;
+
   // ----- Lifecycle hooks (subclass) -----
 
+  /// Whether there are files of this wallet, an earlier version's included.
+  /// Asks and changes nothing. Throws when the system would not say, which is
+  /// not a no: a caller that took it for one would offer to make a new wallet
+  /// over this one.
   Future<bool> hasExistingWallet();
 
   Future<void> openExisting({required String password});
+
+  /// Whether opening this wallet first moves it over from files an earlier
+  /// version of the app kept ([openWithStoredSeed]). False for a coin whose
+  /// files have not changed.
+  Future<bool> needsMigration() async => false;
+
+  /// [openExisting], with the stored recovery phrase when there is one and it
+  /// opened with the same password. A coin that has to move its files over
+  /// first checks them against it, and builds the wallet from it when none of
+  /// them opens; no other coin needs it.
+  Future<void> openWithStoredSeed({
+    required String password,
+    ({SeedSource seed, RestorePoint from})? stored,
+  }) => openExisting(password: password);
+
+  /// The move from an earlier version's files that the user has still to look
+  /// at: not everything came along, or the total is another one. Null when
+  /// there was none, when it is settled, and until the wallet has synced once,
+  /// since only then is there a total to compare.
+  WalletMigration? get pendingMigration => null;
+
+  /// The user has seen [pendingMigration] and says the wallet is right.
+  Future<void> acceptMigration() async {}
+
+  /// Whether the files an earlier version left may go: there are none, or the
+  /// move from them is settled ([pendingMigration]). False while the wallet is
+  /// not open and cannot say.
+  bool get oldFilesSettled => true;
+
+  /// Deletes the files an earlier version left, now rather than in its own
+  /// time, because security keys are taking over and the typed password alone
+  /// may open them. True when none that was used is left.
+  Future<bool> dropOldFiles() async => true;
 
   /// Opens whatever this coin can open without the wallet password, for an
   /// unattended run behind an engaged `WalletPasswordGuard`; false when there
@@ -610,6 +745,10 @@ abstract class CryptoWallet with ChangeNotifier {
   /// Removes what [prepareViewOnly] kept, when the guard is released.
   Future<void> forgetViewOnly() async {}
 
+  /// Throws an [InvalidSeedException] when [seed] is not one [restoreFromSeed]
+  /// takes. Asked before anything on the disk is changed for it.
+  Future<void> checkSeed(SeedSource seed) async {}
+
   /// Restores from [seed], starting the scan at [from].
   ///
   /// Takes a [SeedSource] rather than a bare mnemonic, so the encoding travels
@@ -621,6 +760,25 @@ abstract class CryptoWallet with ChangeNotifier {
     required String password,
   });
 
+  /// [restoreFromSeed] over files of this coin that do not open. By default
+  /// they are deleted first ([deleteCorruptFiles]), being nothing the phrase
+  /// does not give back; a coin whose files hold more keeps them until the new
+  /// ones are whole.
+  Future<void> rebuildFromSeed({
+    required SeedSource seed,
+    required RestorePoint from,
+    required String password,
+  }) async {
+    await deleteCorruptFiles();
+    await restoreFromSeed(seed: seed, from: from, password: password);
+  }
+
+  /// Puts every file of this coin out of the way, deleting none, because the
+  /// user is restoring over a wallet that does not open ([AsideFiles]). The
+  /// wallet is closed first.
+  Future<void> setAsideFiles(String stamp) async =>
+      AsideFiles.setAside(await walletPasswordFilePaths(), stamp);
+
   Future<bool> store();
 
   /// True when the open wallet was built for a different connection than the
@@ -629,9 +787,9 @@ abstract class CryptoWallet with ChangeNotifier {
 
   Future<void> deleteFiles();
 
-  /// Removes the wallet file that failed to open as corrupt, before the
-  /// wallet manager rebuilds it from the stored seed. [deleteFiles] by default;
-  /// Monero keeps the other mode's file, which is not the one that failed.
+  /// Removes the wallet file that failed to open as corrupt, before
+  /// [rebuildFromSeed] makes it again from the stored seed. [deleteFiles] by
+  /// default.
   Future<void> deleteCorruptFiles() => deleteFiles();
 
   // ----- Daemon hooks (subclass) -----
@@ -748,7 +906,21 @@ abstract class CryptoWallet with ChangeNotifier {
   ///
   /// Call only after the user has seen [PendingTransaction.feeBaseUnits] and
   /// confirmed. Nothing below this line re-checks the fee.
+  ///
+  /// [destinationAddress] is the address the user confirmed. A [tx] built for
+  /// another is refused with an [ArgumentError], and nothing goes out.
   Future<void> commitTx(PendingTransaction tx, String destinationAddress);
+
+  /// Whether [tx] is a send that the server says it does not have, and that can
+  /// be handed to it again with [resendTx]. False for a coin that cannot.
+  Future<bool> canResend(TxDetails tx) async => false;
+
+  /// Hands [tx] to the server again: the very transaction that was signed when
+  /// it was sent, never one built anew, so it cannot be paid twice.
+  ///
+  /// Throws a [BroadcastFailure] when no server is known to have it still.
+  Future<void> resendTx(TxDetails tx) =>
+      throw UnsupportedError('$coinSymbol cannot send a transaction again');
 
   @protected
   Future<void> onTxHistoryGrew() async {}
@@ -998,11 +1170,8 @@ abstract class CryptoWallet with ChangeNotifier {
 
   /// Loads the persisted connection once, if it has not been loaded yet.
   ///
-  /// Load-bearing for Monero: which wallet *file* exists
-  /// depends on the connection type (LWS vs node), so `hasExistingWallet()`
-  /// cannot answer correctly before the connection is known. Checking the
-  /// default path first makes a node wallet look like a fresh install and drops
-  /// the user into onboarding on top of an existing wallet.
+  /// Load-bearing for Monero: the connection type (LWS vs node) decides how its
+  /// wallet is opened, so the connection must be known before it is.
   @protected
   Future<void> ensureConnectionLoaded() async {
     if (_connectionLoaded) return;
@@ -1053,10 +1222,26 @@ abstract class CryptoWallet with ChangeNotifier {
     _cacheLoaded = true;
   }
 
-  Future<void> persistCache() async {
+  /// Writes the cache, if it changed. One write at a time, so an earlier one
+  /// cannot finish last and put back what a later one had moved on from.
+  Future<void> persistCache() {
+    final write = _cacheWrite.then((_) => _writeCache());
+    _cacheWrite = write.catchError((Object _) {});
+    return write;
+  }
+
+  Future<void> _cacheWrite = Future.value();
+
+  Future<void> _writeCache() async {
     if (_cachePassword == null || !_cacheDirty) return;
-    await WalletCacheStore.save(coinSymbol, _cache, _cachePassword!);
+    // Cleared first: what changes during the write is still to be written.
     _cacheDirty = false;
+    try {
+      await WalletCacheStore.save(coinSymbol, _cache, _cachePassword!);
+    } catch (_) {
+      _cacheDirty = true;
+      rethrow;
+    }
   }
 
   /// True when [persistCache] has something to write. For subclasses that
@@ -1064,6 +1249,12 @@ abstract class CryptoWallet with ChangeNotifier {
   /// cannot tell "wrote the same bytes again" from "did not write".
   @protected
   bool get cacheDirty => _cacheDirty;
+
+  /// Whether this session can save the encrypted cache: it holds the password.
+  /// An unattended run does not, so what it learns lives only as long as it
+  /// does.
+  @protected
+  bool get cacheWritable => _cachePassword != null;
 
   @protected
   String? cacheGetString(String key) => _cache[key] as String?;
@@ -1171,7 +1362,9 @@ abstract class CryptoWallet with ChangeNotifier {
   /// Hash and height per transaction, plus the count. Those cover every
   /// structural change: a new transaction, a mempool transaction confirming
   /// (`height` -1 → real), a reorg moving one, and, via the count, a
-  /// transaction dropping out.
+  /// transaction dropping out. The status too, where it is not the ordinary
+  /// one: a payment that was called failed can turn out to have been made, in
+  /// the same block, and the next start must not show it as failed again.
   ///
   /// Confirmation counts are deliberately **excluded**, and they are the reason
   /// a plain value comparison is not enough on its own: they tick up with every
@@ -1194,6 +1387,7 @@ abstract class CryptoWallet with ChangeNotifier {
         ..write(tx.height);
       if (tx.recipients.isNotEmpty) parts.write('r');
       if (tx.key.isNotEmpty) parts.write('k');
+      if (tx.status != TxStatus.ok) parts.write(tx.status.name);
     }
     return parts.toString();
   }
@@ -1370,7 +1564,40 @@ abstract class CryptoWallet with ChangeNotifier {
   /// on screen is not re-announced by a background isolate afterwards. It marks
   /// only the transactions actually in history (hash + confirmed-only cutoff),
   /// so a receipt that has not synced yet is still announced later.
-  Future<void> notifyNewIncomingTxs({bool announce = true}) async {
+  Future<void> notifyNewIncomingTxs({bool announce = true}) {
+    // One at a time. Several callers can ask at once (a run's own call, a
+    // history-growth watch, a timer), and two that both read the state before
+    // either wrote it would both announce the same payment.
+    final next = _notifying.catchError((Object _) {}).then((_) => _notifyNow(announce: announce));
+    _notifying = next;
+    return next;
+  }
+
+  Future<void> _notifying = Future.value();
+
+  Future<void> _notifyNow({required bool announce}) async {
+    final unlisted = unlistedReceipts;
+    try {
+      await _notifyFrom([..._txHistory, ...unlisted], announce: announce);
+    } finally {
+      // Decided either way (announced, or seen while the user watched), so
+      // none is offered twice.
+      if (unlisted.isNotEmpty) forgetUnlistedReceipts(unlisted.map((tx) => tx.hash));
+    }
+  }
+
+  /// Receipts this wallet knows of with no transaction to show for them: an
+  /// Ethereum balance that rose while nothing in the history explains it (no
+  /// explorer configured, or one that does not list the transfer). Announced
+  /// like a history entry, never shown in the history; [forgetUnlistedReceipts]
+  /// is told once they have been through a notification pass.
+  @protected
+  List<TxDetails> get unlistedReceipts => const [];
+
+  @protected
+  void forgetUnlistedReceipts(Iterable<String> hashes) {}
+
+  Future<void> _notifyFrom(List<TxDetails> history, {required bool announce}) async {
     final state = await TxNotificationStore.read(txNotificationStateKey);
 
     // Never seeded (fresh install, or an upgrade from a counter-based scheme): take the
@@ -1381,7 +1608,7 @@ abstract class CryptoWallet with ChangeNotifier {
     }
 
     final decision = decideTxNotifications(
-      txHistory: _txHistory,
+      txHistory: history,
       cutoff: state.cutoff!,
       announcedHashes: state.announcedHashes,
     );
@@ -1630,9 +1857,9 @@ abstract class CryptoWallet with ChangeNotifier {
 
     try {
       await connectToDaemon();
-      if (!_isConnected) return;
+      if (!_isConnected || _syncSuspended) return;
       await refresh();
-      if (deferStatsUntilSynced && !_isSynced) return;
+      if ((deferStatsUntilSynced && !_isSynced) || _syncSuspended) return;
       await loadAllStats();
     } catch (e) {
       walletLog(LogLevel.warn, 'Reconnect attempt failed: $e');
@@ -1642,8 +1869,8 @@ abstract class CryptoWallet with ChangeNotifier {
   /// Wipes the wallet: its files, its native handle, and everything persisted
   /// under its namespace.
   ///
-  /// Held under [runWithSyncSuspended] for the same reason the LWS<->node
-  /// rebuild is: [deleteFiles] closes the native wallet, and a refresh or
+  /// The timers are held off, for the same reason as in the LWS<->node rebuild
+  /// ([runWithSyncSuspended]): [deleteFiles] closes the native wallet, and a refresh or
   /// connection tick inside its native section when the handle is freed is a
   /// use-after-free -- a SIGSEGV, not a catchable Dart error. The window is
   /// wide open here, because nothing has told the timers to stand down yet:
@@ -1651,10 +1878,23 @@ abstract class CryptoWallet with ChangeNotifier {
   /// a tick that finds `_isConnected` false will happily `init` the wallet and
   /// restart its scan thread while the object underneath is being destroyed.
   Future<void> delete() async {
-    await runWithSyncSuspended(() async {
+    _locks++;
+    await _suspended(() async {
+      if (_takingKeys case final opening?) await opening;
+      // A server that does not answer must not hold up the delete. With the
+      // keys and the password gone nothing begins a save any more, and one under
+      // way is waited for: it would put a file back.
+      await _stopNetworkOrLog();
+      _cachePassword = null;
+      forgetSpendKeys();
+      await _settle(patience: lockPatience);
+      await _cacheWrite;
+      await _storing;
       await deleteFiles();
       await clearPersistedState();
     });
+    _viewOnly = false;
+    _keysHalfBack = false;
     setIsLoaded(false);
   }
 
@@ -1663,21 +1903,36 @@ abstract class CryptoWallet with ChangeNotifier {
   /// [openExisting] needs the password again. [WalletManager.fullyLock] calls
   /// this on every wallet.
   ///
-  /// Under [runWithSyncSuspended] for the reason [delete] is: the close frees
-  /// the native handle, and a timer tick inside a native call at that moment
-  /// is a use-after-free. For the same reason two callers at once share one
-  /// close: a second concurrent store and close of the same handle would be one
-  /// too.
-  Future<void> close() => _closing ??= _close().whenComplete(() => _closing = null);
+  /// The keys do not wait for a server: what is under way on the network is
+  /// ended ([stopNetworkWork]), the wallet is saved, and then what holds a key
+  /// goes. Only [closeFiles] waits for the timers' work to come out, and no
+  /// longer than [lockPatience]. An open under way is waited for, as in
+  /// [enterViewOnly]. Two callers at once share one close.
+  Future<void> close() {
+    _locks++;
+    return _closing ??= _close().whenComplete(() => _closing = null);
+  }
 
   Future<void>? _closing;
 
   Future<void> _close() async {
-    await runWithSyncSuspended(() async {
+    await _suspended(() async {
+      if (_takingKeys case final opening?) await opening;
+      // A connect under way reports nothing any more, and the next open does
+      // not join it.
+      _connectGeneration++;
+      await _stopNetworkOrLog();
       if (_isLoaded) {
-        await pauseSyncAndStore();
-        await persistCache();
+        // A full disk must not leave the keys in memory. What is lost is what
+        // changed since the last save that worked: scan progress, balance and
+        // history, all of which the next sync reads again. A payment's own record
+        // was saved before it went out, if that could be done.
+        await _saveOrLog('the wallet', pauseSyncAndStore);
+        await _saveOrLog('the cache', persistCache);
       }
+      _cachePassword = null;
+      forgetSpendKeys();
+      await _settle(patience: lockPatience);
       await closeFiles();
     });
     _cachePassword = null;
@@ -1686,11 +1941,42 @@ abstract class CryptoWallet with ChangeNotifier {
     _cacheDirty = false;
     _cacheRevisions.clear();
     _viewOnly = false;
+    _keysHalfBack = false;
     setIsLoaded(false);
   }
 
+  /// [save], for a lock, which goes on whether or not it works.
+  Future<void> _saveOrLog(String what, Future<void> Function() save) async {
+    try {
+      await save();
+    } catch (e) {
+      walletLog(LogLevel.error, 'Locking without having saved $what: ${e.runtimeType}');
+    }
+  }
+
+  /// Ends what this wallet has under way on the network, for a close or a
+  /// delete: it fails now, not when the server's time is up. A broadcast this
+  /// cuts short counts as one that was not answered.
+  @protected
+  Future<void> stopNetworkWork() async {}
+
+  Future<void> _stopNetworkOrLog() async {
+    try {
+      await stopNetworkWork();
+    } catch (e) {
+      walletLog(LogLevel.warn, 'Could not end the network work: ${e.runtimeType}');
+    }
+  }
+
+  /// Drops the recovery phrase, the private keys and the wallet password that
+  /// a coin holds itself, before [closeFiles] can. Nothing to do for a coin
+  /// whose native wallet holds them: it drops them as it closes.
+  @protected
+  void forgetSpendKeys() {}
+
   /// Closes the native wallet, deleting nothing. A coin with no native wallet
-  /// has nothing to close.
+  /// drops what it holds itself: the recovery phrase, its keys, the wallet
+  /// password, and the addresses and history that came with them.
   @protected
   Future<void> closeFiles() async {}
 
@@ -1853,6 +2139,9 @@ abstract class CryptoWallet with ChangeNotifier {
   @protected
   bool get storeDirty => _storeDirty;
 
+  /// The last [store], under way or done ([delete]).
+  Future<void> _storing = Future.value();
+
   /// [store], plus the bookkeeping every store shares.
   ///
   /// One helper for both call sites so a checkpoint at T is not followed by a
@@ -1861,7 +2150,9 @@ abstract class CryptoWallet with ChangeNotifier {
   Future<void> _recordStore() async {
     final generation = _storeGeneration;
     _lastSyncCheckpoint = DateTime.now();
-    await store();
+    final storing = store();
+    _storing = storing.then((_) {}, onError: (Object _) {});
+    await storing;
     // Cleared only if nothing was marked dirty inside the await above.
     // `pollSyncStatus` runs on its own timer and can move the synced height
     // mid-store; clearing unconditionally would drop a mutation nothing wrote.
@@ -1905,7 +2196,13 @@ abstract class CryptoWallet with ChangeNotifier {
     if (_disposed) return;
     final interval = _isSynced ? const Duration(seconds: 20) : syncingPollInterval;
     _connectionTimer = Timer(interval, () async {
-      await checkConnectionTask();
+      // One that fails, on a wallet a lock closed under it, is not the last:
+      // the next one is what notices that the wallet has synced.
+      try {
+        await checkConnectionTask();
+      } catch (e) {
+        walletLog(LogLevel.warn, 'connection check failed: ${e.runtimeType}');
+      }
       _scheduleConnectionCheck();
     });
   }
@@ -1944,6 +2241,8 @@ abstract class CryptoWallet with ChangeNotifier {
           notifyListeners();
         }
       }
+
+      if (_syncSuspended) return;
 
       // Not awaited: a connect can take seconds over Tor and must not hold up
       // the sync poll below. Re-entry is guarded by _connectInFlight. Tracked,
@@ -1993,6 +2292,8 @@ abstract class CryptoWallet with ChangeNotifier {
     if (!isActive || _refreshInFlight || _torRequirementBroken || _syncSuspended) return;
 
     _refreshInFlight = true;
+    _refreshReadAhead = true;
+    final done = _refreshDone = Completer<void>();
     try {
       try {
         if (!_isConnected) await connectToDaemon();
@@ -2002,6 +2303,9 @@ abstract class CryptoWallet with ChangeNotifier {
         walletLog(LogLevel.warn, 'connect failed: $e');
         return;
       }
+      // Asked after each step: what ends one for a lock must not let the next
+      // begin.
+      if (_syncSuspended) return;
       // Note: NOT gated on _isConnected. A connect that returns without throwing
       // is enough to proceed; a light wallet syncs server-side, and it is
       // refresh() (the login/scan round-trip) that advances the sync and makes
@@ -2024,8 +2328,10 @@ abstract class CryptoWallet with ChangeNotifier {
       } catch (e) {
         walletLog(LogLevel.warn, 'refresh failed: $e');
       }
+      if (_syncSuspended) return;
+      _refreshReadAhead = false;
       try {
-        await loadAllStats().timeout(const Duration(seconds: 20));
+        await loadAllStats().timeout(_statsTimeout);
       } catch (e) {
         walletLog(LogLevel.error, 'Error loading all stats: $e');
       }
@@ -2033,9 +2339,79 @@ abstract class CryptoWallet with ChangeNotifier {
       // checkpoint (pauseSyncAndStore), the post-send flush (commitTx) and the
       // end of a restore, and every one of those must write unconditionally.
       // This is the only call that fires three times a minute forever.
+      if (_syncSuspended) return;
       await _storeIfDirty();
     } finally {
       _refreshInFlight = false;
+      _refreshReadAhead = false;
+      done.complete();
+    }
+  }
+
+  static const _statsTimeout = Duration(seconds: 20);
+
+  /// One refresh cycle now ([refreshTask]: connect if needed, the coin's own
+  /// refresh, then balances and history), returning once it is done.
+  ///
+  /// For an unattended run, which acts on what the check found as soon as it
+  /// has it, instead of waiting for the 20-second timer to run the check and a
+  /// poll to notice. A cycle the timer already started is waited out first, and
+  /// then one more runs, since the one under way may have read the server
+  /// before the connection this run made.
+  Future<void> checkNow() async {
+    final running = _refreshDone;
+    if (running != null && !running.isCompleted) await running.future;
+    await refreshTask();
+  }
+
+  // ----- Reads the backend asks for -----
+
+  /// The read [readAfterChange] started, while it runs.
+  Future<void>? _changeRead;
+
+  /// Another change arrived during [_changeRead]: read once more after it.
+  bool _changeAgain = false;
+
+  /// Reads balances and history now, because the backend says they changed (a
+  /// push from a light-wallet server, the end of a sync, a scan batch that
+  /// found a payment), rather than on the next 20-second [refreshTask].
+  /// Changes that arrive during a read fold into one more read after it.
+  ///
+  /// Under the timer read's own rules. Not while the timers are held off
+  /// ([runWithSyncSuspended], which also waits for a read under way). Not
+  /// during an on-device catch-up ([deferStatsUntilSynced]) in a session the
+  /// user is in: that read would stall the scan and save a partial balance
+  /// over the snapshot, and [pollSyncStatus] reads once it catches up. An
+  /// unattended run reads anyway: what the scan found is what it is there to
+  /// announce, and it saves no snapshot.
+  @protected
+  void readAfterChange() {
+    if (!isActive || _syncSuspended || _torRequirementBroken) return;
+    final deferring = deferStatsUntilSynced && !_isSynced;
+    if (deferring && !unattended) return;
+    // A refresh cycle that has yet to read reads it anyway: a sync the app
+    // asked for reports its own change at its end, just before that read.
+    if (_refreshInFlight && _refreshReadAhead && !deferring) return;
+    if (_changeRead != null) {
+      _changeAgain = true;
+      return;
+    }
+    walletLog(LogLevel.info, 'Wallet changed; reading it now.');
+    _changeRead = _readChanges();
+  }
+
+  Future<void> _readChanges() async {
+    try {
+      do {
+        _changeAgain = false;
+        // Bounded as the timer's read is: [runWithSyncSuspended] waits for
+        // this one, and a stuck read must not hold up a rebuild or a close.
+        await loadAllStats().timeout(_statsTimeout);
+      } while (_changeAgain && isActive && !_syncSuspended);
+    } catch (e) {
+      walletLog(LogLevel.warn, 'Reading the wallet after a change failed: $e');
+    } finally {
+      _changeRead = null;
     }
   }
 
@@ -2044,30 +2420,59 @@ abstract class CryptoWallet with ChangeNotifier {
   ///
   /// A connection-change rebuild (LWS↔node) closes and reopens the native
   /// wallet. A timer-driven `store()` / `refresh()` / `getIsConnected()` racing
-  /// that close is a use-after-free on the freed handle; a SIGSEGV in the
-  /// native lib, not a Dart exception. Draining the in-flight guards means the
-  /// handle is only freed once no native call is outstanding.
+  /// that close would find the wallet gone halfway, or the next one in its
+  /// place. With [patience] it waits no longer than that: for a lock, and for
+  /// what a lock waits for ([takingKeys]), which a server must not hold up, and
+  /// which every backend takes in the middle of a call ([lockPatience]).
   @protected
-  Future<T> runWithSyncSuspended<T>(Future<T> Function() action) async {
+  Future<T> runWithSyncSuspended<T>(Future<T> Function() action, {Duration? patience}) =>
+      _suspended(() async {
+        await _settle(patience: patience);
+        return action();
+      });
+
+  /// How long a lock waits for what the timers have under way, once told to
+  /// stop, before it takes the keys all the same. What is left then fails: it
+  /// finds the wallet closed.
+  static const lockPatience = Duration(seconds: 2);
+
+  Future<T> _suspended<T>(Future<T> Function() action) async {
     _syncSuspendDepth++;
     _syncSuspended = true;
     try {
-      while (_refreshInFlight || _connectionCheckInFlight) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-      }
-      // A connect fired unawaited by the connection tick can still hold the
-      // handle; let it finish too, and the refresh that follows it.
-      try {
-        await _connectInFlight;
-      } catch (_) {}
-      try {
-        await _retryInFlight;
-      } catch (_) {}
       return await action();
     } finally {
       _syncSuspendDepth--;
       if (_syncSuspendDepth == 0) _syncSuspended = false;
     }
+  }
+
+  /// Waits for the work under way to come out, for as long as [patience] if
+  /// one is given.
+  Future<void> _settle({Duration? patience}) {
+    final settled = _workUnderWay();
+    if (patience == null) return settled;
+    return settled.timeout(
+      patience,
+      onTimeout: () => walletLog(LogLevel.warn, 'Going on with network work still under way'),
+    );
+  }
+
+  Future<void> _workUnderWay() async {
+    while (_refreshInFlight || _connectionCheckInFlight) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    // A connect fired unawaited by the connection tick can still hold the
+    // handle; let it finish too, and the refresh that follows it.
+    try {
+      await _connectInFlight;
+    } catch (_) {}
+    try {
+      await _retryInFlight;
+    } catch (_) {}
+    // And a read the backend asked for ([readAfterChange]); no new one
+    // starts while suspended.
+    await _changeRead;
   }
 
   /// Dropped rather than thrown once [dispose] has run.

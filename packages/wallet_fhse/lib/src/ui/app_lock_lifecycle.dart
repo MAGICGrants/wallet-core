@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart' show HardwareKeyboard, KeyEvent;
 import 'package:flutter/widgets.dart';
-import 'package:wallet_domain/wallet_domain.dart' show AppSession;
+import 'package:wallet_domain/wallet_domain.dart' show AppSession, WalletManager;
 import 'package:wallet_infra/wallet_infra.dart' show BiometricAuth, WalletSecrets;
 import 'package:wallet_ui/wallet_ui.dart' show AppLockCover;
 
@@ -19,6 +19,10 @@ import 'security_keys_app.dart';
 /// desktop OS: "Lock after" a time without use ([DesktopAutoLock]), App Lock's
 /// shorter time without use ([DesktopAutoLock.appLock]), and App Lock's
 /// "Immediately" as the window is hidden.
+///
+/// Also puts [appLockRoute] back when the user is past every lock and it turns
+/// out that no wallet opens ([WalletManager.openProblem]): there is nothing to
+/// show behind it, and that screen says what is wrong and what can be done.
 ///
 /// The app supplies its navigator and the route on top of it
 /// ([appLockNavigator], [appLockTopRouteName], [appLockTopRoute]), returns
@@ -88,6 +92,25 @@ mixin AppLockLifecycle<T extends StatefulWidget> on State<T>, WidgetsBindingObse
   // App Lock's shorter time without use, on a desktop OS: covers the app.
   final _desktopAppLock = DesktopAutoLock.appLock();
 
+  // Watched from the first dependencies on, when the app's providers can be
+  // asked for it.
+  WalletManager? _watched;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_watched != null) return;
+    _watched = SecurityKeysUi.config.walletManagerOf(context)..addListener(_checkWalletsOpened);
+    // The wallets may have been tried before the session was unlocked.
+    AppSession.unlocked.addListener(_checkWalletsOpened);
+  }
+
+  void _checkWalletsOpened() {
+    if (!mounted || _watched?.openProblem == null || !AppSession.isUnlocked) return;
+    AppSession.lock();
+    _replaceStack(appLockRoute);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -100,6 +123,8 @@ mixin AppLockLifecycle<T extends StatefulWidget> on State<T>, WidgetsBindingObse
 
   @override
   void dispose() {
+    _watched?.removeListener(_checkWalletsOpened);
+    AppSession.unlocked.removeListener(_checkWalletsOpened);
     _cover.dispose();
     _appLock.dispose();
     _fullLock.dispose();
@@ -145,6 +170,11 @@ mixin AppLockLifecycle<T extends StatefulWidget> on State<T>, WidgetsBindingObse
 
   /// From the cover: the wallet closed meanwhile and a key comes next.
   void appLockCoverNeedsKey() => _replaceStack(securityKeyUnlockRoute);
+
+  /// From the cover: the wallet closed meanwhile and cannot be opened again.
+  /// Its screen offers the ways on, which the cover, above the navigator,
+  /// cannot.
+  void appLockCoverCannotOpen() => _replaceStack(appLockRoute);
 
   /// A lock screen replaces the stack. A cover that is up stays until that
   /// screen is fully in, so nothing it covered shows on the way.

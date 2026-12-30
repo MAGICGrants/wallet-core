@@ -3,9 +3,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/monero_test_crypto.dart';
 
-/// The arithmetic the LWSF send test uses to build outputs its wallet owns,
-/// checked against vectors from Monero's `tests/crypto/tests.txt`. If any of
-/// these fail, a failing send test says nothing about LWSF.
+/// The arithmetic `FakeLws` uses to build outputs a test wallet owns, checked
+/// against vectors from Monero's `tests/crypto/tests.txt`. If any of these
+/// fail, a failing test on `FakeLws` says nothing about the wallet.
 void main() {
   List<int> hex(String s) => BytesUtils.fromHexString(s);
   String toHex(List<int> b) => BytesUtils.toHexString(b);

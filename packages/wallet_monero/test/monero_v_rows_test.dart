@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
@@ -11,13 +12,16 @@ import 'package:wallet_monero/wallet_monero.dart';
 /// dropped them, so these tests aim at the relocation.
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   late Directory tmp;
   late FakeMoneroBackend backend;
   late MoneroWallet wallet;
   late MemoryLogSink logs;
 
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() {
     tmp = Directory.systemTemp.createTempSync('monero_v_rows');
@@ -52,7 +56,7 @@ void main() {
 
   Future<void> openAndConnect({String type = 'lws'}) async {
     connect(type: type);
-    backend.existingWalletPaths.add(await wallet.walletPathForType(type));
+    backend.existingWalletPaths.add(await wallet.resolveWalletPath());
     await wallet.openExisting(password: 'pw');
     await wallet.connectToDaemonImpl(address: 'x:1');
   }
@@ -79,9 +83,9 @@ void main() {
 
       await wallet.refresh();
 
-      // `Wallet_refresh` is a blocking one-shot that takes the wallet lock.
-      // Calling it on the 20s cycle reintroduces exactly the contention
-      // `deferStatsUntilSynced` exists to avoid.
+      // The backend's `refresh` is a blocking one-shot that waits for the scan
+      // under way. Calling it on the 20s cycle reintroduces exactly the
+      // contention `deferStatsUntilSynced` exists to avoid.
       expect(backend.called('startRefresh'), isTrue);
       expect(backend.called('refresh'), isFalse);
     });
@@ -180,34 +184,6 @@ void main() {
     });
   });
 
-  group('destructive file removal is traceable (row: _deleteWalletFilesForCurrentMode)', () {
-    test('each removed file is logged by basename, not by full path', () async {
-      connect();
-      final path = await wallet.walletPathForType('lws');
-      for (final p in [path, '$path.keys', '$path.address.txt']) {
-        File(p).writeAsStringSync('leftover');
-      }
-      // wallet2 refuses to recover onto an existing file. That failure is what
-      // sends the restore down the delete-and-retry path.
-      backend.queuedRestoreErrors.add('file already exists');
-
-      await wallet.restoreFromSeed(
-        seed: const Bip39Seed(
-          'abandon abandon abandon abandon abandon abandon abandon abandon '
-          'abandon abandon abandon abandon abandon abandon address',
-        ),
-        from: const RestorePoint.height(3000000),
-        password: 'pw',
-      );
-
-      final written = await logged();
-      expect(written, contains('Removing wallet file before restore: mywallet'));
-      expect(written, contains('mywallet.keys'));
-      // The full path carries the OS user's home directory.
-      expect(written, isNot(contains(tmp.path)));
-    });
-  });
-
   group('converged rows, confirmed', () {
     test('getCurrentHeight reads the manager, not the wallet', () async {
       await openAndConnect();
@@ -221,7 +197,7 @@ void main() {
       await wallet.loadPrimaryAddress();
 
       expect(wallet.getPrimaryAddress(), backend.defaultAddress);
-      // Both apps printed `Wallet_address result: <the address>`.
+      // The address itself never reaches the log.
       expect(await logged(), isNot(contains(backend.defaultAddress)));
     });
 
@@ -241,8 +217,7 @@ void main() {
       await openAndConnect();
       final tx = await wallet.createTx('4${'a' * 94}', BigInt.from(1000), false);
 
-      backend.commitResult = false;
-      // No daemon reason given, so the outcome is unknown, not a flat failure.
+      backend.commitOutcome = CommitOutcome.unknown;
       await expectLater(
         wallet.commitTx(tx, '4${'a' * 94}'),
         throwsA(

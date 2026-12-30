@@ -2,7 +2,7 @@
 
 The seed-keyed metadata backup: who each Monero payment went to, its
 transaction key, the address book and the address labels, saved as many small
-sealed files in every location the user chooses. Pure Dart; the platform
+encrypted files in every location the user chooses. Pure Dart; the platform
 locations (iCloud) and the screens are in `wallet_backup_platform`.
 
 ## Keys
@@ -10,7 +10,7 @@ locations (iCloud) and the screens are in `wallet_backup_platform`.
 ```
 seed ──► M          wallet_domain's SeedSecret, SeedPurpose.metadata (polyseed or BIP39)
 M    ──► K          H_32[M]("Monero metadata backup v1")
-K    ──► k_enc(e)   H_32[K]("encryption key" ‖ IntToBytes16(e))     seals every file
+K    ──► k_enc(e)   H_32[K]("encryption key" ‖ IntToBytes16(e))     encrypts every file
      ──► k_name     H_32[K]("naming key")                           names at a location
      ──► t_lws(e)   H_32[K]("LWS write token" ‖ IntToBytes16(e))    for the LWS location, later
 ```
@@ -19,12 +19,14 @@ K    ──► k_enc(e)   H_32[K]("encryption key" ‖ IntToBytes16(e))     seal
 domain). Every step is a hash, so a quantum computer that can compute the view
 and spend keys from an address learns nothing here. **25-word seeds have
 no backup**: they are the spend key. The strings are fixed: changing one would
-move every backup to a new key and folder. The security-key (FHSE) seed is a sibling of `M` under the
-same seed root, with its own domain string, not derived from `M`.
+move every backup to a new key and folder. The security-key (FHSE) seed is not derived from `M`: it
+has a string of its own, and for BIP39 the app's own label, while `M` is the same in both apps.
 
 The keys are derived at unlock (PBKDF2 for polyseed and BIP39, off the UI
-isolate), held in memory while the wallet is open, and wiped on a full lock.
-They are never written to disk.
+isolate), held in memory while the wallet is open, and wiped on a lock.
+They are never written to disk. A lock, a delete and turning the backup off take
+effect at once, whatever a location is doing: what was under way stops when it comes
+back. One call to a location counts as failed after two minutes.
 
 ## Files
 
@@ -44,9 +46,9 @@ recorded. Readers merge them all, and no file replaces another, so devices
 never overwrite each other's writes.
 
 Every file is at least 1 KiB, rounded up with PADMÉ, at most 64 KiB. A reader
-rejects an unknown version or epoch, a failed seal, non-zero padding and a body
-that is not canonical CBOR, and uses a file whole or not at all. Unknown record
-types are kept byte for byte.
+rejects an unknown version or epoch, a failed decryption, non-zero padding and a
+body that is not canonical CBOR, and uses a file whole or not at all. Unknown
+record types are kept byte for byte.
 
 Records written by this version (registry in `lib/src/records.dart`):
 
@@ -179,7 +181,7 @@ installs it (through `wallet_backup_platform`) on the UI isolate.
   takes destinations and keys from the backup for payments it lost
   (`CryptoWallet._withCarriedFields`). The report lists unreadable files,
   sequence gaps, and payments with two different records.
-- **Export.** `exportBundle` gives every sealed file in one file
+- **Export.** `exportBundle` gives every encrypted file in one file
   (`u32 length ‖ file`, repeated; no names, no magic) for anywhere else;
   `importBundle` reads one back. With no location on, the copy they use lasts
   only for that step: turning the backup on records every past payment from
@@ -199,27 +201,89 @@ at any time. They do different jobs:
 | | Keeps up with every change | Shares changes between devices in use | Restores a new or reinstalled device |
 |---|---|---|---|
 | **iCloud** (iOS) | Yes | Yes, between iPhones and iPads on one Apple ID | Yes |
-| **Android backup** | About once a day | **No** | Yes |
+| **Android backup** | About once a day, once the phone's own backup is set up | **No** | Yes |
 | **Sync folder** (every platform) | Yes | Yes, once a sync app or a network drive shares the folder | Yes |
 | **Backup file** (manual) | No: a snapshot | No | Yes, imported by hand |
 
+### Android backup: where the copy goes
+
+**The app uploads nothing itself.** It writes the encrypted backup files to a
+specific folder on the phone. The phone's own backup service copies that folder,
+so **the phone decides where the copy goes**, not the app. It makes no difference
+whether the app came from Google Play, F-Droid or GitHub.
+
+| | Most Android phones | GrapheneOS |
+|---|---|---|
+| **Backup service** | Google's | Seedvault, part of the system |
+| **Where the copy goes** | The user's Google account | Where the user chose in Seedvault: a USB drive, a WebDAV server such as Nextcloud, or another storage app |
+| **Does Google get it?** | Yes, encrypted | No. Google's backup cannot run there, even with sandboxed Google Play installed: Android accepts only a backup service built into the system |
+| **Encrypted again by the service** | Yes, with the phone's screen lock (Android 9 and later) | Yes, with a 12-word recovery code that Seedvault makes |
+| **When** | About once a day, when the phone is idle and on Wi-Fi | Once a day, while charging and not on mobile data, unless the user changes that; or at once with "Backup now" |
+| **Backups kept** | Only the latest | Several: the last three days', and the newest of each of the last two weeks |
+| **Size limit** | 25 MB for each app | 3 GiB for each app, so the app's warning about 25 MB does not apply |
+
+If the phone's backup is off, **nothing leaves the phone**, even with Android
+Backup on in the app: the files only wait in their folder. The app does not
+check, so it cannot warn about this.
+
+#### On GrapheneOS
+
+1. **Set up Seedvault first:** the phone's Settings > System > Backup. It is off
+   until the user does this. Choose where backups go, and write down the 12
+   words.
+2. **Turn on Android Backup in the app:** Settings > Backup.
+3. **Check that it ran:** "Backup status" in Seedvault should show a recent
+   backup of the app. "Backup now" runs one at once.
+
+**There are two sets of words, and a restore needs both.** Seedvault's 12 words
+get the files back onto a phone. The wallet's own recovery phrase opens them.
+
+To restore:
+
+- **The app was reinstalled on the same phone:** Seedvault puts the files back by
+  itself if its "Automatic restore" is on and it can reach the storage (a USB
+  drive has to be plugged in).
+- **A new phone:** restore the Seedvault backup with its 12 words, during the
+  phone's setup or later from Seedvault's menu.
+
+Then restore the wallet in the app from its recovery phrase, and choose "From
+Android Backup" when it offers to import wallet data.
+
+This describes GrapheneOS's
+[own version of Seedvault](https://github.com/GrapheneOS/platform_packages_apps_Seedvault)
+as of December 2026. Other systems that use Seedvault, such as CalyxOS, can
+differ in the details.
+
+#### Deleting the copy
+
+Turning Android Backup off in the app only stops adding files. "Delete the
+Android Backup Copy", shown there once it is off, removes this wallet's files
+from the folder on the phone, and the phone's next backup no longer has them:
+
+- **Google's backup** keeps only the latest copy, so that next backup replaces
+  the one with the files.
+- **Seedvault** also keeps earlier backups, which still have the files until it
+  removes them: within about two weeks, as long as backups keep running. To be
+  rid of them sooner, delete Seedvault's backups where they are stored, which
+  deletes the whole phone's backups there.
+
 ### Android backup restores; it does not sync
 
-Android's Auto Backup is a backup of the app's files, not a sync service:
+Android's Auto Backup is a backup of the app's files, not a sync service,
+whichever service keeps it:
 
-- Android keeps a **separate copy for each device** in the user's Google
-  account (or the phone's own backup service), and only the latest one.
-- It uploads that copy **about once a day**, when the phone is idle and on
-  Wi-Fi; the app cannot make it run sooner.
-- It **puts a copy back only when the app is installed**: on a new phone, or
+- Each phone has a **separate copy**.
+- The app cannot make a backup run.
+- A copy is **put back only when the app is installed**: on a new phone, or
   after a reinstall. A running app can never read another device's copy, and
   cannot ask for a restore.
 
 So two Android phones in use at once never see each other's changes; the
 second one gets them only when the app is installed on it again. It is a good
-safety net (nothing to set up, and it brings everything back on a new phone),
-but not a way to keep devices in step. Android has no built-in equivalent of
-iCloud for apps; the sync folder is the way here.
+safety net (it brings everything back on a new phone, and where Google's backup
+is already on there is nothing else to set up), but not a way to keep devices in
+step. Android has no built-in equivalent of iCloud for apps; the sync folder is
+the way here.
 
 ### The sync folder: what the user sets up
 
@@ -270,20 +334,26 @@ and then for a copy kept apart from every device and sync service.
 
 ## What a storage location can see
 
-The files are sealed and their names hashed, so a location cannot read who was
-paid, a transaction key or a contact; without the seed nothing in them opens.
-Anyone with the seed and the files can read all of it. What a location can
-still see:
+The files are encrypted and their names hashed, so a location cannot read who
+was paid, a transaction key or a contact; without the seed nothing in them
+opens. Anyone with the seed and the files can read all of it. What a location
+can still see:
 
-- **Whose files they are.** iCloud and Android backup keep them under the
-  user's Apple or Google account (or the phone's own backup service), and the
-  operating system uploads them outside Tor, from the device's own network
-  address. A sync folder's files are seen by the sync app and wherever it
-  sends them (a cloud account, a NAS; Syncthing's relay and discovery servers
-  see only which devices connect), and that traffic is outside Tor too.
+- **Whose files they are.** iCloud and Google's Android backup keep them under
+  the user's Apple or Google account, and the operating system uploads them
+  outside Tor, from the device's own network address. Seedvault (GrapheneOS)
+  uploads outside the app's Tor too when it backs up to a server; with a USB
+  drive, nothing goes over a network. A sync folder's files are seen by the sync
+  app and wherever it sends them (a cloud account, a NAS; Syncthing's relay and
+  discovery servers see only which devices connect), and that traffic is outside
+  Tor too.
 - **Which app.** Each app has its own iCloud container and Android package, so
-  the location knows Skylight or Spice is in use. A sync folder says so only
-  through the name the user gives it.
+  Apple or Google knows Skylight or Spice is in use. A sync folder says so only
+  through the name the user gives it. Seedvault encrypts app and file names along
+  with everything else, so its storage sees only the sizes and times of its own
+  encrypted files, for the whole phone together. Sizes can still hint at which
+  apps are installed. The wallet's folder name and number of files, below, are
+  not visible there.
 - **That the files belong to one wallet.** The folder name comes from the seed,
   so it is the same on every device and never changes: the location can link a
   wallet's files across devices and over time, though not to its addresses.
@@ -301,14 +371,14 @@ still see:
   kept.
 
 A location can also **withhold files**: leave some out, or show an older set.
-The seal stops it forging or changing a file, but a device that restores or
-joins from it then misses what those files held: payments, and newer versions
-of contacts, so its address book can show an older version of a contact, or
-one deleted since. The restore report shows some of it: a file missing from
-the middle of a device's run (a sequence gap), or past the last one here that
-another device's files show it saw. Files a location withholds from the end,
-before anyone saw them, cannot be told from files never written; a second
-location holding the same files is the remedy.
+The encryption is authenticated, so it cannot forge or change a file, but a
+device that restores or joins from it then misses what those files held:
+payments, and newer versions of contacts, so its address book can show an older
+version of a contact, or one deleted since. The restore report shows some of it:
+a file missing from the middle of a device's run (a sequence gap), or past the
+last one here that another device's files show it saw. Files a location
+withholds from the end, before anyone saw them, cannot be told from files never
+written; a second location holding the same files is the remedy.
 
 ## Not yet supported
 

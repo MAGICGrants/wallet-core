@@ -105,7 +105,7 @@ void main() {
   late Directory tmp;
 
   setUpAll(() => WalletFileCrypto.kdf = const FastTestPbkdf2());
-  tearDownAll(() => WalletFileCrypto.kdf = const WebCryptoPbkdf2());
+  tearDownAll(() => WalletFileCrypto.kdf = null);
 
   setUp(() async {
     tmp = Directory.systemTemp.createTempSync('wallet_background');
@@ -816,6 +816,42 @@ void main() {
       expect(registry.last('BTC').heightReads, 0);
     });
 
+    test('a light wallet is checked and announced at once, not after a scan', () async {
+      FakeBackgroundWallet.timeline.clear();
+      final registry = await runWaiting([
+        const WalletSpec('BTC'),
+        WalletSpec(
+          'XMR',
+          type: 'node',
+          synced: false,
+          heightScript: List.generate(40, (i) => 100 + i),
+        ),
+      ]);
+
+      final btc = registry.last('BTC').calls;
+      // Checked by the run itself: its 20-second timer never fired in a test
+      // this short.
+      expect(btc, contains('refresh'));
+      expect(btc.indexOf('refresh'), lessThan(btc.indexOf('announce')));
+      final timeline = FakeBackgroundWallet.timeline;
+      expect(
+        timeline.indexOf('BTC announce'),
+        lessThan(timeline.indexOf('XMR poll')),
+        reason: 'announced before the run waits on the scan',
+      );
+      expect(registry.last('XMR').heightReads, greaterThan(40), reason: 'and the scan carries on');
+      // Its history is fresh from the check; not read a second time.
+      expect(registry.histories('BTC'), 1);
+    });
+
+    test('a check that could not connect is left to the wait loop and the end', () async {
+      final registry = await runWaiting([
+        const WalletSpec('BTC', connectThrows: SocketException('refused'), synced: false),
+      ]);
+      expect(registry.last('BTC').calls, isNot(contains('refresh')));
+      expect(registry.histories('BTC'), 1, reason: 'read once at the end, as before');
+    });
+
     test('a synced wallet is never waited on', () async {
       final registry = await runWaiting([const WalletSpec('BTC')]);
 
@@ -872,6 +908,24 @@ void main() {
       expect(await loadSyncFrequency(), SyncFrequency.periodic);
       expect(r.opens('XMR'), 0, reason: 'it reads the files, it opens none');
     });
+
+    test('files that cannot be read leave it for the next launch, and the app starts', () async {
+      BackgroundSync.coins = () => [_Unreadable()];
+      await migrateSyncSettings();
+      expect(
+        await SharedPreferencesService.get<String>(SettingsKeys.syncFrequency),
+        isNull,
+        reason: 'not taken for an install with no wallet',
+      );
+    });
+  });
+
+  test('a wallet whose delete has begun is no work for a background run', () async {
+    install([const WalletSpec('BTC')]);
+    expect(await syncableCoins(), {'BTC'});
+    await WalletDeletion.begin();
+    expect(await syncableCoins(), isEmpty);
+    expect(await WalletDeletion.isPending(), isTrue, reason: 'finishing it is the app\'s');
   });
 
   group('stopSyncAndDeleteWallets', () {
@@ -922,4 +976,12 @@ class _CountingSecretStore extends MemorySecretStore {
     reads.add(key);
     return super.read(key);
   }
+}
+
+/// A wallet whose files the system will not read just now.
+class _Unreadable extends FakeBackgroundWallet {
+  _Unreadable() : super('XMR');
+
+  @override
+  Future<bool> hasExistingWallet() async => throw const WalletFileException(WalletFileProblem.io);
 }

@@ -285,51 +285,22 @@ class SecurityKeyOperations(
          * CTAPHID keepalive (about every 100 ms), over NFC when the status changes.
          */
         private inner class KeepAliveState : CommandState() {
-            override fun onKeepAliveStatus(status: Byte) = onKeepAlive(status, "yubikit")
+            override fun onKeepAliveStatus(status: Byte) {
+                // Diagnostics: each change of status, then every 40th keepalive.
+                keepAlives++
+                if (status != lastKeepAlive || keepAlives % 40 == 0) {
+                    Log.i(TAG, "keepalive status=$status (#$keepAlives)")
+                    lastKeepAlive = status
+                }
+                when (status) {
+                    STATUS_PROCESSING -> report(STATE_PROCESSING)
+                    STATUS_UPNEEDED -> reportUserNeeded()
+                }
+            }
         }
 
         private var keepAlives = 0 // worker thread only
         private var lastKeepAlive: Byte = -1 // worker thread only
-
-        /**
-         * A keepalive status, from yubikit's CommandState or, over USB, read off
-         * the CTAPHID packet by [KeepAliveTap]: yubikit 3.1.0 and 3.2.1 pass the
-         * high byte of the packet's length (always 0) instead of the status.
-         */
-        internal fun onKeepAlive(status: Byte, source: String) {
-            // Diagnostics: the first keepalive of each kind, then every 40th.
-            // yubikit's (wrong) zeros are logged once, not interleaved with the real ones.
-            keepAlives++
-            if ((source != "yubikit" || keepAlives == 1) && (status != lastKeepAlive || keepAlives % 40 == 0)) {
-                Log.i(TAG, "keepalive status=$status from $source (#$keepAlives)")
-                lastKeepAlive = status
-            }
-            when (status) {
-                CommandState.STATUS_PROCESSING -> report(STATE_PROCESSING)
-                CommandState.STATUS_UPNEEDED -> reportUserNeeded()
-            }
-        }
-    }
-
-    /**
-     * Passes the FIDO HID connection through and reports the status byte of
-     * each CTAPHID_KEEPALIVE initialization packet (CID 4 bytes, CMD, BCNTH,
-     * BCNTL, status) to [op]. Continuation packets carry a sequence number
-     * below 0x80 where the command byte would be, so they never match.
-     */
-    private class KeepAliveTap(private val inner: FidoConnection, private val op: Operation) : FidoConnection {
-        override fun send(packet: ByteArray) = inner.send(packet)
-
-        override fun receive(packet: ByteArray) {
-            inner.receive(packet)
-            if (packet.size > 7 && packet[4] == CTAPHID_KEEPALIVE) op.onKeepAlive(packet[7], "usb")
-        }
-
-        override fun close() = inner.close()
-
-        companion object {
-            private const val CTAPHID_KEEPALIVE = 0xBB.toByte()
-        }
     }
 
     /**
@@ -919,7 +890,7 @@ class SecurityKeyOperations(
      * makeCredential with a zero-length pinUvAuthParam (CTAP 2.0 §5.1 step 2,
      * CTAP 2.1 §6.1.2 step 1). The key waits for a touch, then answers
      * PIN_INVALID (PIN set) or PIN_NOT_SET, creating nothing and using no PIN
-     * retry. yubikit 3.1.0 sends the empty array as a zero-length CBOR byte
+     * retry. yubikit sends the empty array as a zero-length CBOR byte
      * string (its args() drops only nulls). Keys without clientPin are not
      * asked; any other refusal is no touch.
      */
@@ -1179,7 +1150,7 @@ class SecurityKeyOperations(
                 op.report(STATE_KEY_CONNECTED)
                 op.step("session")
                 val session = try {
-                    openSession(device, op)
+                    openSession(device)
                 } catch (e: Exception) {
                     op.throwIfCancelled()
                     if (device is NfcYubiKeyDevice &&
@@ -1466,14 +1437,14 @@ class SecurityKeyOperations(
      * Opens the key's connection, reads its serial number ([readDevice]) and
      * then opens the CTAP2 session on the same connection.
      */
-    private fun openSession(device: YubiKeyDevice, op: Operation): KeySession =
+    private fun openSession(device: YubiKeyDevice): KeySession =
         when (device) {
             // USB: CTAPHID over the key's FIDO HID interface.
             is UsbYubiKeyDevice -> {
                 if (!device.supportsConnection(FidoConnection::class.java)) {
                     throw SecurityKeyException(UNSUPPORTED, "This security key has FIDO disabled over USB")
                 }
-                var connection = openFidoConnection(device, op)
+                var connection = openFidoConnection(device)
                 var keyDevice: KeyDevice? = null
                 try {
                     keyDevice = readDevice { ManagementSession(connection) }
@@ -1481,7 +1452,7 @@ class SecurityKeyOperations(
                     // The CTAPHID exchange broke off and may have left packets
                     // behind: CTAP2 starts on a fresh connection.
                     closeQuietly(connection)
-                    connection = openFidoConnection(device, op)
+                    connection = openFidoConnection(device)
                 }
                 try {
                     KeySession(startCtap2 { Ctap2Session(connection) }, USB, keyDevice)
@@ -1510,9 +1481,9 @@ class SecurityKeyOperations(
             else -> throw SecurityKeyException(UNSUPPORTED, "Unsupported security key transport")
         }
 
-    private fun openFidoConnection(device: UsbYubiKeyDevice, op: Operation): FidoConnection =
+    private fun openFidoConnection(device: UsbYubiKeyDevice): FidoConnection =
         try {
-            KeepAliveTap(device.openConnection(FidoConnection::class.java), op)
+            device.openConnection(FidoConnection::class.java)
         } catch (e: IllegalStateException) {
             // USB permission revoked, or the key was unplugged.
             throw SecurityKeyException(TRANSPORT, "Could not open the security key", cause = e)

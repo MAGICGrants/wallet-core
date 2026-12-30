@@ -12,6 +12,8 @@ class EthereumPendingTx implements PendingTransaction {
     required this.chainId,
     required this.tokenContractAddress,
     required this.nonce,
+    required this.tipPerGas,
+    required this.maxFeePerGas,
   });
 
   /// Origin identity, re-checked in `commitTx` so only the asset that signed
@@ -19,10 +21,13 @@ class EthereumPendingTx implements PendingTransaction {
   final int chainId;
   final String? tokenContractAddress;
 
-  /// Account nonce this transaction was signed at. Lets the wallet reconcile a
-  /// lost-reply send later: once the account's mined nonce passes this without
-  /// this tx being mined, a different tx took the slot and this one never landed.
+  /// Account nonce this transaction was signed at. The chain mines one
+  /// transaction per nonce, so a later one at the same nonce excludes this one.
   final int nonce;
+
+  /// What it offers per gas, in wei: the tip, and the most in all.
+  final BigInt tipPerGas;
+  final BigInt maxFeePerGas;
 
   /// Send value in base units; wei for a native transfer, raw token units for
   /// an ERC-20 one.

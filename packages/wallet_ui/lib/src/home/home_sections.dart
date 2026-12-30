@@ -1,6 +1,5 @@
 import 'dart:math' as math;
 
-import 'package:intl/intl.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 
 import '../design/brand.dart';
@@ -30,17 +29,11 @@ class HomeLabels {
   /// the coin's [asset]: "Monero Change".
   final String Function(String asset) change;
 
-  /// "Balance · 90 days".
+  /// "Balance".
   final String chartTitle;
 
   /// "Today", under the right end of the chart.
   final String chartToday;
-
-  /// The several-coin chart's note: "Each coin's balance".
-  final String chartEachCoin;
-
-  /// A coin's change when it held nothing at the start: "New".
-  final String chartNew;
 
   /// In place of the chart before the first transaction.
   final String chartEmpty;
@@ -53,8 +46,6 @@ class HomeLabels {
     required this.change,
     required this.chartTitle,
     required this.chartToday,
-    required this.chartEachCoin,
-    required this.chartNew,
     required this.chartEmpty,
   });
 }
@@ -173,11 +164,9 @@ class HomeSections {
     final start = at.subtract(Duration(days: activity.days));
     return BalanceChartCard(
       title: labels.chartTitle,
-      note: series.length == 1
-          ? series.first.change
-          : (series.isEmpty ? null : labels.chartEachCoin),
+      note: series.length == 1 ? series.first.change : null,
       series: series,
-      startLabel: DateFormat.MMMd().format(start),
+      start: start,
       endLabel: labels.chartToday,
       emptyText: (!anyHistory || series.isEmpty) ? labels.chartEmpty : null,
     );
@@ -194,25 +183,18 @@ class HomeSections {
   }) {
     final digits = trimDigitsOf?.call(w);
     String amount(BigInt units) => formatTrimmedAmount(units, w.baseUnitDecimals, digits);
-    final String change;
-    if (single) {
-      // One coin: the change in coins, which needs no price.
-      final diff = last - first;
-      final sign = diff > BigInt.zero ? '+' : (diff < BigInt.zero ? '−' : '');
-      change = '$sign${_trim(amount(diff.abs()))} ${w.coinSymbol}';
-    } else if (first == BigInt.zero) {
-      change = labels.chartNew;
-    } else {
-      final from = points.first.value;
-      final pct = ((points.last.value - from) / from * 100).round();
-      change = pct > 0 ? '+$pct%' : (pct < 0 ? '−${-pct}%' : '0%');
-    }
+    // In coins, which needs no price.
+    final diff = last - first;
+    final sign = diff > BigInt.zero ? '+' : (diff < BigInt.zero ? '−' : '');
+    final change = amount(diff.abs());
     return BalanceSeries(
       label: '${amount(last)} ${w.coinSymbol}',
       color: CoinMark.colorOf(w.coinSymbol) ?? BrandColors.primary,
       points: points,
-      change: change,
+      // Among several, the changes line up digit by digit.
+      change: '$sign${single ? _trim(change) : change} ${w.coinSymbol}',
       up: last > first,
+      dash: _dashOf(w.coinSymbol),
     );
   }
 
@@ -239,4 +221,13 @@ class HomeSections {
   /// "5.1000" → "5.1", "2.0000" → "2".
   static String _trim(String s) =>
       s.contains('.') ? s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '') : s;
+
+  /// Each coin's line on the chart: Monero's solid, the others dashed. A
+  /// testnet coin's is its mainnet one's.
+  static List<double>? _dashOf(String coinSymbol) => switch (coinSymbol) {
+    'BTC' || 'TBTC' => const [6, 4],
+    'ETH' || 'SETH' => const [2, 4],
+    'DAI' || 'SDAI' => const [10, 3, 2, 3],
+    _ => null,
+  };
 }

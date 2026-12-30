@@ -2,52 +2,67 @@ import 'package:flutter/material.dart';
 
 import 'brand.dart';
 import 'click_cursor.dart';
+import 'list_card.dart';
 import 'section_header.dart';
 
-/// A titled settings group: an uppercase section label above a white card whose
-/// rows are separated by hairlines (see design `brand/screens`).
+/// A group of settings: one white box, the heading that names it as its first
+/// line, and its rows with hairlines between them.
 class SettingsGroup extends StatelessWidget {
   final String? label;
+  final IconData? icon;
   final List<Widget> tiles;
 
-  const SettingsGroup({super.key, this.label, required this.tiles});
+  const SettingsGroup({super.key, this.label, this.icon, required this.tiles});
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (label != null)
-          SectionHeader(label: label!, padding: const EdgeInsets.only(left: 4, bottom: 9)),
-        Material(
-          color: BrandColors.card,
-          clipBehavior: Clip.antiAlias,
-          shape: RoundedRectangleBorder(
-            side: BorderSide(color: BrandColors.border),
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: Column(
-            children: [
-              for (var i = 0; i < tiles.length; i++) ...[
-                if (i != 0) Divider(height: 1, thickness: 1, color: BrandColors.surfaceTinted),
-                tiles[i],
-              ],
-            ],
-          ),
-        ),
-      ],
+    // One row alone sits right under its heading: there is no line above it to
+    // keep clear of.
+    final alone = label != null && tiles.length == 1;
+    return ListCard(
+      header: label == null
+          ? null
+          : SectionHeader(
+              label: label!,
+              icon: icon,
+              padding: EdgeInsets.fromLTRB(15, 14, 15, alone ? 0 : 7),
+            ),
+      children: [if (alone) _UnderHeading(child: tiles.single) else ...tiles],
     );
   }
 }
 
+/// Marks the one row of a [SettingsGroup] with a heading.
+class _UnderHeading extends InheritedWidget {
+  const _UnderHeading({required super.child});
+
+  @override
+  bool updateShouldNotify(_UnderHeading old) => false;
+}
+
+/// A settings row's padding: 14 above and below its hairline, 9 under a
+/// heading that has only this row.
+EdgeInsets settingsRowPadding(BuildContext context) => EdgeInsets.fromLTRB(
+  15,
+  context.getInheritedWidgetOfExactType<_UnderHeading>() == null ? 14 : 9,
+  15,
+  14,
+);
+
 TextStyle get _titleStyle => TextStyle(fontSize: 14.5, height: 1.3, color: BrandColors.ink);
 TextStyle get _descStyle => TextStyle(fontSize: 11.5, height: 1.4, color: BrandColors.inkMuted);
 
-/// Row that navigates, showing an optional current value + a chevron.
+/// A row that opens something: its name, the current value on the right, then
+/// an arrow. Where the two do not fit side by side (large text, a long
+/// translation) the value goes below the name. [description] explains the row
+/// under both.
 class SettingsNavTile extends StatelessWidget {
   final String title;
   final String? value;
+
+  /// The value is an amount, and set as one.
   final bool valueMono;
+  final String? description;
   final VoidCallback onTap;
 
   const SettingsNavTile({
@@ -56,10 +71,33 @@ class SettingsNavTile extends StatelessWidget {
     required this.onTap,
     this.value,
     this.valueMono = false,
+    this.description,
   });
 
   @override
   Widget build(BuildContext context) {
+    final arrow = Icon(Icons.chevron_right, size: 18, color: BrandColors.inkMuted);
+    final Widget name = value == null
+        ? Text(title, style: _titleStyle)
+        : Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 3,
+            children: [
+              Text(title, style: _titleStyle),
+              Text(
+                value!,
+                style: TextStyle(
+                  fontFamily: valueMono ? BrandFonts.mono : BrandFonts.text,
+                  fontSize: 13.5,
+                  height: 1.4,
+                  color: BrandColors.inkMuted,
+                ),
+              ),
+            ],
+          );
+    final about = description == null ? null : Text(description!, style: _descStyle);
     return Semantics(
       container: true,
       button: true,
@@ -67,33 +105,26 @@ class SettingsNavTile extends StatelessWidget {
         mouseCursor: WidgetStateMouseCursor.clickable,
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 15),
-          child: Row(
+          padding: settingsRowPadding(context),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Title takes its intrinsic width; the value fills the rest and
-              // right-aligns so it (and the chevron) sit flush at the edge.
-              // Without a value the title fills the row, wrapping if it is long.
-              if (value != null) ...[
-                Text(title, style: _titleStyle),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.only(left: 12),
-                    child: Text(
-                      value!,
-                      textAlign: TextAlign.end,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: valueMono ? 'Ubuntu Mono' : 'Ubuntu',
-                        fontSize: 13.5,
-                        color: BrandColors.inkMuted,
-                      ),
-                    ),
+              Row(
+                children: [
+                  Expanded(
+                    // Without a value the arrow is centred beside both lines.
+                    child: about == null || value != null
+                        ? name
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [name, const SizedBox(height: 3), about],
+                          ),
                   ),
-                ),
-              ] else
-                Expanded(child: Text(title, style: _titleStyle)),
-              const SizedBox(width: 6),
-              Icon(Icons.chevron_right, size: 18, color: BrandColors.inkMuted),
+                  const SizedBox(width: 6),
+                  arrow,
+                ],
+              ),
+              if (about != null && value != null) ...[const SizedBox(height: 4), about],
             ],
           ),
         ),
@@ -102,24 +133,21 @@ class SettingsNavTile extends StatelessWidget {
   }
 }
 
-/// Row with a primary "View"-style link on the right. The title stays ink;
-/// only the link label is coloured. Set [titleColor] for destructive rows.
-class SettingsLinkTile extends StatelessWidget {
+/// A row that does something right away, without an arrow. [destructive] sets it
+/// in the error colour, for the rows that delete something and no others;
+/// [linkLabel] names the action on the right ("Export").
+class SettingsActionTile extends StatelessWidget {
   final String title;
-  final String? subtitle;
   final String? linkLabel;
+  final bool destructive;
   final VoidCallback onTap;
-  final Color? color;
-  final Color? titleColor;
 
-  const SettingsLinkTile({
+  const SettingsActionTile({
     super.key,
     required this.title,
     required this.onTap,
-    this.subtitle,
     this.linkLabel,
-    this.color,
-    this.titleColor,
+    this.destructive = false,
   });
 
   @override
@@ -131,19 +159,13 @@ class SettingsLinkTile extends StatelessWidget {
         mouseCursor: WidgetStateMouseCursor.clickable,
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 15),
+          padding: settingsRowPadding(context),
           child: Row(
             children: [
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(title, style: _titleStyle.copyWith(color: titleColor)),
-                    if (subtitle != null) ...[
-                      const SizedBox(height: 3),
-                      Text(subtitle!, style: _descStyle),
-                    ],
-                  ],
+                child: Text(
+                  title,
+                  style: _titleStyle.copyWith(color: destructive ? BrandColors.error : null),
                 ),
               ),
               if (linkLabel != null) ...[
@@ -153,7 +175,7 @@ class SettingsLinkTile extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 13.5,
                     fontWeight: FontWeight.w500,
-                    color: color ?? BrandColors.primary,
+                    color: BrandColors.primary,
                   ),
                 ),
               ],
@@ -196,7 +218,7 @@ class SettingsToggleTile extends StatelessWidget {
         mouseCursor: WidgetStateMouseCursor.clickable,
         onTap: () => onChanged(!value),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
+          padding: settingsRowPadding(context),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [

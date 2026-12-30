@@ -9,6 +9,7 @@ import '../fhse_vault.dart'
     show
         FhseVaultException,
         FhseVaultFailure,
+        OldWalletFilesException,
         KeyVerification,
         SecurityKeyAuthenticator,
         SecurityKeyRecord;
@@ -20,6 +21,7 @@ import 'platform_copy.dart';
 /// there is nothing to say (the user cancelled).
 String? securityKeyErrorMessage(FhseLocalizations i18n, Object error) {
   if (error is BoundToAnotherPcException) return i18n.unlockBoundToAnotherPc;
+  if (error is OldWalletFilesException) return i18n.securityKeysOldFiles;
   if (error is SecurityKeyException) {
     return switch (error.failure) {
       SecurityKeyFailure.cancelled => null,
@@ -853,18 +855,15 @@ Future<bool> showAddSecurityKeySheet(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const SheetHandle(),
-              // The sheet's name, read in its own case: capitals can be
-              // spelled out letter by letter.
+              // The sheet's heading, and the name screen readers give it.
               Semantics(
+                container: true,
                 header: true,
                 namesRoute: true,
-                label: i18n.securityKeysAddButton,
-                child: ExcludeSemantics(
-                  child: Text(
-                    i18n.securityKeysAddButton.toUpperCase(),
-                    textAlign: TextAlign.center,
-                    style: BrandText.section,
-                  ),
+                child: Text(
+                  i18n.securityKeysAddButton,
+                  textAlign: TextAlign.center,
+                  style: BrandText.section,
                 ),
               ),
               const SizedBox(height: BrandSpacing.md),

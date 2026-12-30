@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_backup/wallet_backup.dart';
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
@@ -29,6 +30,7 @@ class Device {
     Duration delay = Duration.zero,
     List<BackupLocationConfig>? extra,
   }) {
+    all.add(this);
     service = MetadataBackupService(
       localRoot: () async => Directory('${root.path}/local'),
       locations: [
@@ -48,6 +50,9 @@ class Device {
       clock: () => now,
     );
   }
+
+  /// Every device of the running test.
+  static final all = <Device>[];
 
   final Directory root;
   final MemoryLocation cloud;
@@ -124,6 +129,9 @@ TxDetails sentTx() => TxDetails(
 );
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   late Directory tmp;
   late MemoryLocation cloud;
 
@@ -138,6 +146,11 @@ void main() {
   });
 
   tearDown(() async {
+    // A closed service can still be writing: closing waits for nothing.
+    for (final d in Device.all) {
+      await d.service.idle();
+    }
+    Device.all.clear();
     await tmp.delete(recursive: true);
   });
 
@@ -958,7 +971,7 @@ void main() {
     await a.open(const PolyseedSeed(raven));
     final folder = a.service.folderName!;
     await a.service.deleteLocal();
-    expect(await Directory('${tmp.path}/a/local').exists(), isFalse, reason: 'its own copy goes');
+    expect(Directory('${tmp.path}/a/local').listSync(), isEmpty, reason: 'its own copy goes');
     expect(await auto.list(folder), hasLength(1));
     expect(cloud.folders[folder], hasLength(1));
   });

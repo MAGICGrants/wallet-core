@@ -7,6 +7,7 @@ import '../design/brand_card.dart';
 import '../design/brand_text_field.dart';
 import '../design/click_cursor.dart';
 import '../design/radio_dot.dart';
+import '../design/list_card.dart';
 import '../design/section_header.dart';
 import '../design/sheet.dart';
 import '../l10n/wallet_ui_localizations.dart';
@@ -95,41 +96,30 @@ class _LabeledAddressListState extends State<LabeledAddressList> {
           ),
         ),
         const SizedBox(height: 18),
-        Padding(
-          padding: const EdgeInsets.only(left: 4, bottom: 8),
-          child: Row(
+        BrandCard(
+          padding: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
+          child: Column(
             children: [
-              Expanded(
-                child: SectionHeader(
-                  label: _hideUnlabeled
-                      ? strings.labeledOnlyHeader(kind, shown.length)
-                      : strings.labeledUsedHeader(kind, entries.length),
-                  padding: EdgeInsets.zero,
+              SectionHeader(
+                label: _hideUnlabeled
+                    ? strings.labeledOnlyHeader(kind)
+                    : strings.labeledUsedHeader(kind),
+                icon: HeadingIcons.labels,
+                padding: EdgeInsets.fromLTRB(15, 13, 15, shown.isEmpty ? 13 : 7),
+                trailing: _HideUnlabeledToggle(
+                  label: strings.labeledHideUnlabeled,
+                  on: _hideUnlabeled,
+                  onTap: () => setState(() => _hideUnlabeled = !_hideUnlabeled),
                 ),
               ),
-              const SizedBox(width: 12),
-              _HideUnlabeledToggle(
-                label: strings.labeledHideUnlabeled,
-                on: _hideUnlabeled,
-                onTap: () => setState(() => _hideUnlabeled = !_hideUnlabeled),
-              ),
+              for (var i = 0; i < shown.length; i++) ...[
+                if (i > 0) const ListHairline(indent: 62),
+                _row(shown[i]),
+              ],
             ],
           ),
         ),
-        if (shown.isNotEmpty)
-          BrandCard(
-            padding: EdgeInsets.zero,
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              children: [
-                for (var i = 0; i < shown.length; i++) ...[
-                  if (i > 0)
-                    Divider(height: 1, thickness: 1, indent: 62, color: BrandColors.surfaceTinted),
-                  _row(shown[i]),
-                ],
-              ],
-            ),
-          ),
       ],
     );
   }
@@ -144,7 +134,7 @@ class _LabeledAddressListState extends State<LabeledAddressList> {
       return Tappable(
         onTap: () => widget.onOpen(entry),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+          padding: const EdgeInsets.fromLTRB(14, 14, 12, 14),
           child: Row(
             children: [
               const AddressLabelTile(),
@@ -161,7 +151,7 @@ class _LabeledAddressListState extends State<LabeledAddressList> {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '#${used.index} · ${shortenMiddle(used.address, head: 6, tail: 6)}',
+                      '#${used.index} · ${shortAddress(used.address)}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: BrandText.mono.copyWith(fontSize: 12, color: BrandColors.inkMuted),
@@ -182,7 +172,7 @@ class _LabeledAddressListState extends State<LabeledAddressList> {
       timeAgo(strings, DateTime.fromMillisecondsSinceEpoch(used.lastUsed * 1000), now: widget.now),
     );
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
+      padding: const EdgeInsets.fromLTRB(14, 14, 12, 14),
       child: Row(
         children: [
           Expanded(
@@ -323,8 +313,8 @@ class _HideUnlabeledToggle extends StatelessWidget {
       toggled: on,
       onTap: onTap,
       child: Container(
-        height: 32,
-        padding: const EdgeInsets.fromLTRB(10, 0, 12, 0),
+        constraints: const BoxConstraints(minHeight: 32),
+        padding: const EdgeInsets.fromLTRB(10, 4, 12, 4),
         decoration: BoxDecoration(
           color: BrandColors.card,
           borderRadius: BrandRadii.rPill,
@@ -396,14 +386,7 @@ class AddressIndexTile extends StatelessWidget {
         fit: BoxFit.scaleDown,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4),
-          child: Text(
-            '$index',
-            style: BrandText.mono.copyWith(
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-              color: BrandColors.inkMuted,
-            ),
-          ),
+          child: Text('$index', style: BrandText.caption.copyWith(fontWeight: FontWeight.w700)),
         ),
       ),
     );
@@ -527,16 +510,21 @@ class _AddressLabelSheetState extends State<_AddressLabelSheet> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  shortenMiddle(used.address, head: 8, tail: 8),
+                                  shortAddress(used.address),
                                   style: BrandText.mono.copyWith(
                                     fontSize: 12,
                                     color: BrandColors.ink,
                                   ),
                                 ),
                                 const SizedBox(height: 3),
-                                _AmountLine(
-                                  total: labeledAddressTotal(used.receivedBaseUnits, widget.coin),
-                                  count: strings.labeledTransactionCount(used.txCount),
+                                Text(
+                                  labeledAddressTotal(used.receivedBaseUnits, widget.coin),
+                                  style: BrandText.mono.copyWith(fontSize: 12),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  strings.labeledTransactionCount(used.txCount),
+                                  style: BrandText.caption,
                                 ),
                                 const SizedBox(height: 2),
                                 Text(lastUsed, style: BrandText.caption),
@@ -547,12 +535,9 @@ class _AddressLabelSheetState extends State<_AddressLabelSheet> {
                       ),
                     ),
                     const SizedBox(height: 20),
-                    SectionHeader(
-                      label: strings.labelSheetField,
-                      padding: const EdgeInsets.only(left: 4, bottom: 8),
-                    ),
                     BrandTextField(
                       controller: _controller,
+                      semanticLabel: strings.labelSheetField,
                       autofocus: true,
                       maxLength: maxAddressLabelLength,
                       textCapitalization: TextCapitalization.sentences,
@@ -610,6 +595,7 @@ class LabeledAddressPicker extends StatelessWidget {
       children: [
         SectionHeader(
           label: strings.historyFilterLabeledAddresses,
+          icon: HeadingIcons.labels,
           padding: const EdgeInsets.only(bottom: 2),
         ),
         for (var i = 0; i < entries.length; i++)
@@ -622,7 +608,7 @@ class LabeledAddressPicker extends StatelessWidget {
                   : BoxDecoration(
                       border: Border(bottom: BorderSide(color: BrandColors.surfaceTinted)),
                     ),
-              padding: const EdgeInsets.symmetric(vertical: 10),
+              padding: const EdgeInsets.symmetric(vertical: 14),
               child: Row(
                 children: [
                   RadioDot(selected: entries[i].address == selected, size: 20),
@@ -640,7 +626,7 @@ class LabeledAddressPicker extends StatelessWidget {
                     coins.length > 1
                         ? '${entries[i].coinSymbol} #${entries[i].index}'
                         : '#${entries[i].index}',
-                    style: BrandText.mono.copyWith(fontSize: 12, color: BrandColors.inkMuted),
+                    style: BrandText.caption,
                   ),
                 ],
               ),

@@ -31,18 +31,24 @@ seed                    polyseed / BIP39
  ├ M                    the metadata root, for wallet_backup ("Monero metadata secret")
  └ s_f                  the FHSE seed:
                           polyseed  H_32[keygen(64)[32:64]]("Monero FHSE seed")
-                          BIP39     H_32[SLIP21(S)/"Monero"]("Monero FHSE seed" ‖ IntToBytes32(0))
+                          BIP39     SLIP-21 Key(m/"<the app's label>"/"FHSE seed")
     └ k_p               FHSE root: crypto_kdf_blake2b(s_f, "FHSEROOT"), z85 (the wallet password)
 ```
 
-**No intermediate root.** Each purpose hashes straight from the seed's secret
-above its spend key (bytes 32–63 of polyseed's keygen, or BIP39's SLIP-21
-`Key(m/"Monero")`) under its own domain string, so neither key is derived from
-the other ([polyseed#25](https://github.com/tevador/polyseed/issues/25)
-weighed this against a root above both). A BIP39 account goes into each
-purpose (both apps use account 0). Every step is a hash, and the domain
-strings are fixed: changing one would change every seed-derived wallet
-password.
+**No intermediate root.** Each purpose hashes straight from the seed (for a
+polyseed, from bytes 32–63 of its keygen) under its own string, so neither key
+is derived from the other
+([polyseed#25](https://github.com/tevador/polyseed/issues/25) weighed this
+against a root above both). Every step is a hash, and the strings are fixed:
+changing one would change every seed-derived wallet password.
+
+**A BIP39 phrase's `s_f` is under the app's own label**
+(`WalletAppConfig.seedLabel`: `"Skylight Wallet"`, `"Spice Wallet"`), as the
+password covers every coin the app keeps and no other wallet has a use for it.
+Skylight 2.3.0 and Spice 1.3.0 derived it under `"Monero"`, as
+`H_32[Key(m/"Monero")]("Monero FHSE seed" ‖ IntToBytes32(0))`. Wallets made by
+those keep their password: `s_f` is stored, and the recovery phrase is tried
+both ways (`FhseVault.recoverWithSeed`).
 
 A 25-word legacy seed *is* the spend key, whose public key is in the address,
 so anything derived from it falls to a discrete-log solver. Such a wallet gets
@@ -50,7 +56,7 @@ a random `s_f` (`WalletKeyTree.isSeedDerived`).
 
 **Offset passphrases are not supported yet:** neither app accepts one. When
 they are, the polyseed offset `o` (`cn_slow_hash` of the passphrase) goes into
-every purpose, as the BIP39 account does: Monero applies the offset after
+every purpose: Monero applies the offset after
 keygen, so without `o` an offset wallet would get the plain wallet's `s_f`.
 Until then `SeedSecret.isAvailableFor` refuses an offset polyseed rather than
 derive without `o`.
@@ -72,10 +78,14 @@ interrupted write of it left beside it (`wallet.key.<pid>-<n>.tmp`), and a key
 unlock finishes the job if a setup was cut short; any setup, on every platform,
 also deletes older FHSE files left the same way (`wallet.fhse.<pid>-<n>.tmp`),
 which a removed key could still open. Copies outside the app's folder (a backup
-of it) are out of reach.
+of it) are out of reach. Files of an earlier version that an update moved the
+wallet from may open with the typed password alone too, so keys cannot be turned
+on until that move is settled, and turning them on deletes those files
+(`WalletManager.dropOldFilesForSecurityKeys`).
 
 **Wallets made before security keys are upgraded** at their first unlock after
-the update (`WalletManager`, "Security-key upgrade"), automatically: the
+the update (`WalletManager`, "Security-key upgrade"), automatically, or at the
+next launch when that unlock moves the wallet to new files: the
 wallet password becomes `k_p` for the wallet's seed, as a wallet created now
 gets, every file under it is re-encrypted, and `fhse_seed` is written. The
 seed is the app's stored copy (`master_seed`), or for a wallet older than that
@@ -170,7 +180,7 @@ How each part fits:
   (`WalletManager.applyViewOnlySetting`). A coin without it is skipped, never
   opened with its keys:
   - Monero, in LWS mode: the address and view key, to query the light-wallet
-    server. In node mode it opens wallet2's view-only background cache.
+    server. In node mode it opens the view-only background copy, by that copy's own key.
   - Bitcoin: the account xpub, from which the addresses are derived again. It
     spends nothing but reveals the account's whole history.
   - Ethereum and its ERC-20 tokens: the address, which is public anyway.
@@ -233,7 +243,7 @@ How each part fits:
   and Lightning on iOS; USB HID on macOS), with `PrivacyCover.swift` (iOS). A
   CocoaPods plugin cannot depend on a Swift package, so each app adds YubiKit
   Swift to its Runner target and compiles these files there, through
-  Flutter's plugin link (`apple/README.md`). YubiKit Swift 1.4.0 needs iOS 16 and macOS 13, so both
+  Flutter's plugin link (`apple/README.md`). YubiKit Swift 1.5.0 needs iOS 16 and macOS 13, so both
   apps require them (macOS on Apple silicon only).
 
 ## Why not a Rust crate like wallet_openalias
@@ -296,8 +306,8 @@ Linux logs nothing yet.
 - **A key reset** (too many wrong PINs) removes the key from every wallet it
   protects. Use another enrolled key or the recovery phrase.
 - **Not erased from memory:** whatever is held as a Dart string, which
-  cannot be wiped: PINs, the recovery phrase, the FHSE seed as encoded for
-  storage, FHSE's outer password, the typed password and its `pc1:` form,
+  cannot be wiped: PINs, the recovery phrase, FHSE's outer password, the
+  typed password and its `pc1:` form,
   the z85 wallet password, the Ethereum key in hex and the view keys. On
   Android and Apple the PIN is the platform's own string too. The
   hmac-secret output is wiped where this code holds it, but the platform's

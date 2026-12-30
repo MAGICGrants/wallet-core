@@ -7,9 +7,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_backup/wallet_backup.dart';
 import 'package:wallet_backup_platform/backup_ui.dart';
 import 'package:wallet_backup_platform/wallet_backup_platform.dart' show ICloudLocation;
+import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
+import 'package:wallet_ui/wallet_ui.dart'
+    show BrandButton, DesktopOnboardingScaffold, ModeSelectCard, OnboardingRadioCard, SetupStepView;
 
 import 'support/fake_sync_folder.dart';
 
@@ -74,6 +77,9 @@ class CountingLocation extends MemoryLocation {
 Future<bool> isEmptyDir(Directory dir) async => !await dir.exists() || await dir.list().isEmpty;
 
 void main() {
+  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
+  tearDownAll(() => MoneroSeedCodec.current = null);
+
   late Directory tmp;
   late MemoryLocation cloud;
 
@@ -123,8 +129,9 @@ void main() {
     WidgetTester tester,
     Install b, {
     Future<Uint8List?> Function()? pickFile,
+    bool desktop = false,
   }) async {
-    tester.view.physicalSize = const Size(1600, 2600);
+    tester.view.physicalSize = desktop ? const Size(2560, 1600) : const Size(1600, 2600);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
@@ -138,7 +145,12 @@ void main() {
                 onPressed: () => Navigator.push(
                   context,
                   MaterialPageRoute<void>(
-                    builder: (_) => ImportWalletDataScreen(service: b.service, pickFile: pickFile),
+                    builder: (_) => ImportWalletDataScreen(
+                      logo: const SizedBox.square(dimension: 52),
+                      service: b.service,
+                      pickFile: pickFile,
+                      desktop: desktop,
+                    ),
                   ),
                 ),
                 child: const Text('home'),
@@ -165,6 +177,84 @@ void main() {
 
   bool shows(String text) => find.textContaining(text).evaluate().isNotEmpty;
 
+  /// Picks [choice], then goes on with it.
+  Future<void> choose(WidgetTester tester, String choice) async {
+    await tester.tap(find.text(choice));
+    await tester.pump();
+    await tester.tap(find.text('Continue'));
+  }
+
+  BrandButton continueButton(WidgetTester tester) =>
+      tester.widget<BrandButton>(find.widgetWithText(BrandButton, 'Continue'));
+
+  for (final desktop in [false, true]) {
+    testWidgets('${desktop ? 'desktop' : 'phone'}: nothing is picked at first, and a tap only '
+        'picks: Continue goes on', (tester) async {
+      var picks = 0;
+      final folder = FakeSyncFolder();
+      final b = await restoredInstall(tester, syncFolder: folder);
+      await pumpScreen(
+        tester,
+        b,
+        desktop: desktop,
+        pickFile: () async {
+          picks++;
+          return null;
+        },
+      );
+      expect(find.byType(SetupStepView), desktop ? findsNothing : findsOneWidget);
+      expect(find.byType(DesktopOnboardingScaffold), desktop ? findsOneWidget : findsNothing);
+      expect(find.textContaining('Step '), findsNothing, reason: 'no step counter');
+      List<bool> picked() => desktop
+          ? [
+              for (final c in tester.widgetList<OnboardingRadioCard>(
+                find.byType(OnboardingRadioCard),
+              ))
+                c.selected,
+            ]
+          : [
+              for (final c in tester.widgetList<ModeSelectCard>(find.byType(ModeSelectCard)))
+                c.selected,
+            ];
+      expect(picked(), [false, false, false, false]);
+      expect(continueButton(tester).onPressed, isNull);
+
+      await tester.tap(find.text('From a Backup File'));
+      await tester.pumpAndSettle();
+      expect(picked(), [false, false, true, false]);
+      expect(picks, 0, reason: 'nothing happens before Continue');
+      expect(folder.picks, 0);
+
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(picks, 1);
+      expect(continueButton(tester).onPressed, isNotNull, reason: 'cancelled: still picked');
+
+      await tester.tap(find.text('Skip'));
+      await tester.pumpAndSettle();
+      expect(find.text('home'), findsNothing, reason: 'Skip waits for Continue too');
+      await tester.tap(find.text('Continue'));
+      await tester.pumpAndSettle();
+      expect(find.text('home'), findsOneWidget);
+      expect(b.service.enabled, isFalse);
+      await tester.runAsync(b.service.close);
+    });
+  }
+
+  testWidgets('desktop: a backup file is imported, and Done leaves', (tester) async {
+    final bundle = (await tester.runAsync(() => earlierInstall(const PolyseedSeed(raven))))!;
+    final b = await restoredInstall(tester);
+    await pumpScreen(tester, b, desktop: true, pickFile: () async => bundle);
+    await choose(tester, 'From a Backup File');
+    await settle(tester, () => shows('Wallet Data Imported'));
+    expect(shows("Each payment's details appear as the wallet finishes scanning."), isTrue);
+    expect(b.names, ['Alice']);
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    expect(find.text('home'), findsOneWidget);
+    await tester.runAsync(b.service.close);
+  });
+
   testWidgets('from iCloud with a backup there: imports, and only then turns backup on', (
     tester,
   ) async {
@@ -172,7 +262,7 @@ void main() {
     final b = await restoredInstall(tester);
     await pumpScreen(tester, b);
 
-    await tester.tap(find.text('From iCloud'));
+    await choose(tester, 'From iCloud');
     await settle(tester, () => shows('Wallet Data Imported'));
 
     expect(shows('Restored 0 payments, 1 contact, and 0 address labels'), isTrue);
@@ -193,7 +283,7 @@ void main() {
     final b = await restoredInstall(tester);
     await pumpScreen(tester, b);
 
-    await tester.tap(find.text('From iCloud'));
+    await choose(tester, 'From iCloud');
     await settle(tester, () => shows('No backup found'));
     expect(find.text('No backup found'), findsOneWidget);
     expect(find.text('No backup of this wallet in iCloud.'), findsOneWidget);
@@ -219,7 +309,7 @@ void main() {
     final b = await restoredInstall(tester, syncFolder: folder);
     await pumpScreen(tester, b);
 
-    await tester.tap(find.text('From a Sync Folder'));
+    await choose(tester, 'From a Sync Folder');
     await settle(tester, () => shows('Wallet Data Imported'));
     expect(folder.picks, 1);
     expect(shows('Restored 0 payments, 1 contact, and 0 address labels'), isTrue);
@@ -235,7 +325,7 @@ void main() {
     final b = await restoredInstall(tester, syncFolder: folder);
     await pumpScreen(tester, b);
 
-    await tester.tap(find.text('From a Sync Folder'));
+    await choose(tester, 'From a Sync Folder');
     await settle(tester, () => shows('No backup found'));
     expect(find.text('No backup of this wallet in Documents/Skylight Backup.'), findsOneWidget);
     await tester.tap(find.text('OK'));
@@ -252,7 +342,7 @@ void main() {
     final b = await restoredInstall(tester, syncFolder: FakeSyncFolder());
     await pumpScreen(tester, b);
 
-    await tester.tap(find.text('From iCloud'));
+    await choose(tester, 'From iCloud');
     await settle(tester, () => shows('No backup found'));
     expect(find.text('No backup of this wallet in iCloud.'), findsOneWidget);
     await tester.tap(find.text('OK'));
@@ -265,7 +355,7 @@ void main() {
     cloud.available = false;
     await pumpScreen(tester, b);
 
-    await tester.tap(find.text('From iCloud'));
+    await choose(tester, 'From iCloud');
     await settle(tester, () => shows("Couldn't reach iCloud"));
     expect(find.textContaining("Couldn't reach iCloud"), findsOneWidget);
     await tester.tap(find.text('OK'));
@@ -280,7 +370,7 @@ void main() {
     final b = await restoredInstall(tester);
     await pumpScreen(tester, b, pickFile: () async => bundle);
 
-    await tester.tap(find.text('From a Backup File'));
+    await choose(tester, 'From a Backup File');
     await settle(tester, () => shows('Wallet Data Imported'));
 
     expect(shows('Automatic backups are off'), isTrue);
@@ -297,7 +387,7 @@ void main() {
     final b = await restoredInstall(tester);
     await pumpScreen(tester, b, pickFile: () async => other);
 
-    await tester.tap(find.text('From a Backup File'));
+    await choose(tester, 'From a Backup File');
     await settle(tester, () => shows("That file isn't a backup of this wallet"));
 
     expect(find.text('From a Backup File'), findsOneWidget);
@@ -317,7 +407,7 @@ void main() {
     });
     await pumpScreen(tester, b, pickFile: () async => other);
 
-    await tester.tap(find.text('From a Backup File'));
+    await choose(tester, 'From a Backup File');
     await settle(tester, () => shows("That file isn't a backup of this wallet"));
 
     expect(b.service.enabled, isFalse);
@@ -328,7 +418,7 @@ void main() {
   testWidgets('a cancelled file pick changes nothing', (tester) async {
     final b = await restoredInstall(tester);
     await pumpScreen(tester, b, pickFile: () async => null);
-    await tester.tap(find.text('From a Backup File'));
+    await choose(tester, 'From a Backup File');
     await tester.pumpAndSettle();
     expect(find.text('From a Backup File'), findsOneWidget);
     expect(b.service.enabled, isFalse);
@@ -338,7 +428,7 @@ void main() {
   testWidgets('No: closes and leaves the backup off', (tester) async {
     final b = await restoredInstall(tester);
     await pumpScreen(tester, b);
-    await tester.tap(find.text('Skip'));
+    await choose(tester, 'Skip');
     await tester.pumpAndSettle();
     expect(find.text('home'), findsOneWidget);
     expect(b.service.enabled, isFalse);
@@ -354,6 +444,10 @@ void main() {
         }))!;
 
     Future<void> restoreAndSchedule(WidgetTester tester, MetadataBackupService service) async {
+      // The host's own layout: the desktop step on the test's Mac.
+      tester.view.physicalSize = const Size(2560, 1600);
+      tester.view.devicePixelRatio = 2;
+      addTearDown(tester.view.reset);
       await tester.pumpWidget(
         MaterialApp(
           localizationsDelegates: BackupLocalizations.localizationsDelegates,
@@ -361,7 +455,11 @@ void main() {
           home: Builder(
             builder: (context) => Scaffold(
               body: TextButton(
-                onPressed: () => scheduleImportWalletData(context, service: service),
+                onPressed: () => scheduleImportWalletData(
+                  context,
+                  logo: const SizedBox.square(dimension: 52),
+                  service: service,
+                ),
                 child: const Text('restored'),
               ),
             ),

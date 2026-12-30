@@ -34,7 +34,7 @@ void main() {
     test('stays exact past what a double holds', () {
       // 9,007.199254740993 XMR is 2^53 + 1 piconero, one more than a double
       // can tell apart from its neighbour.
-      expect(formatExactAmount(BigInt.parse('9007199254740993'), 12), '9007.199254740993');
+      expect(formatExactAmount(BigInt.parse('9007199254740993'), 12), '9,007.199254740993');
     });
   });
 

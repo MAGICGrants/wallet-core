@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../design/brand.dart';
 import '../design/sub_page.dart';
 
 class _BulletList extends StatelessWidget {
@@ -47,7 +48,7 @@ class PrivacyPolicyScreen extends StatelessWidget {
 
   TextStyle get bodyStyle => TextStyle(fontSize: 14, height: 1.4);
 
-  TextStyle get monospaceStyle => TextStyle(fontSize: 13, fontFamily: 'Ubuntu Mono', height: 1.4);
+  TextStyle get monospaceStyle => TextStyle(fontSize: 13, fontFamily: BrandFonts.mono, height: 1.4);
 
   // A heading, so a screen reader can jump from section to section.
   Widget sectionHeading(String text) => Padding(

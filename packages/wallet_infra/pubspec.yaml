@@ -5,8 +5,8 @@ version: 0.1.0
 resolution: workspace
 
 environment:
-  sdk: 3.13.7
-  flutter: 3.47.9
+  sdk: 3.14.3
+  flutter: 3.50.3
 
 dependencies:
   flutter:
@@ -21,30 +21,31 @@ dependencies:
   tor_ffi_plugin:
     git:
       url: https://github.com/MAGICGrants/tor
-      ref: 609b2ddf794694fefd88306ee3a9329190d4499f
+      ref: 4375470ef14dc31f6572a76eda057e62915f9c6a
 
-  path_provider: 2.1.5
-  shared_preferences: 2.5.3
+  path_provider: 2.1.6
+  shared_preferences: 2.5.6
   flutter_secure_storage: 9.2.4
-  share_plus: 11.1.0
+  share_plus: 12.0.2
   # storage/export_file.dart: the save dialog on a desktop OS (a phone shares).
   file_selector: 1.1.0
   # ui/biometric_auth.dart — app-lock device authentication.
-  local_auth: 2.3.0
+  local_auth: 3.0.3
   # ui/notification_service.dart — local incoming-tx notifications.
-  flutter_local_notifications: 19.5.0
+  flutter_local_notifications: 22.3.3
   path: 1.9.1
   # storage/backup_exclusion.dart — CoreFoundation through dart:ffi (iOS).
-  ffi: 2.1.4
+  ffi: 2.2.0
 
-  # WalletFileCrypto: AES-256-GCM (pointycastle) keyed by PBKDF2-HMAC-SHA256
-  # (webcrypto -> BoringSSL via FFI, ~10-50x faster than pure Dart).
+  # WalletFileCrypto: AES-256-GCM. Its PBKDF2-HMAC-SHA256 is the app's to
+  # install (crypto/pbkdf2.dart); the one here is for tests.
   pointycastle: 3.9.1
-  webcrypto: 0.6.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
+  # The typed errors biometric_auth_test.dart has a stand-in device answer with.
+  local_auth_platform_interface: 1.1.0
 
 flutter:
   assets:

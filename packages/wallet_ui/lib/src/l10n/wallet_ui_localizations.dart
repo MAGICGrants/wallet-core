@@ -78,28 +78,28 @@ abstract class WalletUiLocalizations {
   /// delegates.
   ///
   /// Returns a list of localizations delegates containing this delegate along with
-  /// GlobalMaterialLocalizations.delegate, GlobalCupertinoLocalizations.delegate,
-  /// and GlobalWidgetsLocalizations.delegate.
+  /// GlobalMaterialLocalizations.delegates.
   ///
   /// Additional delegates can be added by appending to this list in
   /// MaterialApp. This list does not have to be used at all if a custom list
   /// of delegates is preferred or required.
   static const List<LocalizationsDelegate<dynamic>> localizationsDelegates =
-      <LocalizationsDelegate<dynamic>>[
-        delegate,
-        GlobalMaterialLocalizations.delegate,
-        GlobalCupertinoLocalizations.delegate,
-        GlobalWidgetsLocalizations.delegate,
-      ];
+      <LocalizationsDelegate<dynamic>>[delegate, ...GlobalMaterialLocalizations.delegates];
 
   /// A list of this localizations delegate's supported locales.
   static const List<Locale> supportedLocales = <Locale>[Locale('en'), Locale('pt')];
 
-  /// Screen title. Title Case.
+  /// Button on the unlock screen of a wallet that can't be opened. Title Case.
   ///
   /// In en, this message translates to:
   /// **'Restore Wallet'**
   String get restoreWalletTitle;
+
+  /// Screen title above the empty word fields when restoring a wallet. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter Your Recovery Phrase'**
+  String get restorePhraseTitle;
 
   /// Screen title. Title Case.
   ///
@@ -269,22 +269,28 @@ abstract class WalletUiLocalizations {
   /// **'Tor Connection Setup'**
   String get torChoiceTitle;
 
+  /// Title of the recommended Tor choice, in setup and in Tor Settings. The settings row says torSettingsModeBuiltIn. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Built-in Tor (Recommended)'**
+  String get torChoiceBuiltInTitle;
+
   /// No description provided for @torChoiceBuiltInDesc.
   ///
   /// In en, this message translates to:
-  /// **'Bundled with {appName} Wallet · recommended'**
+  /// **'Bundled with {appName} Wallet.'**
   String torChoiceBuiltInDesc(String appName);
 
   /// No description provided for @torChoiceExternalDesc.
   ///
   /// In en, this message translates to:
-  /// **'Orbot, or a daemon you run yourself'**
+  /// **'Orbot, or a daemon you run yourself.'**
   String get torChoiceExternalDesc;
 
   /// No description provided for @torChoiceNoTorDesc.
   ///
   /// In en, this message translates to:
-  /// **'Servers you connect to can see your IP address'**
+  /// **'Servers you connect to can see your IP address.'**
   String get torChoiceNoTorDesc;
 
   /// No description provided for @torChoiceTestFailed.
@@ -401,17 +407,17 @@ abstract class WalletUiLocalizations {
   /// **'Price Display Setup'**
   String get fiatApiSetupTitle;
 
-  /// No description provided for @fiatApiSettingsModeLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Mode'**
-  String get fiatApiSettingsModeLabel;
-
   /// No description provided for @fiatApiSettingsModeTorOnly.
   ///
   /// In en, this message translates to:
   /// **'Tor-Only'**
   String get fiatApiSettingsModeTorOnly;
+
+  /// Title of the recommended choice for prices and for OpenAlias. The settings rows say fiatApiSettingsModeTorOnly. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Tor-Only (Recommended)'**
+  String get torOnlyChoiceTitle;
 
   /// No description provided for @fiatApiSettingsModeDisabled.
   ///
@@ -422,19 +428,19 @@ abstract class WalletUiLocalizations {
   /// No description provided for @fiatModeTorOnlyDesc.
   ///
   /// In en, this message translates to:
-  /// **'Prices fetched over Tor · recommended'**
+  /// **'Prices fetched over Tor.'**
   String get fiatModeTorOnlyDesc;
 
   /// No description provided for @fiatModeClearnetDesc.
   ///
   /// In en, this message translates to:
-  /// **'Not private, the price server sees your IP address'**
+  /// **'Not private, the price server sees your IP address.'**
   String get fiatModeClearnetDesc;
 
   /// No description provided for @fiatModeDisabledDesc.
   ///
   /// In en, this message translates to:
-  /// **'No prices fetched, balances shown in crypto only'**
+  /// **'No prices fetched, balances shown in crypto only.'**
   String get fiatModeDisabledDesc;
 
   /// No description provided for @settingsOpenAliasSettingsLabel.
@@ -452,19 +458,19 @@ abstract class WalletUiLocalizations {
   /// No description provided for @openAliasModeTorOnlyDesc.
   ///
   /// In en, this message translates to:
-  /// **'Names looked up over Tor · recommended'**
+  /// **'Names looked up over Tor.'**
   String get openAliasModeTorOnlyDesc;
 
   /// No description provided for @openAliasModeClearnetDesc.
   ///
   /// In en, this message translates to:
-  /// **'Not private, DNS servers see your IP address and the name'**
+  /// **'Not private, DNS servers see your IP address and the name.'**
   String get openAliasModeClearnetDesc;
 
   /// No description provided for @openAliasModeDisabledDesc.
   ///
   /// In en, this message translates to:
-  /// **'No lookups, send to addresses only'**
+  /// **'No lookups, send to addresses only.'**
   String get openAliasModeDisabledDesc;
 
   /// No description provided for @fiatApiSettingsDisplayCurrencyLabel.
@@ -514,6 +520,18 @@ abstract class WalletUiLocalizations {
   /// In en, this message translates to:
   /// **'Confirm your password'**
   String get createWalletConfirmPasswordHint;
+
+  /// Heading of the password box on Linux and Windows. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter Your Password'**
+  String get createWalletPasswordLabel;
+
+  /// Heading of the second password box on Linux and Windows. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Confirm Your Password'**
+  String get createWalletConfirmPasswordLabel;
 
   /// No description provided for @passwordTooShortError.
   ///
@@ -566,7 +584,7 @@ abstract class WalletUiLocalizations {
   /// No description provided for @generateSeedBirthdayReason.
   ///
   /// In en, this message translates to:
-  /// **'Where a future restore starts scanning'**
+  /// **'Where a future restore starts scanning.'**
   String get generateSeedBirthdayReason;
 
   /// No description provided for @onboardingPriceNoteRatesOnly.
@@ -656,7 +674,7 @@ abstract class WalletUiLocalizations {
   /// No description provided for @restoreWalletScanFromReason.
   ///
   /// In en, this message translates to:
-  /// **'Skip irrelevant history to save time'**
+  /// **'Skip irrelevant history to save time.'**
   String get restoreWalletScanFromReason;
 
   /// No description provided for @restoreWalletNotSet.
@@ -692,7 +710,7 @@ abstract class WalletUiLocalizations {
   /// No description provided for @restoreScanFromStart.
   ///
   /// In en, this message translates to:
-  /// **'Genesis'**
+  /// **'Everything'**
   String get restoreScanFromStart;
 
   /// No description provided for @restoreScanDone.
@@ -869,12 +887,6 @@ abstract class WalletUiLocalizations {
   /// **'{count, plural, =1{1 block left} other{{count} blocks left}}'**
   String homeBlocksRemaining(int count);
 
-  /// No description provided for @coinHomeActivityTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Activity'**
-  String get coinHomeActivityTitle;
-
   /// No description provided for @coinHomeSwap.
   ///
   /// In en, this message translates to:
@@ -998,7 +1010,7 @@ abstract class WalletUiLocalizations {
   /// No description provided for @sendSendButton.
   ///
   /// In en, this message translates to:
-  /// **'Send'**
+  /// **'Review'**
   String get sendSendButton;
 
   /// No description provided for @sendTransactionSuccessfullySent.
@@ -1190,13 +1202,13 @@ abstract class WalletUiLocalizations {
   /// No description provided for @settingsThemeDarkDesc.
   ///
   /// In en, this message translates to:
-  /// **'Dark ground, easier at night'**
+  /// **'Dark ground, easier at night.'**
   String get settingsThemeDarkDesc;
 
   /// No description provided for @settingsThemeSystemDesc.
   ///
   /// In en, this message translates to:
-  /// **'Follows your phone'**
+  /// **'Follows your device.'**
   String get settingsThemeSystemDesc;
 
   /// No description provided for @settingsThemeSheetSubtitle.
@@ -1229,12 +1241,6 @@ abstract class WalletUiLocalizations {
   /// **'Done'**
   String get done;
 
-  /// No description provided for @settingsLwsViewKeysButton.
-  ///
-  /// In en, this message translates to:
-  /// **'View'**
-  String get settingsLwsViewKeysButton;
-
   /// No description provided for @settingsDeleteWalletButton.
   ///
   /// In en, this message translates to:
@@ -1247,10 +1253,16 @@ abstract class WalletUiLocalizations {
   /// **'Are you sure you want to delete your wallet? You will lose access to your funds unless you have backed up your recovery phrase. This will not remove your address book and app settings.'**
   String get settingsDeleteWalletDialogText;
 
+  /// Tick box in the Delete Wallet sheet; the button stays off until it is ticked. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'I have my recovery phrase.'**
+  String get settingsDeleteWalletHavePhrase;
+
   /// No description provided for @settingsDeleteWalletDialogDeleteButton.
   ///
   /// In en, this message translates to:
-  /// **'Delete'**
+  /// **'Delete Wallet'**
   String get settingsDeleteWalletDialogDeleteButton;
 
   /// No description provided for @settingsDeleteAddressBookButton.
@@ -1268,7 +1280,7 @@ abstract class WalletUiLocalizations {
   /// No description provided for @settingsDeleteAddressBookDialogDeleteButton.
   ///
   /// In en, this message translates to:
-  /// **'Delete'**
+  /// **'Delete Address Book'**
   String get settingsDeleteAddressBookDialogDeleteButton;
 
   /// No description provided for @settingsAddressBookDeleted.
@@ -1292,7 +1304,7 @@ abstract class WalletUiLocalizations {
   /// Confirm button. Title Case.
   ///
   /// In en, this message translates to:
-  /// **'Delete'**
+  /// **'Delete Address Labels'**
   String get settingsDeleteAddressLabelsDialogDeleteButton;
 
   /// Toast. Sentence case.
@@ -1307,11 +1319,11 @@ abstract class WalletUiLocalizations {
   /// **'Transaction Details'**
   String get txDetailsTitle;
 
-  /// No description provided for @txDetailsCopyHint.
+  /// Row under Amount: what the transaction is worth at the price now, also for an old one. Title Case.
   ///
   /// In en, this message translates to:
-  /// **'tap any value to copy'**
-  String get txDetailsCopyHint;
+  /// **'Value Today'**
+  String get txDetailsValueToday;
 
   /// No description provided for @txDetailsHashLabel.
   ///
@@ -1361,17 +1373,47 @@ abstract class WalletUiLocalizations {
   /// **'Change Recipient'**
   String get txDetailsChangeRecipientLabel;
 
-  /// No description provided for @txDetailsFailed.
+  /// In the details of a payment to this wallet that failed on chain. Sentence case.
   ///
   /// In en, this message translates to:
   /// **'This transaction failed. The funds were not sent.'**
   String get txDetailsFailed;
+
+  /// In the details of a payment from this wallet that failed on chain, by the server's word. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your server says this payment failed, so the recipient was probably not paid. Check with the recipient and a trusted block explorer before you pay again.'**
+  String get txDetailsPaymentFailed;
+
+  /// In the details of a payment that was given up on: it is in no block. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your server has not seen this payment, so it was probably not sent. Check with the recipient before you pay again.'**
+  String get txDetailsNotSeen;
 
   /// No description provided for @txDetailsUnknownStatus.
   ///
   /// In en, this message translates to:
   /// **'This transaction was not confirmed as sent. Check before sending again.'**
   String get txDetailsUnknownStatus;
+
+  /// Button in the details of a transaction that was sent but that the server does not have. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry Sending'**
+  String get txResend;
+
+  /// Above the Retry Sending button. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your server does not have this transaction. Retrying sends the exact same one, so you cannot pay twice.'**
+  String get txResendNote;
+
+  /// Toast after Retry Sending did not work. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Still not confirmed as sent. You can try again.'**
+  String get txResendFailed;
 
   /// No description provided for @lwsKeysTitle.
   ///
@@ -1420,6 +1462,24 @@ abstract class WalletUiLocalizations {
   /// In en, this message translates to:
   /// **'Transactions are irreversible, so make sure that these details match exactly.'**
   String get confirmSendDescription;
+
+  /// Row under Network Fee: amount and fee together. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Total'**
+  String get confirmSendTotal;
+
+  /// Button that sends the payment. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Send {amount}'**
+  String confirmSendButton(String amount);
+
+  /// Button in Send's place while part of Confirm Send is below the edge; brings it up. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'See All Details'**
+  String get confirmSendShowRest;
 
   /// No description provided for @confirmSendHighFeeWarning.
   ///
@@ -1472,7 +1532,7 @@ abstract class WalletUiLocalizations {
   /// No description provided for @addressBookNoContactsDescription.
   ///
   /// In en, this message translates to:
-  /// **'Add your first contact by tapping the + button'**
+  /// **'Add your first contact by tapping the + button.'**
   String get addressBookNoContactsDescription;
 
   /// No description provided for @addressBookEdit.
@@ -1534,6 +1594,18 @@ abstract class WalletUiLocalizations {
   /// In en, this message translates to:
   /// **'To'**
   String get sendToLabel;
+
+  /// Hint in the empty To field, over Paste, Scan and Contacts. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Type OpenAlias or click a button below'**
+  String get sendToHint;
+
+  /// Line under the amount: its value in the other unit, and the price used. value is "≈ $127.21", or "0.25 XMR" while typing dollars.
+  ///
+  /// In en, this message translates to:
+  /// **'{value} at {price}/{coin}'**
+  String sendValueAtRate(String value, String price, String coin);
 
   /// No description provided for @sendPriorityHeading.
   ///
@@ -1600,6 +1672,18 @@ abstract class WalletUiLocalizations {
   /// In en, this message translates to:
   /// **'Couldn\'t verify your funds with this server, so nothing was sent. Try again or use a different server.'**
   String get sendCoinsNotVerifiedError;
+
+  /// Text of a warning sheet when the user sends again after a payment that the server had said it refused turned out to be sent. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'An earlier payment that your server had refused went out after all. Check your history before you pay again.'**
+  String get sendRefusedPaymentWentOutError;
+
+  /// Text of a warning sheet when the user sends again after a payment that the server had said it refused, and the wallet cannot make sure that only one of the two goes through. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your server refused an earlier payment, but it may have gone out anyway. Check with the recipient before you pay again.'**
+  String get sendRefusedPaymentCoinGoneError;
 
   /// No description provided for @torSettingsTitle.
   ///
@@ -1754,7 +1838,7 @@ abstract class WalletUiLocalizations {
   /// No description provided for @homeChartTitle.
   ///
   /// In en, this message translates to:
-  /// **'Balance · 90 days'**
+  /// **'Balance'**
   String get homeChartTitle;
 
   /// No description provided for @homeChartToday.
@@ -1763,23 +1847,17 @@ abstract class WalletUiLocalizations {
   /// **'Today'**
   String get homeChartToday;
 
-  /// No description provided for @homeChartEachCoin.
-  ///
-  /// In en, this message translates to:
-  /// **'Each coin\'s balance'**
-  String get homeChartEachCoin;
-
-  /// No description provided for @homeChartNew.
-  ///
-  /// In en, this message translates to:
-  /// **'New'**
-  String get homeChartNew;
-
   /// No description provided for @homeChartEmpty.
   ///
   /// In en, this message translates to:
   /// **'Your balance over time shows here after your first transaction.'**
   String get homeChartEmpty;
+
+  /// Button in the first row of a coin page's transactions: opens them all in History. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'View All'**
+  String get historyViewAll;
 
   /// No description provided for @homeChecklistTitle.
   ///
@@ -1847,7 +1925,7 @@ abstract class WalletUiLocalizations {
   /// **'Choose whether your home screen shows this checklist, and which steps it reminds you about.'**
   String get securityChecklistSheetSubtitle;
 
-  /// Section label above the Show on Home switch; shown upper-cased. Title Case.
+  /// Section label above the Show on Home switch. Title Case.
   ///
   /// In en, this message translates to:
   /// **'Home Screen'**
@@ -1859,13 +1937,13 @@ abstract class WalletUiLocalizations {
   /// **'Show on Home'**
   String get securityChecklistShowOnHome;
 
-  /// Subtitle of the Show on Home switch: the card leaves once the steps left switched on are done. Sentence case, no period.
+  /// Subtitle of the Show on Home switch: the card leaves once the steps left switched on are done. Sentence case.
   ///
   /// In en, this message translates to:
-  /// **'Until every step you keep below is done'**
+  /// **'Until every step you keep below is done.'**
   String get securityChecklistShowOnHomeDesc;
 
-  /// Section label above one switch per checklist step; shown upper-cased. Title Case.
+  /// Section label above one switch per checklist step. Title Case.
   ///
   /// In en, this message translates to:
   /// **'Remind Me About'**
@@ -1973,17 +2051,17 @@ abstract class WalletUiLocalizations {
   /// **'Optionally label addresses if you want to easily search for transactions involving them.'**
   String get labeledCaption;
 
-  /// Section label over every used address; shown upper-cased. Title Case. kind is subaddress (Monero) or address.
+  /// Section label over every used address. Title Case. kind is subaddress (Monero) or address.
   ///
   /// In en, this message translates to:
-  /// **'{kind, select, subaddress{Used Subaddresses} other{Used Addresses}} · {count}'**
-  String labeledUsedHeader(String kind, int count);
+  /// **'{kind, select, subaddress{Used Subaddresses} other{Used Addresses}}'**
+  String labeledUsedHeader(String kind);
 
-  /// Section label while Hide Unlabeled is on; shown upper-cased. Title Case.
+  /// Section label while Hide Unlabeled is on. Title Case.
   ///
   /// In en, this message translates to:
-  /// **'{kind, select, subaddress{Labeled Subaddresses} other{Labeled Addresses}} · {count}'**
-  String labeledOnlyHeader(String kind, int count);
+  /// **'{kind, select, subaddress{Labeled Subaddresses} other{Labeled Addresses}}'**
+  String labeledOnlyHeader(String kind);
 
   /// Toggle beside the used-address list that hides addresses without a label. Title Case.
   ///
@@ -2033,7 +2111,7 @@ abstract class WalletUiLocalizations {
   /// **'{kind, select, subaddress{Label Subaddress #{index}} other{Label Address #{index}}}'**
   String labelSheetTitle(String kind, int index);
 
-  /// Field label in the label sheet; shown upper-cased. Title Case.
+  /// Field label in the label sheet. Title Case.
   ///
   /// In en, this message translates to:
   /// **'Label'**
@@ -2069,11 +2147,17 @@ abstract class WalletUiLocalizations {
   /// **'Add Label'**
   String get addressDetailAddLabel;
 
-  /// Section label in History's address filter, over the labeled addresses to pick from; shown upper-cased. Title Case.
+  /// Section label in History's address filter, over the labeled addresses to pick from. Title Case.
   ///
   /// In en, this message translates to:
   /// **'Your Labeled Addresses'**
   String get historyFilterLabeledAddresses;
+
+  /// Under the heading of History's Address filter. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Transactions received at this address, or sent to it.'**
+  String get historyFilterAddressHint;
 
   /// Relative time under 45 seconds, after Last used. Lower case, as timeago words it.
   ///
@@ -2279,6 +2363,66 @@ abstract class WalletUiLocalizations {
   /// **'Over HTTPS'**
   String get a11yOverHttps;
 
+  /// Settings row, and the title of its sheet: the marks in the amounts the app shows. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Decimal Separators'**
+  String get numberSeparatorsLabel;
+
+  /// Under the title of the Decimal Separators sheet. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'How amounts are displayed. You can type decimal separators in amount fields, but not digit separators.'**
+  String get numberSeparatorsSheetSubtitle;
+
+  /// Section of the Decimal Separators sheet: the mark before the decimals. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Decimal Separator'**
+  String get decimalSeparatorLabel;
+
+  /// Section of the Decimal Separators sheet: the mark between groups of three digits. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Digit Separator'**
+  String get digitSeparatorLabel;
+
+  /// Choice in the Decimal Separators sheet: the mark in 0.05. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Point'**
+  String get separatorPoint;
+
+  /// Choice in the Decimal Separators sheet: the mark in 1,234. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Comma'**
+  String get separatorComma;
+
+  /// Choice in the Decimal Separators sheet: the (thin) mark in 1 234. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Space'**
+  String get separatorSpace;
+
+  /// Choice in the Decimal Separators sheet: the mark in 1'234. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Apostrophe'**
+  String get separatorApostrophe;
+
+  /// Choice in the Decimal Separators sheet: no mark between groups of digits, 1234.56.
+  ///
+  /// In en, this message translates to:
+  /// **'None'**
+  String get separatorNone;
+
+  /// Under the amount field, when a number has marks between groups of digits (1,234.56) or the decimal separator not chosen in settings. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Please do not use digit group separators. You can change your decimal separator in display settings.'**
+  String get sendAmountFormatError;
+
   /// Settings row under Price Display Settings, and the title of its sheet: hides the last digits of coin amounts worth less than a chosen fiat amount. Title Case.
   ///
   /// In en, this message translates to:
@@ -2303,35 +2447,113 @@ abstract class WalletUiLocalizations {
   /// **'Below {amount}'**
   String trimDecimalsBelow(String amount);
 
-  /// Description of the Off choice. Sentence case fragment.
-  ///
-  /// In en, this message translates to:
-  /// **'Every digit'**
-  String get trimDecimalsEveryDigit;
-
-  /// Description of a Trim Decimals choice while no price or saved digits are known yet. Sentence case fragment.
-  ///
-  /// In en, this message translates to:
-  /// **'Starts once prices load'**
-  String get trimDecimalsWaiting;
-
-  /// Section label over a sample amount per coin at the chosen Trim Decimals level. Title Case.
-  ///
-  /// In en, this message translates to:
-  /// **'At This Setting'**
-  String get trimDecimalsPreviewSection;
-
-  /// Note under the Trim Decimals choices when several coins are priced. Sentence case.
-  ///
-  /// In en, this message translates to:
-  /// **'Each coin trims at its own price.'**
-  String get trimDecimalsEachCoinNote;
-
   /// Note under the Trim Decimals choices while a price has not arrived. Sentence case.
   ///
   /// In en, this message translates to:
   /// **'Prices are still loading. Until they arrive, amounts use the digits saved from the last price, or show every digit.'**
   String get trimDecimalsLoadingNote;
+
+  /// Button. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Try Again'**
+  String get tryAgain;
+
+  /// Title of the screen shown when the app cannot find out at launch whether there is a wallet. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Can\'t Read Your Wallet\'s Files'**
+  String get startupErrorTitle;
+
+  /// Why a wallet did not open: the system refused a file, or the disk is full. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your wallet\'s files can\'t be read right now, or this device is out of storage. Nothing was changed. Free up some space and try again.'**
+  String get walletFilesUnreadable;
+
+  /// Why a wallet did not open. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'This wallet was saved by a newer version of {appName}. Update {appName} to open it.'**
+  String walletFilesNewer(String appName);
+
+  /// Why a wallet did not open. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'This wallet is open in another copy of {appName}. Close that one and try again.'**
+  String walletFilesAlreadyOpen(String appName);
+
+  /// Why a wallet did not open: no password for it, or damaged files. Above the button Restore Wallet. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your wallet\'s files can\'t be opened. You can restore the wallet from its recovery phrase. The files that can\'t be opened stay on this device.'**
+  String get walletFilesWontOpen;
+
+  /// Why a wallet did not open after an update. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'The recovery phrase saved on this device belongs to another wallet than the files of your earlier version of {appName}. Nothing was changed.'**
+  String walletFilesMismatch(String appName);
+
+  /// Why a wallet did not open, in the library's own words. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'Your wallet can\'t be opened. Nothing was changed. The reason given: {reason}'**
+  String walletFilesOther(String reason);
+
+  /// Note on a coin's home, for very old coins and ones their sender locked. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'{amount} can\'t be sent from this app. It isn\'t in your balance.'**
+  String unsendableCoins(String amount);
+
+  /// Title of the notice after an update moved the wallet to new files and not everything matched. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Check Your Balance'**
+  String get walletMoveTitle;
+
+  /// Notice after an update: the totals differ. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'This version of {appName} keeps your wallet in new files. Your balance before the update was {before}. Now it is {now}.'**
+  String walletMoveTotals(String appName, String before, String now);
+
+  /// Notice after an update: the totals agree, but something listed below it was left out. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'This version of {appName} keeps your wallet in new files, and not everything came along.'**
+  String walletMoveLeftOut(String appName);
+
+  /// Notice after an update. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'{amount} can\'t be sent from this app, so it isn\'t in your balance.'**
+  String walletMoveNotSent(String amount);
+
+  /// Notice after an update. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'{amount} is in other accounts of the same recovery phrase, which {appName} doesn\'t show. The official Monero wallet can show and send it.'**
+  String walletMoveOtherAccounts(String amount, String appName);
+
+  /// Notice after an update. names is a list of file names. Sentence case.
+  ///
+  /// In en, this message translates to:
+  /// **'These files of the earlier version weren\'t used and stay on this device: {names}'**
+  String walletMoveUnusedFiles(String names);
+
+  /// Button in the notice after an update: the user agrees with the new balance. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'This Is Right'**
+  String get walletMoveAccept;
+
+  /// Button in the notice after an update: hides it until the next launch. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Not Now'**
+  String get walletMoveLater;
 }
 
 class _WalletUiLocalizationsDelegate extends LocalizationsDelegate<WalletUiLocalizations> {

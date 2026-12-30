@@ -8,6 +8,7 @@ import 'package:wallet_domain/wallet_domain.dart' show WalletIsolate, WalletMana
 import 'package:wallet_infra/wallet_infra.dart';
 
 import 'foreground_sync_service.dart' show isWalletFullySynced, restartForegroundSyncIfRunning;
+import 'incoming_tx_watch.dart';
 import 'sync_handoff.dart';
 import 'wallet_holders.dart';
 
@@ -58,7 +59,9 @@ class ForegroundSyncLink {
            (({exceptToken}) async =>
                WalletManager.closeOrphanedWallets?.call(exceptToken: exceptToken)),
        _ask =
-           ask ?? ((name, message, timeout) => WalletHolders.ask(name, message, timeout: timeout));
+           ask ?? ((name, message, timeout) => WalletHolders.ask(name, message, timeout: timeout)) {
+    _watch = IncomingTxWatch(manager, enabled: () => _serviceRunning && holdsWallets);
+  }
 
   /// The app's wallets.
   final WalletManager manager;
@@ -71,6 +74,23 @@ class ForegroundSyncLink {
   final Future<void> Function({String? exceptToken}) _closeOrphans;
 
   Completer<void>? _released;
+
+  /// Announces a payment as it lands while the app holds the wallets for a
+  /// running service, which announces on its ping only every 30 seconds.
+  late final IncomingTxWatch _watch;
+
+  // When the service last pinged: it pings every 30 seconds while it runs, and
+  // the app announces for it only then.
+  DateTime? _pingedAt;
+  static const _serviceGone = Duration(seconds: 75);
+
+  bool get _serviceRunning {
+    final pingedAt = _pingedAt;
+    return pingedAt != null && _clock().difference(pingedAt) < _serviceGone;
+  }
+
+  /// Stops watching the wallets.
+  void dispose() => _watch.dispose();
 
   // A claim counts as holding for a while, as the open it precedes runs: the
   // service must not take the wallets back before they have loaded.
@@ -122,6 +142,7 @@ class ForegroundSyncLink {
   void onMessage(Object? data) {
     switch (SyncMessage.opOf(data)) {
       case 'ping':
+        _pingedAt = _clock();
         final holds = holdsWallets;
         final active = manager.activeWallets;
         _transport.sendToService(

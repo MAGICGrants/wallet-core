@@ -31,33 +31,23 @@ class HomeCard extends StatelessWidget {
 /// trailing note (a count or a change) on the right.
 class HomeCardTitle extends StatelessWidget {
   final IconData icon;
-  final Color? iconColor;
   final String title;
   final Widget? trailing;
 
-  const HomeCardTitle({
-    super.key,
-    required this.icon,
-    required this.title,
-    this.iconColor,
-    this.trailing,
-  });
+  const HomeCardTitle({super.key, required this.icon, required this.title, this.trailing});
 
   @override
   Widget build(BuildContext context) {
     return Row(
       children: [
-        Icon(icon, size: 18, color: iconColor ?? BrandColors.primaryDeep),
+        Icon(icon, size: 18, color: BrandColors.primaryDeep),
         const SizedBox(width: 8),
         Expanded(
           // The card's heading, so a screen reader can jump between cards.
           child: Semantics(
             container: true,
             header: true,
-            child: Text(
-              title,
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: BrandColors.ink),
-            ),
+            child: Text(title, style: BrandText.section),
           ),
         ),
         ?trailing,
@@ -96,10 +86,13 @@ class HomeProgressBar extends StatelessWidget {
   }
 }
 
-/// Mono caption style used for counts, dates and changes inside home cards.
+/// Counts and dates inside home cards.
+TextStyle get homeCaption => TextStyle(fontSize: 13, height: 1.2, color: BrandColors.inkMuted);
+
+/// A coin's change, an amount, inside home cards.
 TextStyle get homeMonoCaption => TextStyle(
-  fontFamily: 'Ubuntu Mono',
-  fontSize: 13,
+  fontFamily: BrandFonts.mono,
+  fontSize: 14,
   height: 1.2,
   color: BrandColors.inkMuted,
   fontFeatures: const [FontFeature.tabularFigures()],

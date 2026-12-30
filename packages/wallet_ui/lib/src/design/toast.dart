@@ -180,7 +180,7 @@ class _BrandToastCardState extends State<_BrandToastCard> with SingleTickerProvi
                           widget.message,
                           textAlign: TextAlign.center,
                           style: const TextStyle(
-                            fontFamily: 'Ubuntu',
+                            fontFamily: BrandFonts.text,
                             fontSize: 13,
                             height: 1.35,
                             color: BrandColors.onPrimary,

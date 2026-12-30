@@ -127,7 +127,7 @@ class SeedGrid extends StatelessWidget {
   }
 }
 
-/// One bordered seed-word cell: zero-padded index + the word in mono.
+/// One bordered seed-word cell: zero-padded index + the word.
 class _WordCell extends StatelessWidget {
   final int index;
   final String word;
@@ -145,7 +145,7 @@ class _WordCell extends StatelessWidget {
         children: [
           Text(
             index.toString().padLeft(2, '0'),
-            style: BrandText.mono.copyWith(fontSize: 11, color: BrandColors.inkFaint),
+            style: BrandText.caption.copyWith(fontSize: 11, color: BrandColors.inkFaint),
           ),
           const SizedBox(width: BrandSpacing.sm),
           Expanded(
@@ -196,7 +196,10 @@ class SeedBirthdayCard extends StatelessWidget {
             ),
           ),
           const SizedBox(width: BrandSpacing.md),
-          Text(value, style: BrandText.amount),
+          Text(
+            value,
+            style: BrandText.listTitle.copyWith(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
         ],
       ),
     );

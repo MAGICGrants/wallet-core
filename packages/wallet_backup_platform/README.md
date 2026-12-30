@@ -18,18 +18,23 @@ nothing is written anywhere, on the device or off it.
   a migration.
 - **Android:** Auto Backup. The files go to `<app dir>/metadata_backup/`
   (`app_flutter/metadata_backup/`), the one folder the app's backup rules
-  include, and only while the user has this location on. Android copies it
-  about once a night to the user's Google Drive, or to the phone's own backup
-  service (Seedvault on GrapheneOS and CalyxOS), and restores it on install,
-  before the first launch. Turning the location off stops adding files; what
-  is there stays, and Android keeps carrying it. So does a copy Android
+  include, and only while the user has this location on. The phone's backup
+  service copies it about once a day and puts it back on install, before the
+  first launch: Google's to the user's Google account, or Seedvault
+  (GrapheneOS, CalyxOS) to storage the user chose in it. What differs between
+  the two, and what the user has to set up, is in `wallet_backup`'s README,
+  "Android backup: where the copy goes". Seedvault presents every backup to
+  Android as a device-to-device transfer, so the apps' `<device-transfer>` rules
+  apply there and not `<cloud-backup>`: both have to name this one folder.
+  Turning the location off stops adding files; what is there stays, and Android
+  keeps carrying it. So does a copy Android
   restored: nothing reads it while the location is off, and nothing deletes it
   (not Skip on the import screen, saving or importing a file, turning the
   backup off or deleting the wallet). Turning Android backup on
   reads it in; only "Delete the Android Backup Copy", in its card while it is
-  off, removes it. It restores; it does not sync: Android keeps one copy per
-  device and puts it back only when the app is installed, so phones in use
-  never see each other's changes (`wallet_backup`'s README, "Where the backup
+  off, removes it. It restores; it does not sync: each phone has its own copy,
+  put back only when the app is installed, so phones in use never see each
+  other's changes (`wallet_backup`'s README, "Where the backup
   goes"). No Kotlin for this one.
 - **Sync folder, on every platform** (`SyncFolderLocation`): a folder the user
   chooses, meant to be kept in step with their other devices by a folder sync
@@ -66,15 +71,15 @@ nothing is written anywhere, on the device or off it.
 - **Everywhere:** saving the whole backup as one file (the share sheet on a
   phone, a save dialog on a desktop OS) and importing one.
 - **The screens:** Settings > Backup (`MetadataBackupScreen`): the automatic
-  locations as toggles (with the sync folder's folder, status and "Change
-  Folder" in its card while on), and the backup file below them, usable at
+  locations as toggles in one box (with the sync folder's folder, status and
+  "Change Folder" in its row while on), and the backup file below them, usable at
   any time and alongside them. There is no switch of its own: the copy on this device
   is kept only while a location is on, and turning the last one off deletes it,
   leaving iCloud's, Android backup's, every saved file, the wallets and the
   address book. With none on, saving a file or importing one uses the copy for
   that step alone. The only deletes of a
   location's files are its own links, "Delete the iCloud Copy" and "Delete the
-  Android Backup Copy", each shown in its card while that location is off. Then "Import Wallet Data" after
+  Android Backup Copy", each shown in its row while that location is off. Then "Import Wallet Data" after
   a restore from the seed (`ImportWalletDataScreen`, shown by
   `scheduleImportWalletData`), with three choices:
   - *From iCloud / Android Backup:* looks there first without writing
@@ -112,8 +117,9 @@ app's Tor.
    app's name, iCloud container and export file name. Background isolates do
    not install it.
 2. Add `BackupLocalizations.delegate`, route to `MetadataBackupScreen` from
-   Settings, and call `scheduleImportWalletData(context)` just before a
-   restore from the seed leaves for the home screen.
+   Settings, and call `scheduleImportWalletData(context, logo: …)`, with the
+   logo its setup screens show, just before a restore from the seed leaves for
+   the home screen.
 3. **iOS.** In `Runner.entitlements`:
 
    ```xml

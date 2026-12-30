@@ -8,7 +8,6 @@ import 'package:wallet_ui/wallet_ui.dart';
 const _labels = OpenAliasSettingsLabels(
   title: 'OpenAlias Settings',
   subtitle: 'How names are looked up.',
-  modeLabel: 'Mode',
   torOnly: 'Tor-Only',
   torOnlyDesc: 'Names looked up over Tor',
   clearnet: 'Clearnet-Only',

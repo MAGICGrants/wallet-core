@@ -3,8 +3,8 @@ description: "Shared wallet packages for Skylight Wallet and Spice Wallet."
 publish_to: "none"
 
 environment:
-  sdk: 3.13.7
-  flutter: 3.47.9
+  sdk: 3.14.3
+  flutter: 3.50.3
 
 # Dart pub workspaces (Dart >=3.6). One shared lockfile, one `flutter pub get`
 # at the root, packages resolve each other by name without path deps.
@@ -16,6 +16,7 @@ workspace:
   - packages/wallet_backup
   - packages/wallet_backup_platform
   - packages/wallet_monero
+  - packages/wallet_monero_oxide
   - packages/wallet_bitcoin
   - packages/wallet_ethereum
   - packages/wallet_background
@@ -34,20 +35,12 @@ dependency_overrides:
 
   # bitcoin_base names blockchain_utils by BRANCH, so our own SHA pin on it
   # conflicts with bitcoin_base's constraint. An override is the only way to fix
-  # the revision short of forking bitcoin_base — and like hashlib it does
+  # the revision short of forking bitcoin_base — and it does
   # not transit package boundaries, so consuming apps must repeat it.
   blockchain_utils:
     git:
       url: https://github.com/cake-tech/blockchain_utils
-      ref: 59fdf29d72068e0522a96a8953ed7272833a9f57 # cake-update-v2
-
-  # polyseed 0.0.7 calls the two-argument `crc32code(bytes, encoding)`, which
-  # hashlib dropped after 1.19.2. Without this pin the legacy word-list encoder
-  # fails to compile, which takes out every BIP39->legacy Monero seed
-  # conversion. Both app repos already carry the same override; it has to be
-  # repeated here because dependency_overrides do not transit package
-  # boundaries — a consumer of wallet_domain must also declare it.
-  hashlib: 1.19.2
+      ref: eedd36d87466858bad5ad113087d5e2dc01ea411 # cake-update-v2
 
 dev_dependencies:
   flutter_lints: 6.0.0

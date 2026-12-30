@@ -25,13 +25,13 @@ What the text does decides its case, whichever app or package it is in.
 - buttons, links, and tooltips ("Add a Security Key", "Copy Address", "Set Up")
 - choice titles, tabs, segmented options, and filter options ("Built-in Tor", "Primary Address",
   "Any Address")
-- field labels and section labels ("Wallet Password", "Security and Privacy"; section labels show
-  upper-cased)
+- field labels and section headings ("Wallet Password", "Security and Privacy"), shown as written
 
 **Sentence case**, for text that says something:
 
 - descriptions, subtitles, and intro paragraphs
-- choice descriptions and row subtitles ("Bundled with Spice Wallet · recommended")
+- choice descriptions and row subtitles ("Bundled with Spice Wallet."). A recommended choice says so
+  in its title: "Built-in Tor (Recommended)"
 - empty states ("No contacts yet"), status lines ("Connection works", "Checking PIN…"), toasts,
   errors, and warnings
 - input hints, checkbox labels, and the reason the system unlock prompt gives
@@ -42,8 +42,9 @@ or last or belongs to a phrasal verb ("Set Up", "Turn On", "Back Up"). Each part
 follows the same rule ("Clearnet-Only", "Built-in"). Names keep their own casing everywhere: Tor,
 OpenAlias, InviZible, iCloud, BIP39, PIN.
 
-**Punctuation.** Titles, labels, and buttons take no final period; questions keep their "?". A
-fragment, such as a choice description or a row subtitle, takes no period; full sentences do.
+**Punctuation.** Titles, labels, buttons, values, and status lines take no final period; questions
+keep their "?". Every description ends with one, a short one too: under a title, in a row, or under a
+choice ("Follows your device.").
 
 **Lists.** In English, a list of three or more takes a comma before its last "and" or "or" (the
 serial, or Oxford, comma): "your face, fingerprint, or passcode", "Send, confirm, and transaction

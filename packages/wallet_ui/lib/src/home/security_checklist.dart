@@ -17,7 +17,8 @@ enum SecurityStep {
   /// sync folder. A saved backup file does not count.
   autoBackup,
 
-  /// Tor is on, built in or external.
+  /// Tor is on, built in or external, and every server and explorer the user
+  /// set up is reached over it, except one on the local network.
   tor,
 
   /// Neither the price source nor OpenAlias goes over clearnet: each is
@@ -89,11 +90,12 @@ class SecurityChecklistSettings {
 /// refreshes it by itself. The two platform-bound steps are asked through
 /// [autoBackupOn] and [securityKeysOn], which the app supplies from the
 /// packages that own them; either answers null where its step does not apply,
-/// and the step is left out.
+/// and the step is left out. [serversOnTor] comes from the app's wallets.
 class SecurityChecklist extends ChangeNotifier {
   SecurityChecklist({
     required this.autoBackupOn,
     required this.securityKeysOn,
+    required this.serversOnTor,
     this.canVerifySeed,
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now {
@@ -102,6 +104,11 @@ class SecurityChecklist extends ChangeNotifier {
 
   final Future<bool?> Function() autoBackupOn;
   final Future<bool?> Function() securityKeysOn;
+
+  /// Whether no wallet's server or explorer is reached without Tor
+  /// (`CryptoWallet.serverSkipsTor`, `CryptoWallet.explorerSkipsTor`).
+  /// Tor being on says nothing about that: each connection has its own switch.
+  final bool Function() serversOnTor;
 
   /// Whether this wallet has seed words the user can be asked for. False
   /// leaves [SecurityStep.verifySeed] out, for a wallet whose original words
@@ -186,7 +193,7 @@ class SecurityChecklist extends ChangeNotifier {
     return {
       SecurityStep.verifySeed: ?seed,
       SecurityStep.autoBackup: ?backup,
-      SecurityStep.tor: tor.torMode != TorMode.disabled,
+      SecurityStep.tor: tor.torMode != TorMode.disabled && serversOnTor(),
       SecurityStep.privateLookups: fiat != FiatApiMode.clearnet && alias != OpenAliasMode.clearnet,
       SecurityStep.securityKeys: ?keys,
     };

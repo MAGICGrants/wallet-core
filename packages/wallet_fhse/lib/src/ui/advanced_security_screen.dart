@@ -21,14 +21,25 @@ String fullLockLabel(FhseLocalizations i18n, int minutes) =>
 /// The setting's name and explanation. Mobile counts the time in the
 /// background ("Fully lock after"); a desktop OS counts the time without use
 /// ("Lock after"), which covers a window left open as well as one left behind.
-({String label, String description}) fullLockCopy(FhseLocalizations i18n) {
+({String label, String description}) fullLockCopy(FhseLocalizations i18n, {bool? desktop}) {
   final appName = SecurityKeysUi.config.appName;
-  return isDesktopAutoLockPlatform
+  return desktop ?? isDesktopAutoLockPlatform
       ? (label: i18n.desktopAutoLockLabel, description: i18n.desktopAutoLockDescription(appName))
       : (
           label: i18n.securityKeysFullLockLabel,
           description: i18n.securityKeysFullLockDescription(appName),
         );
+}
+
+/// The setting's explanation on its row: [fullLockCopy]'s, and, where a lock
+/// leaves the wallet syncing (phones; a desktop's "Lock after" closes it), what
+/// goes on behind it. Two strings, as the sheet the row opens says only the
+/// first. [desktop] is for tests; the host's otherwise.
+@visibleForTesting
+String fullLockRowDescription(FhseLocalizations i18n, {bool? desktop}) {
+  final onDesktop = desktop ?? isDesktopAutoLockPlatform;
+  final description = fullLockCopy(i18n, desktop: onDesktop).description;
+  return onDesktop ? description : '$description ${i18n.securityKeysBackgroundNote}';
 }
 
 /// Asks for one of the [SecurityKeysPreferences.fullLockMinuteOptions]
@@ -195,8 +206,10 @@ class _AdvancedSecurityScreenState extends State<AdvancedSecurityScreen> {
       iconColor: BrandColors.primaryDeep,
       title: i18n.securityKeysRemoveTitle,
       body: i18n.securityKeysRemoveExplain,
-      confirmLabel: i18n.securityKeysRemoveConfirm,
+      confirmLabel: i18n.securityKeysSetupAgainTitle,
       cancelLabel: i18n.securityKeysCancel,
+      // It opens the setup, which removes nothing until it is finished.
+      confirmColor: BrandColors.primary,
     );
     if (ok && mounted) await _setUp(again: true);
   }
@@ -210,7 +223,7 @@ class _AdvancedSecurityScreenState extends State<AdvancedSecurityScreen> {
       iconColor: BrandColors.error,
       title: i18n.securityKeysTurnOff,
       body: i18n.turnOffBody,
-      confirmLabel: i18n.securityKeysTurnOffConfirm,
+      confirmLabel: i18n.securityKeysTurnOff,
       cancelLabel: i18n.securityKeysCancel,
     );
     if (!ok || !mounted) return;
@@ -287,9 +300,9 @@ class _AdvancedSecurityScreenState extends State<AdvancedSecurityScreen> {
         const SizedBox(height: 18),
         SettingsGroup(
           tiles: [
-            SettingsLinkTile(
+            SettingsActionTile(
               title: i18n.securityKeysTurnOff,
-              titleColor: BrandColors.error,
+              destructive: true,
               onTap: _turningOff ? () {} : _turnOff,
             ),
           ],
@@ -343,6 +356,7 @@ class _AdvancedSecurityScreenState extends State<AdvancedSecurityScreen> {
         ],
         SettingsGroup(
           label: i18n.securityKeysYourKeys,
+          icon: HeadingIcons.keys,
           tiles: [for (final key in state.keys) SecurityKeyTile(record: key)],
         ),
         const SizedBox(height: BrandSpacing.md),
@@ -350,48 +364,33 @@ class _AdvancedSecurityScreenState extends State<AdvancedSecurityScreen> {
         const SizedBox(height: 18),
         SettingsGroup(
           label: i18n.securityKeysLockSection,
+          icon: HeadingIcons.lock,
           tiles: [
             SettingsNavTile(
               title: fullLockCopy(i18n).label,
               value: fullLockLabel(i18n, _fullLockMinutes),
+              description: fullLockRowDescription(i18n),
               onTap: _pickFullLock,
             ),
           ],
         ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(4, BrandSpacing.sm, 4, 0),
-          child: Text(
-            fullLockCopy(i18n).description,
-            style: BrandText.caption.copyWith(color: BrandColors.inkMuted),
-          ),
-        ),
         const SizedBox(height: 18),
         SettingsGroup(
           label: i18n.securityKeysManageSection,
+          icon: HeadingIcons.manage,
           tiles: [
-            SettingsLinkTile(
+            SettingsNavTile(
               title: i18n.securityKeysRemoveTitle,
-              subtitle: i18n.securityKeysRemoveSubtitle,
-              linkLabel: i18n.securityKeysRemoveLink,
+              description: i18n.securityKeysRemoveSubtitle,
               onTap: _removeKey,
             ),
-            SettingsLinkTile(
+            SettingsActionTile(
               title: i18n.securityKeysTurnOff,
-              titleColor: BrandColors.error,
+              destructive: true,
               onTap: _turningOff ? () {} : _turnOff,
             ),
           ],
         ),
-        // Only where a lock leaves the wallet syncing (phones): a desktop's
-        // "Lock after" closes it.
-        if (!isDesktopAutoLockPlatform)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, BrandSpacing.md, 4, 0),
-            child: Text(
-              i18n.securityKeysBackgroundNote,
-              style: BrandText.caption.copyWith(color: BrandColors.inkMuted),
-            ),
-          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(4, BrandSpacing.sm, 4, 0),
           child: Text(

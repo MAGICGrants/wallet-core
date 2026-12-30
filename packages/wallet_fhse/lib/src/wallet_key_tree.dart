@@ -1,7 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:wallet_domain/wallet_domain.dart' show SeedPurpose, SeedSecret, SeedSource;
+import 'package:wallet_domain/wallet_domain.dart'
+    show Bip39Seed, SeedPurpose, SeedSecret, SeedSource;
 
 import 'fhse_native.dart';
 import 'fhse_secret.dart';
@@ -19,8 +20,10 @@ import 'fhse_secret.dart';
 ///
 /// - **polyseed**: `H_32[r_p]("Monero FHSE seed")`, with `r_p` the second
 ///   PBKDF2 block of `polyseed_keygen`, which no wallet uses for keys;
-/// - **BIP39**: `H_32[r]("Monero FHSE seed" ‖ IntToBytes32(a))`, with `r` the
-///   SLIP-21 `Key(m/"Monero")` of the BIP39 seed (passphrase included);
+/// - **BIP39**: SLIP-21 `Key(m/"<the app's label>"/"FHSE seed")` of the BIP39
+///   seed (passphrase included). Wallets made by Skylight 2.3.0 and Spice 1.3.0
+///   have `H_32[r]("Monero FHSE seed" ‖ IntToBytes32(a))`, with `r` the SLIP-21
+///   `Key(m/"Monero")`, and keep it ([releasedFhseSeedFor]);
 /// - **25-word legacy**: nothing. That seed *is* the spend key, whose public
 ///   key is in the address, so anything derived from it falls to a
 ///   discrete-log solver. Such a wallet gets a random FHSE seed instead.
@@ -36,6 +39,11 @@ class WalletKeyTree {
     if (!isSeedDerived(seed)) return random(fhseSecretLength);
     return SeedSecret.derive(seed, SeedPurpose.fhse);
   }
+
+  /// `s_f` as Skylight 2.3.0 and Spice 1.3.0 derived it, where that was another
+  /// one: for a BIP39 phrase. Null elsewhere.
+  static Future<Uint8List?> releasedFhseSeedFor(SeedSource seed) async =>
+      seed is Bip39Seed ? await SeedSecret.deriveAsReleased(seed, SeedPurpose.fhse) : null;
 
   /// Whether [seed] determines the FHSE seed; false means it is random and
   /// exists only in this wallet's files.

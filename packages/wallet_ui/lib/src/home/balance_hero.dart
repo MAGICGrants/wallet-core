@@ -3,7 +3,6 @@ import 'package:wallet_fiat/wallet_fiat.dart' show FiatRateModel;
 
 import '../design/balance_text.dart';
 import '../design/brand.dart';
-import '../design/section_header.dart';
 import '../l10n/ui_strings.dart';
 import '../wallet/format.dart';
 
@@ -26,7 +25,7 @@ class AllocationSlice {
 /// with no single coin to show ([coinText] null, several coins), the hero
 /// leaves the number out and shows only [footer].
 class HomeBalanceHero extends StatelessWidget {
-  /// Small caps label above the number ("Total balance"); null for none.
+  /// Above the number ("Total Balance"); null for none.
   final String? label;
   final FiatRateModel fiatRate;
 
@@ -53,7 +52,7 @@ class HomeBalanceHero extends StatelessWidget {
   static TextStyle get _big => BrandText.balance.copyWith(fontSize: 40, letterSpacing: -0.8);
 
   static TextStyle get _sub => TextStyle(
-    fontFamily: 'Ubuntu Mono',
+    fontFamily: BrandFonts.mono,
     fontSize: 15,
     height: 1,
     color: BrandColors.inkMuted,
@@ -94,7 +93,16 @@ class HomeBalanceHero extends StatelessWidget {
           // text around it.
           Semantics(
             container: true,
-            child: SectionHeader(label: label!, padding: EdgeInsets.zero),
+            header: true,
+            child: Text(
+              label!,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+                height: 18 / 14,
+                color: BrandColors.inkMuted,
+              ),
+            ),
           ),
           const SizedBox(height: 10),
         ],
@@ -201,7 +209,10 @@ class AllocationBar extends StatelessWidget {
                     const SizedBox(width: 6),
                     Text(shown[i].label, style: BrandText.caption.copyWith(fontSize: 13)),
                     const SizedBox(width: 4),
-                    Text('${percents[i]}%', style: BrandText.mono.copyWith(color: BrandColors.ink)),
+                    Text(
+                      '${percents[i]}%',
+                      style: BrandText.caption.copyWith(fontSize: 13, color: BrandColors.ink),
+                    ),
                   ],
                 ),
               ),

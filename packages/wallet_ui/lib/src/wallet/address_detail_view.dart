@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 
+import 'format.dart';
 import '../design/brand.dart';
 import '../design/brand_button.dart';
 import '../design/brand_card.dart';
@@ -151,6 +151,7 @@ class AddressDetailContent extends StatelessWidget {
               child: BrandButton.secondary(
                 label: strings.addressDetailTransactions,
                 icon: Icons.history,
+                dense: true,
                 onPressed: onTransactions,
               ),
             ),
@@ -161,6 +162,7 @@ class AddressDetailContent extends StatelessWidget {
                     ? strings.addressDetailAddLabel
                     : strings.addressDetailEditLabel,
                 icon: Icons.edit_outlined,
+                dense: true,
                 onPressed: onEditLabel,
               ),
             ),
@@ -205,17 +207,21 @@ class _Stats extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Default symbols only: initializeDateFormatting is not wired, as for the
-    // tx details sheet's date.
-    final last = DateFormat('d MMM yyyy')
-        .format(DateTime.fromMillisecondsSinceEpoch(used.lastUsed * 1000));
+    final last = formatDate(
+      DateTime.fromMillisecondsSinceEpoch(used.lastUsed * 1000),
+      locale: dateLocaleOf(context),
+    );
     return BrandCard(
       padding: EdgeInsets.zero,
       child: IntrinsicHeight(
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _stat(strings.coinHomeReceived, labeledAddressTotal(used.receivedBaseUnits, coin)),
+            _stat(
+              strings.coinHomeReceived,
+              labeledAddressTotal(used.receivedBaseUnits, coin),
+              mono: true,
+            ),
             VerticalDivider(width: 1, thickness: 1, color: BrandColors.hairline),
             _stat(strings.addressDetailTransactions, '${used.txCount}'),
             VerticalDivider(width: 1, thickness: 1, color: BrandColors.hairline),
@@ -226,7 +232,7 @@ class _Stats extends StatelessWidget {
     );
   }
 
-  Widget _stat(String label, String value) => Expanded(
+  Widget _stat(String label, String value, {bool mono = false}) => Expanded(
     child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
       child: Column(
@@ -237,7 +243,12 @@ class _Stats extends StatelessWidget {
           FittedBox(
             fit: BoxFit.scaleDown,
             alignment: Alignment.centerLeft,
-            child: Text(value, style: BrandText.amount.copyWith(fontSize: 14)),
+            child: Text(
+              value,
+              style: mono
+                  ? BrandText.amount
+                  : BrandText.listTitle.copyWith(fontSize: 14, fontWeight: FontWeight.w700),
+            ),
           ),
         ],
       ),

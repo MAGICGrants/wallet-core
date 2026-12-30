@@ -16,14 +16,21 @@ Future<Uint8List> _blob({String plaintext = _plaintext, String password = _passw
 
 void main() {
   setUpAll(() {
-    // `package:webcrypto` needs a host BoringSSL build to run under
-    // `flutter test`. Substitute the pure-Dart backend, which pbkdf2_test.dart
-    // proves byte-identical against published vectors.
+    // The production backend needs a native library. Substitute the pure-Dart
+    // one, which pbkdf2_test.dart proves byte-identical against published
+    // vectors.
     WalletFileCrypto.kdf = const PointyCastlePbkdf2();
   });
 
   tearDownAll(() {
-    WalletFileCrypto.kdf = const WebCryptoPbkdf2();
+    WalletFileCrypto.kdf = null;
+  });
+
+  test('with no backend set, asking for it throws instead of failing a decrypt', () {
+    final set = WalletFileCrypto.kdf;
+    WalletFileCrypto.kdf = null;
+    addTearDown(() => WalletFileCrypto.kdf = set);
+    expect(() => WalletFileCrypto.kdf, throwsStateError);
   });
 
   group('round trip', () {

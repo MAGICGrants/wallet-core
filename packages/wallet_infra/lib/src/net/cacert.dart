@@ -14,14 +14,23 @@ const caBundleAssetKey = 'packages/wallet_infra/assets/cacert.pem';
 /// The one trust store for TLS to a Monero server (an LWS or a node), on every
 /// platform and in both the native library and Dart.
 ///
-/// The native library links its own OpenSSL, which cannot see the Android or
-/// iOS certificate store and whose compiled-in default location holds nothing
-/// on a user's machine. It is therefore always handed this bundle as a file.
+/// A light-wallet server is sent the view key, and a node sees which outputs
+/// the wallet asks about, so these connections trust one known set of roots
+/// rather than whatever each device's store holds: the same set on every
+/// platform, including older Androids whose store lacks newer roots, and never
+/// a root that only the device trusts (an enterprise or antivirus inspection
+/// root, one installed by device management).
+///
+/// The native library is handed this bundle as a file ([path]) and trusts
+/// nothing else: it has no roots of its own and fails closed without it.
 /// Dart's own requests to the same server (the connection probe, the
 /// subaddress registration) trust the same set through [securityContext], so
-/// a server the probe accepts is one the wallet can reach, and a root that only
-/// the OS trusts (an enterprise or antivirus inspection root) is trusted by
-/// neither.
+/// a server the probe accepts is one the wallet can reach.
+///
+/// Mozilla adds and distrusts roots every few months, and an installed app
+/// keeps the set it shipped with: refresh it at least yearly
+/// (`scripts/update-cacert.sh`); `test/cacert_test.dart` fails, when run with
+/// `CHECK_CACERT_AGE=1` as the nightly job does, once it is 400 days old.
 class CaBundle {
   CaBundle._();
 

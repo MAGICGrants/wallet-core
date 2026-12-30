@@ -13,6 +13,9 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get restoreWalletTitle => 'Restaurar Carteira';
 
   @override
+  String get restorePhraseTitle => 'Insira Sua Frase de Recuperação';
+
+  @override
   String get verifySeedTitle => 'Verificar Frase de Recuperação';
 
   @override
@@ -105,16 +108,19 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get torChoiceTitle => 'Configuração da Conexão Tor';
 
   @override
+  String get torChoiceBuiltInTitle => 'Tor Integrado (Recomendado)';
+
+  @override
   String torChoiceBuiltInDesc(String appName) {
-    return 'Incluído na $appName Wallet · recomendado';
+    return 'Incluído na $appName Wallet.';
   }
 
   @override
-  String get torChoiceExternalDesc => 'Orbot, ou um daemon que você mesmo executa';
+  String get torChoiceExternalDesc => 'Orbot, ou um daemon que você mesmo executa.';
 
   @override
   String get torChoiceNoTorDesc =>
-      'Os servidores aos quais você se conecta podem ver seu endereço IP';
+      'Os servidores aos quais você se conecta podem ver seu endereço IP.';
 
   @override
   String get torChoiceTestFailed => 'Falha no teste';
@@ -175,22 +181,22 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get fiatApiSetupTitle => 'Configuração de Exibição de Preços';
 
   @override
-  String get fiatApiSettingsModeLabel => 'Modo';
+  String get fiatApiSettingsModeTorOnly => 'Somente Tor';
 
   @override
-  String get fiatApiSettingsModeTorOnly => 'Somente Tor';
+  String get torOnlyChoiceTitle => 'Somente Tor (Recomendado)';
 
   @override
   String get fiatApiSettingsModeDisabled => 'Desativado';
 
   @override
-  String get fiatModeTorOnlyDesc => 'Preços buscados pelo Tor · recomendado';
+  String get fiatModeTorOnlyDesc => 'Preços buscados pelo Tor.';
 
   @override
-  String get fiatModeClearnetDesc => 'Não privado, o servidor de preços vê seu endereço IP';
+  String get fiatModeClearnetDesc => 'Não privado, o servidor de preços vê seu endereço IP.';
 
   @override
-  String get fiatModeDisabledDesc => 'Sem preços; saldos exibidos apenas em cripto';
+  String get fiatModeDisabledDesc => 'Sem preços; saldos exibidos apenas em cripto.';
 
   @override
   String get settingsOpenAliasSettingsLabel => 'Configurações do OpenAlias';
@@ -200,14 +206,14 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
       'Como nomes como nome@exemplo.com são consultados quando você envia.';
 
   @override
-  String get openAliasModeTorOnlyDesc => 'Nomes consultados pelo Tor · recomendado';
+  String get openAliasModeTorOnlyDesc => 'Nomes consultados pelo Tor.';
 
   @override
   String get openAliasModeClearnetDesc =>
-      'Não privado, os servidores DNS veem seu endereço IP e o nome';
+      'Não privado, os servidores DNS veem seu endereço IP e o nome.';
 
   @override
-  String get openAliasModeDisabledDesc => 'Sem consultas; envie apenas para endereços';
+  String get openAliasModeDisabledDesc => 'Sem consultas; envie apenas para endereços.';
 
   @override
   String get fiatApiSettingsDisplayCurrencyLabel => 'Moeda de Exibição';
@@ -236,6 +242,12 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get createWalletConfirmPasswordHint => 'Confirme sua senha';
 
   @override
+  String get createWalletPasswordLabel => 'Digite Sua Senha';
+
+  @override
+  String get createWalletConfirmPasswordLabel => 'Confirme Sua Senha';
+
+  @override
   String get passwordTooShortError => 'A senha deve ter pelo menos 8 caracteres.';
 
   @override
@@ -261,7 +273,7 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get generateSeedBirthdayLabel => 'Aniversário da Carteira';
 
   @override
-  String get generateSeedBirthdayReason => 'Onde uma futura restauração começa a escanear';
+  String get generateSeedBirthdayReason => 'Onde uma futura restauração começa a escanear.';
 
   @override
   String get onboardingPriceNoteRatesOnly =>
@@ -313,7 +325,7 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get restoreWalletScanFrom => 'Escanear a Partir de';
 
   @override
-  String get restoreWalletScanFromReason => 'Ignore o histórico irrelevante para economizar tempo';
+  String get restoreWalletScanFromReason => 'Ignore o histórico irrelevante para economizar tempo.';
 
   @override
   String get restoreWalletNotSet => 'Não definido';
@@ -332,7 +344,7 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
       'Escanear tudo. Mais lento nesta configuração inicial, mas não depois. Sempre completo.';
 
   @override
-  String get restoreScanFromStart => 'Genesis';
+  String get restoreScanFromStart => 'Tudo';
 
   @override
   String get restoreScanDone => 'Concluir';
@@ -438,9 +450,6 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   }
 
   @override
-  String get coinHomeActivityTitle => 'Atividade';
-
-  @override
   String get coinHomeSwap => 'Trocar';
 
   @override
@@ -507,7 +516,7 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get sendTitle => 'Enviar';
 
   @override
-  String get sendSendButton => 'Enviar';
+  String get sendSendButton => 'Revisar';
 
   @override
   String get sendTransactionSuccessfullySent => 'Transação enviada com sucesso!';
@@ -607,10 +616,10 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get settingsThemeDark => 'Escuro';
 
   @override
-  String get settingsThemeDarkDesc => 'Fundo escuro, melhor à noite';
+  String get settingsThemeDarkDesc => 'Fundo escuro, melhor à noite.';
 
   @override
-  String get settingsThemeSystemDesc => 'Segue o seu telefone';
+  String get settingsThemeSystemDesc => 'Segue o seu dispositivo.';
 
   @override
   String get settingsThemeSheetSubtitle => 'Escolha um tema que combine com seu estilo.';
@@ -628,9 +637,6 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get done => 'Concluir';
 
   @override
-  String get settingsLwsViewKeysButton => 'Ver';
-
-  @override
   String get settingsDeleteWalletButton => 'Excluir Carteira';
 
   @override
@@ -638,7 +644,10 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
       'Tem certeza que deseja excluir sua carteira? Você perderá acesso à seus fundos, a menos que tenha anotado sua frase de recuperação. Isso não remove sua lista de contatos nem as configurações do app.';
 
   @override
-  String get settingsDeleteWalletDialogDeleteButton => 'Excluir';
+  String get settingsDeleteWalletHavePhrase => 'Tenho minha frase de recuperação.';
+
+  @override
+  String get settingsDeleteWalletDialogDeleteButton => 'Excluir Carteira';
 
   @override
   String get settingsDeleteAddressBookButton => 'Excluir Lista de Contatos';
@@ -648,7 +657,7 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
       'Tem certeza que deseja excluir sua lista de contatos? Se o backup automático estiver ligado, ela também será excluída desses backups automáticos.';
 
   @override
-  String get settingsDeleteAddressBookDialogDeleteButton => 'Excluir';
+  String get settingsDeleteAddressBookDialogDeleteButton => 'Excluir Lista de Contatos';
 
   @override
   String get settingsAddressBookDeleted => 'Lista de contatos excluída';
@@ -661,7 +670,7 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
       'Tem certeza que deseja excluir seus rótulos de endereço? Se o backup automático estiver ligado, eles também serão excluídos desses backups automáticos.';
 
   @override
-  String get settingsDeleteAddressLabelsDialogDeleteButton => 'Excluir';
+  String get settingsDeleteAddressLabelsDialogDeleteButton => 'Excluir Rótulos de Endereço';
 
   @override
   String get settingsAddressLabelsDeleted => 'Rótulos de endereço excluídos';
@@ -670,7 +679,7 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get txDetailsTitle => 'Detalhes da Transação';
 
   @override
-  String get txDetailsCopyHint => 'toque em qualquer valor para copiar';
+  String get txDetailsValueToday => 'Valor Hoje';
 
   @override
   String get txDetailsHashLabel => 'Hash';
@@ -700,8 +709,26 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get txDetailsFailed => 'Esta transação falhou. Os fundos não foram enviados.';
 
   @override
+  String get txDetailsPaymentFailed =>
+      'Seu servidor informa que este pagamento falhou, então o destinatário provavelmente não foi pago. Verifique com o destinatário e em um explorador de blocos confiável antes de pagar novamente.';
+
+  @override
+  String get txDetailsNotSeen =>
+      'Seu servidor não viu este pagamento, então ele provavelmente não foi enviado. Verifique com o destinatário antes de pagar novamente.';
+
+  @override
   String get txDetailsUnknownStatus =>
       'Esta transação não foi confirmada como enviada. Verifique antes de enviar novamente.';
+
+  @override
+  String get txResend => 'Tentar Enviar Novamente';
+
+  @override
+  String get txResendNote =>
+      'Seu servidor não tem esta transação. Tentar novamente envia exatamente a mesma, então você não pode pagar duas vezes.';
+
+  @override
+  String get txResendFailed => 'Ainda não confirmada como enviada. Você pode tentar novamente.';
 
   @override
   String get lwsKeysTitle => 'Chaves do LWS';
@@ -728,6 +755,17 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   @override
   String get confirmSendDescription =>
       'As transações são irreversíveis, então verifique se estes detalhes correspondem exatamente.';
+
+  @override
+  String get confirmSendTotal => 'Total';
+
+  @override
+  String confirmSendButton(String amount) {
+    return 'Enviar $amount';
+  }
+
+  @override
+  String get confirmSendShowRest => 'Ver Todos os Detalhes';
 
   @override
   String confirmSendHighFeeWarning(String percent) {
@@ -758,7 +796,8 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get addressBookSearchHint => 'Pesquisar contatos...';
 
   @override
-  String get addressBookNoContactsDescription => 'Adicione seu primeiro contato tocando no botão +';
+  String get addressBookNoContactsDescription =>
+      'Adicione seu primeiro contato tocando no botão +.';
 
   @override
   String get addressBookEdit => 'Editar';
@@ -791,6 +830,14 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
 
   @override
   String get sendToLabel => 'Para';
+
+  @override
+  String get sendToHint => 'Digite um OpenAlias ou use um botão abaixo';
+
+  @override
+  String sendValueAtRate(String value, String price, String coin) {
+    return '$value a $price/$coin';
+  }
 
   @override
   String get sendPriorityHeading => 'Prioridade';
@@ -826,6 +873,14 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   @override
   String get sendCoinsNotVerifiedError =>
       'Não foi possível verificar seus fundos com este servidor, então nada foi enviado. Tente novamente ou use outro servidor.';
+
+  @override
+  String get sendRefusedPaymentWentOutError =>
+      'Um pagamento anterior que seu servidor havia recusado foi enviado mesmo assim. Verifique seu histórico antes de pagar novamente.';
+
+  @override
+  String get sendRefusedPaymentCoinGoneError =>
+      'Seu servidor recusou um pagamento anterior, mas ele pode ter sido enviado mesmo assim. Verifique com o destinatário antes de pagar novamente.';
 
   @override
   String get torSettingsTitle => 'Configurações do Tor';
@@ -924,20 +979,17 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   }
 
   @override
-  String get homeChartTitle => 'Saldo · 90 dias';
+  String get homeChartTitle => 'Saldo';
 
   @override
   String get homeChartToday => 'Hoje';
 
   @override
-  String get homeChartEachCoin => 'Saldo de cada moeda';
-
-  @override
-  String get homeChartNew => 'Novo';
-
-  @override
   String get homeChartEmpty =>
       'Seu saldo ao longo do tempo aparece aqui após sua primeira transação.';
+
+  @override
+  String get historyViewAll => 'Ver Tudo';
 
   @override
   String get homeChecklistTitle => 'Proteja Sua Carteira';
@@ -983,7 +1035,7 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
 
   @override
   String get securityChecklistShowOnHomeDesc =>
-      'Até que todas as etapas que você mantiver abaixo estejam concluídas';
+      'Até que todas as etapas que você mantiver abaixo estejam concluídas.';
 
   @override
   String get securityChecklistStepsSection => 'Lembretes';
@@ -1062,21 +1114,21 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
       'Rotule endereços, se quiser, para encontrar facilmente as transações que os envolvem.';
 
   @override
-  String labeledUsedHeader(String kind, int count) {
+  String labeledUsedHeader(String kind) {
     String _temp0 = intl.Intl.selectLogic(kind, {
       'subaddress': 'Subendereços Usados',
       'other': 'Endereços Usados',
     });
-    return '$_temp0 · $count';
+    return '$_temp0';
   }
 
   @override
-  String labeledOnlyHeader(String kind, int count) {
+  String labeledOnlyHeader(String kind) {
     String _temp0 = intl.Intl.selectLogic(kind, {
       'subaddress': 'Subendereços Rotulados',
       'other': 'Endereços Rotulados',
     });
-    return '$_temp0 · $count';
+    return '$_temp0';
   }
 
   @override
@@ -1157,6 +1209,10 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
 
   @override
   String get historyFilterLabeledAddresses => 'Seus Endereços Rotulados';
+
+  @override
+  String get historyFilterAddressHint =>
+      'Transações recebidas neste endereço ou enviadas para ele.';
 
   @override
   String get timeAgoMoment => 'há alguns segundos';
@@ -1279,6 +1335,38 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   String get a11yOverHttps => 'Via HTTPS';
 
   @override
+  String get numberSeparatorsLabel => 'Separadores Decimais';
+
+  @override
+  String get numberSeparatorsSheetSubtitle =>
+      'Como os valores são exibidos. Você pode digitar separadores decimais nos campos de valor, mas não separadores de milhar.';
+
+  @override
+  String get decimalSeparatorLabel => 'Separador Decimal';
+
+  @override
+  String get digitSeparatorLabel => 'Separador de Milhar';
+
+  @override
+  String get separatorPoint => 'Ponto';
+
+  @override
+  String get separatorComma => 'Vírgula';
+
+  @override
+  String get separatorSpace => 'Espaço';
+
+  @override
+  String get separatorApostrophe => 'Apóstrofo';
+
+  @override
+  String get separatorNone => 'Nenhum';
+
+  @override
+  String get sendAmountFormatError =>
+      'Por favor, não use separadores de milhar. Você pode mudar o separador decimal nas configurações de exibição.';
+
+  @override
   String get trimDecimalsLabel => 'Reduzir Casas Decimais';
 
   @override
@@ -1294,18 +1382,79 @@ class WalletUiLocalizationsPt extends WalletUiLocalizations {
   }
 
   @override
-  String get trimDecimalsEveryDigit => 'Todos os dígitos';
-
-  @override
-  String get trimDecimalsWaiting => 'Começa quando os preços carregarem';
-
-  @override
-  String get trimDecimalsPreviewSection => 'Nesta Configuração';
-
-  @override
-  String get trimDecimalsEachCoinNote => 'Cada moeda é reduzida conforme seu próprio preço.';
-
-  @override
   String get trimDecimalsLoadingNote =>
       'Os preços ainda estão carregando. Até lá, os valores usam os dígitos salvos do último preço, ou mostram todos os dígitos.';
+
+  @override
+  String get tryAgain => 'Tentar Novamente';
+
+  @override
+  String get startupErrorTitle => 'Não Foi Possível Ler os Arquivos da Sua Carteira';
+
+  @override
+  String get walletFilesUnreadable =>
+      'Os arquivos da sua carteira não podem ser lidos agora, ou este dispositivo está sem espaço. Nada foi alterado. Libere espaço e tente novamente.';
+
+  @override
+  String walletFilesNewer(String appName) {
+    return 'Esta carteira foi salva por uma versão mais recente do $appName. Atualize o $appName para abri-la.';
+  }
+
+  @override
+  String walletFilesAlreadyOpen(String appName) {
+    return 'Esta carteira está aberta em outra cópia do $appName. Feche a outra cópia e tente novamente.';
+  }
+
+  @override
+  String get walletFilesWontOpen =>
+      'Os arquivos da sua carteira não podem ser abertos. Você pode restaurar a carteira a partir da frase de recuperação dela. Os arquivos que não podem ser abertos permanecem neste dispositivo.';
+
+  @override
+  String walletFilesMismatch(String appName) {
+    return 'A frase de recuperação salva neste dispositivo é de uma carteira diferente da dos arquivos da sua versão anterior do $appName. Nada foi alterado.';
+  }
+
+  @override
+  String walletFilesOther(String reason) {
+    return 'Sua carteira não pode ser aberta. Nada foi alterado. O motivo informado: $reason';
+  }
+
+  @override
+  String unsendableCoins(String amount) {
+    return '$amount não podem ser enviados por este app. Não estão no seu saldo.';
+  }
+
+  @override
+  String get walletMoveTitle => 'Confira Seu Saldo';
+
+  @override
+  String walletMoveTotals(String appName, String before, String now) {
+    return 'Esta versão do $appName guarda sua carteira em novos arquivos. Seu saldo antes da atualização era $before. Agora é $now.';
+  }
+
+  @override
+  String walletMoveLeftOut(String appName) {
+    return 'Esta versão do $appName guarda sua carteira em novos arquivos, e nem tudo foi levado para eles.';
+  }
+
+  @override
+  String walletMoveNotSent(String amount) {
+    return '$amount não podem ser enviados por este app, então não estão no seu saldo.';
+  }
+
+  @override
+  String walletMoveOtherAccounts(String amount, String appName) {
+    return '$amount estão em outras contas da mesma frase de recuperação, que o $appName não mostra. A carteira oficial do Monero pode mostrá-los e enviá-los.';
+  }
+
+  @override
+  String walletMoveUnusedFiles(String names) {
+    return 'Estes arquivos da versão anterior não foram usados e permanecem neste dispositivo: $names';
+  }
+
+  @override
+  String get walletMoveAccept => 'Está Certo';
+
+  @override
+  String get walletMoveLater => 'Agora Não';
 }

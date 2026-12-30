@@ -12,6 +12,8 @@ import '../icloud_location.dart';
 import '../l10n/backup_localizations.dart';
 import '../setup.dart';
 import '../sync_folder_location.dart';
+import 'backed_up_card.dart';
+import 'backup_place_row.dart';
 
 /// Settings > Backup: the automatic places a backup can go, each a toggle
 /// (iCloud on iOS, Android backup on Android, a sync folder everywhere, and
@@ -267,7 +269,7 @@ class _MetadataBackupScreenState extends State<MetadataBackupScreen> {
       iconColor: BrandColors.error,
       title: i18n.backupDeleteICloud,
       body: i18n.backupDeleteICloudBody,
-      confirmLabel: i18n.backupDeleteConfirm,
+      confirmLabel: i18n.backupDeleteICloud,
       cancelLabel: i18n.backupCancel,
     );
     if (!ok || !mounted) return;
@@ -286,7 +288,7 @@ class _MetadataBackupScreenState extends State<MetadataBackupScreen> {
       iconColor: BrandColors.error,
       title: i18n.backupDeleteAndroid,
       body: i18n.backupDeleteAndroidBody,
-      confirmLabel: i18n.backupDeleteConfirm,
+      confirmLabel: i18n.backupDeleteAndroid,
       cancelLabel: i18n.backupCancel,
     );
     if (!ok || !mounted) return;
@@ -297,11 +299,11 @@ class _MetadataBackupScreenState extends State<MetadataBackupScreen> {
     });
   }
 
-  /// A red link inside a place's card, for deleting its copy.
+  /// A red link inside a place's row, for deleting its copy.
   Widget _deleteLink(String label, VoidCallback onPressed) =>
       _link(label, onPressed, color: BrandColors.error);
 
-  /// A link inside a place's card.
+  /// A link inside a place's row.
   Widget _link(String label, VoidCallback onPressed, {Color? color}) => TextButton(
     style: TextButton.styleFrom(
       padding: EdgeInsets.zero,
@@ -327,6 +329,19 @@ class _MetadataBackupScreenState extends State<MetadataBackupScreen> {
     if (s.awaitingConfirmation > 0) return i18n.backupStatusAwaiting;
     return i18n.backupStatusUpToDate;
   }
+
+  /// Whether [id] was reached and has every file.
+  bool _upToDate(String id) {
+    final s = _service!.statusOf(id);
+    return s.available != false &&
+        s.lastError == null &&
+        s.pendingUploads == 0 &&
+        s.awaitingConfirmation == 0;
+  }
+
+  /// The first line of the Automatic and Manual boxes.
+  Widget _boxHeader(String label, IconData icon) =>
+      SectionHeader(label: label, icon: icon, padding: const EdgeInsets.fromLTRB(16, 14, 16, 2));
 
   Widget _note(String text) => Padding(
     padding: const EdgeInsets.fromLTRB(4, BrandSpacing.sm, 4, 0),
@@ -387,9 +402,7 @@ class _MetadataBackupScreenState extends State<MetadataBackupScreen> {
         break;
     }
 
-    final lastSync = service.lastSync;
     final report = service.lastRestoreReport;
-    final unrecorded = service.unrecordedOutgoingCount;
     final hasICloud = service.locations.any((c) => c.location.id == ICloudLocation.locationId);
     final iCloudOn = _enabled[ICloudLocation.locationId] ?? false;
     // A copy made while it was on stays in iCloud until deleted. Not offered
@@ -397,7 +410,9 @@ class _MetadataBackupScreenState extends State<MetadataBackupScreen> {
     final canDeleteICloud = Platform.isIOS && hasICloud && !iCloudOn;
     final autoId = MetadataBackupSetup.autoBackupLocationId;
     final hasAuto = service.locations.any((c) => c.location.id == autoId);
-    final autoBytes = hasAuto ? service.statusOf(autoId).bytes ?? 0 : 0;
+    final autoOn = _enabled[autoId] ?? false;
+    final autoLarge =
+        hasAuto && (service.statusOf(autoId).bytes ?? 0) > MetadataBackupSetup.autoBackupWarnBytes;
     final syncFolder = _syncFolder;
     final syncOn = syncFolder != null && (_enabled[syncFolder.id] ?? false);
 
@@ -423,146 +438,152 @@ class _MetadataBackupScreenState extends State<MetadataBackupScreen> {
         ),
       ),
       if (_on) ...[
-        const SizedBox(height: BrandSpacing.md),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 4),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                i18n.backupSummary(
-                  service.paymentCount,
-                  service.contactCount,
-                  service.addressLabelCount,
-                ),
-                style: BrandText.listTitle,
+        const SizedBox(height: 18),
+        BackedUpCard(
+          payments: service.paymentCount,
+          contacts: service.contactCount,
+          labels: service.addressLabelCount,
+          saved: [
+            for (final MapEntry(key: id, value: on) in _enabled.entries)
+              if (on) id,
+          ].any(_upToDate),
+          checkedAt: service.lastSync,
+          unrecorded: service.unrecordedOutgoingCount,
+        ),
+      ],
+      const SizedBox(height: 18),
+      ListCard(
+        radius: 18,
+        header: _boxHeader(i18n.backupAutomaticSection, HeadingIcons.automatic),
+        children: [
+          if (hasICloud)
+            BackupPlaceRow(
+              icon: Icons.cloud_outlined,
+              title: i18n.backupICloud,
+              description: i18n.backupICloudDescription,
+              trailing: BrandSwitch(
+                value: iCloudOn,
+                onChanged: (v) => _setLocation(ICloudLocation.locationId, v),
               ),
-              if (lastSync != null)
-                Text(
-                  i18n.backupLastChecked(
-                    MaterialLocalizations.of(context)
-                        .formatTimeOfDay(TimeOfDay.fromDateTime(lastSync)),
-                  ),
-                  style: BrandText.caption.copyWith(color: BrandColors.inkMuted),
+              child: iCloudOn || canDeleteICloud
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (iCloudOn) status(ICloudLocation.locationId),
+                        if (canDeleteICloud) _deleteLink(i18n.backupDeleteICloud, _deleteICloud),
+                      ],
+                    )
+                  : null,
+            ),
+          if (hasAuto)
+            BackupPlaceRow(
+              icon: Icons.backup_outlined,
+              title: i18n.backupAndroid,
+              description: i18n.backupAndroidDescription,
+              trailing: BrandSwitch(value: autoOn, onChanged: (v) => _setLocation(autoId, v)),
+              child: autoOn || _autoLeftover || autoLarge
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (autoOn) status(autoId),
+                        if (autoLarge) Text(i18n.backupAndroidLarge, style: BrandText.caption),
+                        // Files in Android backup while it is off: they stay,
+                        // and Android keeps carrying them, until deleted here.
+                        if (!autoOn && _autoLeftover)
+                          _deleteLink(i18n.backupDeleteAndroid, _deleteAndroid),
+                      ],
+                    )
+                  : null,
+            ),
+          if (syncFolder != null)
+            BackupPlaceRow(
+              icon: Icons.folder_outlined,
+              title: i18n.backupSyncFolder,
+              description: _canPickNas
+                  ? i18n.backupSyncFolderDescriptionNas
+                  : i18n.backupSyncFolderDescription,
+              trailing: BrandSwitch(value: syncOn, onChanged: (v) => _setSyncFolder(syncFolder, v)),
+              child: syncOn
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.folder_outlined, size: 14, color: BrandColors.inkMuted),
+                            const SizedBox(width: BrandSpacing.xs),
+                            Expanded(
+                              child: Text(
+                                syncFolder.folderName ?? '',
+                                style: BrandText.caption.copyWith(color: BrandColors.ink),
+                              ),
+                            ),
+                          ],
+                        ),
+                        status(syncFolder.id),
+                        _link(i18n.backupSyncFolderChange, () => _changeFolder(syncFolder)),
+                      ],
+                    )
+                  : null,
+            ),
+          BackupPlaceRow(
+            icon: Icons.dns_outlined,
+            title: i18n.backupLws,
+            description: i18n.backupComingSoon,
+            enabled: false,
+          ),
+        ],
+      ),
+      const SizedBox(height: 14),
+      ListCard(
+        radius: 18,
+        header: _boxHeader(i18n.backupManualSection, HeadingIcons.manual),
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              BackupPlaceRow(
+                icon: Icons.description_outlined,
+                title: i18n.backupFileSection,
+                description: i18n.backupFileDescription,
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 16),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: BrandButton(
+                        label: i18n.backupExport,
+                        dense: true,
+                        onPressed: _busy ? null : _export,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      // Not disabled while busy: [_run] ignores the tap then.
+                      child: BrandButton.secondary(
+                        label: i18n.backupImport,
+                        dense: true,
+                        onPressed: _import,
+                      ),
+                    ),
+                  ],
                 ),
+              ),
             ],
           ),
-        ),
-        if (unrecorded > 0) _note(i18n.backupUnrecorded(unrecorded)),
-      ],
-      const SizedBox(height: 18),
-      SectionHeader(label: i18n.backupAutomaticSection),
-      const SizedBox(height: BrandSpacing.md),
-      if (hasICloud) ...[
-        OptionCard(
-          icon: Icons.cloud_outlined,
-          title: i18n.backupICloud,
-          description: i18n.backupICloudDescription,
-          trailing: BrandSwitch(
-            value: iCloudOn,
-            onChanged: (v) => _setLocation(ICloudLocation.locationId, v),
-          ),
-          child: iCloudOn || canDeleteICloud
-              ? Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (iCloudOn) status(ICloudLocation.locationId),
-                    if (canDeleteICloud) _deleteLink(i18n.backupDeleteICloud, _deleteICloud),
-                  ],
-                )
-              : null,
-        ),
-        const SizedBox(height: BrandSpacing.md),
-      ],
-      if (hasAuto) ...[
-        OptionCard(
-          icon: Icons.backup_outlined,
-          title: i18n.backupAndroid,
-          description: i18n.backupAndroidDescription,
-          trailing: BrandSwitch(
-            value: _enabled[autoId] ?? false,
-            onChanged: (v) => _setLocation(autoId, v),
-          ),
-          child: (_enabled[autoId] ?? false)
-              ? status(autoId)
-              // Files in Android backup while it is off: they stay, and
-              // Android keeps carrying them, until deleted here.
-              : _autoLeftover
-              ? _deleteLink(i18n.backupDeleteAndroid, _deleteAndroid)
-              : null,
-        ),
-        const SizedBox(height: BrandSpacing.md),
-      ],
-      if (syncFolder != null) ...[
-        OptionCard(
-          icon: Icons.folder_outlined,
-          title: i18n.backupSyncFolder,
-          description: _canPickNas
-              ? i18n.backupSyncFolderDescriptionNas
-              : i18n.backupSyncFolderDescription,
-          trailing: BrandSwitch(value: syncOn, onChanged: (v) => _setSyncFolder(syncFolder, v)),
-          child: syncOn
-              ? Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(Icons.folder_outlined, size: 14, color: BrandColors.inkMuted),
-                        const SizedBox(width: BrandSpacing.xs),
-                        Expanded(
-                          child: Text(
-                            syncFolder.folderName ?? '',
-                            style: BrandText.caption.copyWith(color: BrandColors.ink),
-                          ),
-                        ),
-                      ],
-                    ),
-                    status(syncFolder.id),
-                    _link(i18n.backupSyncFolderChange, () => _changeFolder(syncFolder)),
-                  ],
-                )
-              : null,
-        ),
-        const SizedBox(height: BrandSpacing.md),
-      ],
-      OptionCard(
-        icon: Icons.dns_outlined,
-        title: i18n.backupLws,
-        description: i18n.backupComingSoon,
-        enabled: false,
-      ),
-      if (autoBytes > MetadataBackupSetup.autoBackupWarnBytes) _note(i18n.backupAndroidLarge),
-      const SizedBox(height: 18),
-      SectionHeader(label: i18n.backupManualSection),
-      const SizedBox(height: BrandSpacing.md),
-      OptionCard(
-        icon: Icons.description_outlined,
-        title: i18n.backupFileSection,
-        description: i18n.backupFileDescription,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            BrandButton(label: i18n.backupExport, onPressed: _busy ? null : _export),
-            const SizedBox(height: BrandSpacing.sm),
-            // Not disabled while busy: [_run] ignores the tap then.
-            BrandButton.ghost(
-              label: i18n.backupImport,
-              color: BrandColors.primary,
-              onPressed: _import,
-            ),
-          ],
-        ),
+        ],
       ),
       _note(i18n.backupSecurityNote),
       if (report != null) ...[
         const SizedBox(height: 18),
-        BrandCard(
-          padding: const EdgeInsets.all(BrandSpacing.lg),
+        SectionCard(
+          label: i18n.backupRestoreTitle,
+          icon: Icons.restore,
+          radius: 18,
+          padding: const EdgeInsets.fromLTRB(16, 13, 16, 16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(i18n.backupRestoreTitle, style: BrandText.listTitle),
-              const SizedBox(height: BrandSpacing.xs),
               Text(
                 i18n.backupRestoreSummary(
                   report.payments,
@@ -649,8 +670,7 @@ class _NumberedStep extends StatelessWidget {
             decoration: BoxDecoration(color: BrandColors.surfaceAccent, shape: BoxShape.circle),
             child: Text(
               '$number',
-              style: BrandText.mono.copyWith(
-                fontSize: 12,
+              style: BrandText.caption.copyWith(
                 fontWeight: FontWeight.w700,
                 color: BrandColors.primaryDeep,
               ),

@@ -156,8 +156,9 @@ const _monthlyHeights = <String, int>{
   "2025-12": 3555615,
 };
 
-/// Monero's genesis month. The table starts here, at height 0.
-final _genesis = DateTime(2014, 4);
+/// The first whole month of blocks. The genesis block is of 2014-04-18, and all
+/// of April 2014 is height 0: it is 13 days of blocks.
+final _firstWholeMonth = DateTime(2014, 5);
 
 /// Approximate block height at [date]. Never negative.
 ///
@@ -170,13 +171,17 @@ final _genesis = DateTime(2014, 4);
 ///    before April 2014 misses the table, falls into the extrapolation branch,
 ///    and gets projected backwards from the last known month: 2013-01-01
 ///    produced 264823, roughly November 2014. Now 0.
-///  - **Early April 2014 returned a negative height.** The first entry is
-///    height 0 and interpolating back one day's worth of blocks lands below
-///    zero. Now clamped to 0.
+///  - **April 2014 returned heights as if it had blocks from the 1st.** They
+///    began on the 18th, the date both apps restore from for "I'm Not Sure": it
+///    gave 9728, skipping the first week. Now 0, as is the whole month.
 ///
-/// Both are present in Skylight and Spice.
-int getHeightByDate({required DateTime date}) {
-  if (date.isBefore(_genesis)) return 0;
+/// [networkType] other than mainnet (0) uses [_testNetworkHeightByDate]: the
+/// table above is mainnet's, and a mainnet height on testnet lands far from
+/// the same date (above the tip, today), which would skip a new wallet's
+/// whole history.
+int getHeightByDate({required DateTime date, int networkType = 0}) {
+  if (networkType != 0) return _testNetworkHeightByDate(date, networkType);
+  if (date.isBefore(_firstWholeMonth)) return 0;
 
   final key = '${date.year}-${date.month}';
   final heights = _monthlyHeights.values.toList(growable: false);
@@ -204,5 +209,19 @@ int getHeightByDate({required DateTime date}) {
     height = startHeight + (date.day - 1) * heightPerDay - heightPerDay;
   }
 
+  return height < 0 ? 0 : height;
+}
+
+/// Testnet and stagenet have no table: one observed `(height, time)` each, and
+/// two-minute blocks either side of it, less a day's worth of blocks so the
+/// estimate errs low (a low restore height costs scan time; a high one misses
+/// transactions). Both observed on 2026-11-25.
+int _testNetworkHeightByDate(DateTime date, int networkType) {
+  final (anchorHeight, anchorTime) = switch (networkType) {
+    1 => (3138371, DateTime.utc(2026, 11, 25, 18, 20)),
+    _ => (2258297, DateTime.utc(2026, 11, 25, 18, 0)),
+  };
+  const blocksPerDay = 720;
+  final height = anchorHeight + date.difference(anchorTime).inSeconds ~/ 120 - blocksPerDay;
   return height < 0 ? 0 : height;
 }

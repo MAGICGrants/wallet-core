@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../design/brand.dart';
 import '../design/section_header.dart';
+import '../wallet/format.dart';
 import 'home_card.dart';
 
 /// A balance from [at] on, until the next step: [at] is the position across
@@ -18,11 +19,16 @@ class BalanceSeries {
   final Color color;
   final List<ChartStep> points;
 
-  /// The change over the window: "+54%", "+5.1 XMR", "New".
+  /// The change over the window: "+5.1 XMR".
   final String change;
 
   /// Whether the balance went up; an increase is shown in the success colour.
   final bool up;
+
+  /// How the line is dashed, so the coins stay apart without relying on colour
+  /// alone: (on, off, on, off…), or null for a solid one. The coin's own, so it
+  /// keeps it whatever else is on the chart.
+  final List<double>? dash;
 
   const BalanceSeries({
     required this.label,
@@ -30,31 +36,25 @@ class BalanceSeries {
     required this.points,
     required this.change,
     required this.up,
+    this.dash,
   });
 }
-
-/// Dash patterns given to the lines in turn, so the coins stay apart without
-/// relying on colour alone. The first line is solid.
-const _dashes = <List<double>?>[
-  null,
-  [6, 4],
-  [2, 4],
-  [10, 3, 2, 3],
-];
 
 /// From this width the legend sits beside the chart rather than under it.
 const _sideLegendWidth = 520.0;
 
-/// "Balance · 90 days": each coin's balance over the window, drawn from its own
+/// "Balance": each coin's balance over the window, drawn from its own
 /// zero so the shape is honest. With one coin the change sits in the title row;
 /// with several, each coin gets a legend row with its amount and change.
 class BalanceChartCard extends StatelessWidget {
   final String title;
 
-  /// Right of the title: the one coin's change, or a short caption.
+  /// Right of the title: the one coin's change.
   final String? note;
   final List<BalanceSeries> series;
-  final String startLabel;
+
+  /// The first day the lines show.
+  final DateTime start;
   final String endLabel;
 
   /// Shown in place of the chart while there is nothing to draw yet.
@@ -64,7 +64,7 @@ class BalanceChartCard extends StatelessWidget {
     super.key,
     required this.title,
     required this.series,
-    required this.startLabel,
+    required this.start,
     required this.endLabel,
     this.note,
     this.emptyText,
@@ -73,9 +73,9 @@ class BalanceChartCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final single = series.length == 1;
-    final noteStyle = single && series.first.up
-        ? homeMonoCaption.copyWith(color: BrandColors.success, fontSize: 14)
-        : homeMonoCaption.copyWith(fontSize: single ? 14 : 12);
+    final noteStyle = homeMonoCaption.copyWith(
+      color: single && series.first.up ? BrandColors.success : null,
+    );
     return HomeCard(
       children: [
         Row(
@@ -86,7 +86,11 @@ class BalanceChartCard extends StatelessWidget {
               // the text around it.
               child: Semantics(
                 container: true,
-                child: SectionHeader(label: title, padding: EdgeInsets.zero),
+                child: SectionHeader(
+                  label: title,
+                  icon: HeadingIcons.balance,
+                  padding: EdgeInsets.zero,
+                ),
               ),
             ),
             if (note != null) Semantics(container: true, child: Text(note!, style: noteStyle)),
@@ -118,8 +122,11 @@ class BalanceChartCard extends StatelessWidget {
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text(startLabel, style: homeMonoCaption.copyWith(fontSize: 12)),
-                        Text(endLabel, style: homeMonoCaption.copyWith(fontSize: 12)),
+                        Text(
+                          formatDayMonth(start, locale: dateLocaleOf(context)),
+                          style: homeCaption.copyWith(fontSize: 12),
+                        ),
+                        Text(endLabel, style: homeCaption.copyWith(fontSize: 12)),
                       ],
                     ),
                   ),
@@ -128,10 +135,7 @@ class BalanceChartCard extends StatelessWidget {
               if (single) return chart;
               final legend = Column(
                 spacing: 4,
-                children: [
-                  for (var i = 0; i < series.length; i++)
-                    _LegendRow(series: series[i], dash: _dashes[i % _dashes.length]),
-                ],
+                children: [for (final s in series) _LegendRow(series: s)],
               );
               // Wide enough (desktop): the legend beside the lines.
               if (constraints.maxWidth >= _sideLegendWidth) {
@@ -150,7 +154,7 @@ class BalanceChartCard extends StatelessWidget {
                 children: [
                   chart,
                   Container(
-                    padding: const EdgeInsets.only(top: 10),
+                    padding: const EdgeInsets.only(top: 14),
                     decoration: BoxDecoration(
                       border: Border(top: BorderSide(color: BrandColors.hairline)),
                     ),
@@ -168,9 +172,8 @@ class BalanceChartCard extends StatelessWidget {
 
 class _LegendRow extends StatelessWidget {
   final BalanceSeries series;
-  final List<double>? dash;
 
-  const _LegendRow({required this.series, required this.dash});
+  const _LegendRow({required this.series});
 
   @override
   Widget build(BuildContext context) {
@@ -184,14 +187,21 @@ class _LegendRow extends StatelessWidget {
             SizedBox(
               width: 22,
               height: 8,
-              child: CustomPaint(painter: _SwatchPainter(series.color, dash)),
+              child: CustomPaint(painter: _SwatchPainter(series.color, series.dash)),
             ),
             const SizedBox(width: 10),
-            Expanded(child: Text(series.label, style: mono)),
-            Text(
-              series.change,
-              style: BrandText.amount.copyWith(
-                color: series.up ? BrandColors.success : BrandColors.ink,
+            // A long amount's change goes under it rather than squeeze it.
+            Expanded(
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                spacing: 10,
+                children: [
+                  Text(series.label, style: mono),
+                  Text(
+                    series.change,
+                    style: mono.copyWith(color: series.up ? BrandColors.success : BrandColors.ink),
+                  ),
+                ],
               ),
             ),
           ],
@@ -255,7 +265,7 @@ class _BalanceChartPainter extends CustomPainter {
         ..strokeWidth = 2.5
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round;
-      _strokeDashed(canvas, path, paint, series.length == 1 ? null : _dashes[s % _dashes.length]);
+      _strokeDashed(canvas, path, paint, series.length == 1 ? null : series[s].dash);
     }
   }
 

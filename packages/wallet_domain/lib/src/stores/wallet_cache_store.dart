@@ -15,7 +15,9 @@ import 'package:wallet_infra/wallet_infra.dart';
 /// wallet file already holds an encrypted cache of balances and history, so
 /// here the store mainly serves display state needed before that file is
 /// opened. For coins with no native encrypted cache (Bitcoin, Ethereum) it
-/// is the only thing standing between this data and the disk.
+/// is the only thing standing between this data and the disk, and one part of it
+/// no server gives back: the payments that were refused or never answered, which
+/// say what the next payment has to exclude.
 class WalletCacheStore {
   WalletCacheStore._();
 
