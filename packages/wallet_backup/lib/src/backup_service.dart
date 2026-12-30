@@ -2017,9 +2017,13 @@ class MetadataBackupService extends ChangeNotifier
 
   // ----- Plumbing -----
 
-  /// Completes once every queued sync, write and upload has run.
+  /// Completes once every queued sync, write and upload has run, and any write
+  /// that a [close] left under way ([_onDisk]).
   @visibleForTesting
-  Future<void> idle() => _chain;
+  Future<void> idle() async {
+    await _chain;
+    await _disk;
+  }
 
   @visibleForTesting
   String? get deviceIdHex => _state == null ? null : toHex(_state!.deviceId);

@@ -61,6 +61,7 @@ class _Location extends MemoryLocation {
 
 class _Device {
   _Device(this.root, this.locations, {Duration patience = const Duration(minutes: 2)}) {
+    all.add(this);
     service = MetadataBackupService(
       localRoot: () => _dir('local'),
       stateRoot: () => _dir('state'),
@@ -88,6 +89,9 @@ class _Device {
     }
     return Directory('${root.path}/$name');
   }
+
+  /// Every device of the running test.
+  static final all = <_Device>[];
 
   int? diskSteps;
   Future<void> Function()? onRead;
@@ -157,6 +161,13 @@ void main() {
   });
 
   tearDown(() async {
+    // Closed first, as its location may never answer. A write under way still
+    // finishes, and has to before its folder goes.
+    for (final d in _Device.all) {
+      await d.service.close();
+      await d.service.idle();
+    }
+    _Device.all.clear();
     MetadataBackup.instance = null;
     AddressLabelKey.resetForTesting();
     WalletAppConfig.resetForTesting();

@@ -30,6 +30,7 @@ class Device {
     Duration delay = Duration.zero,
     List<BackupLocationConfig>? extra,
   }) {
+    all.add(this);
     service = MetadataBackupService(
       localRoot: () async => Directory('${root.path}/local'),
       locations: [
@@ -49,6 +50,9 @@ class Device {
       clock: () => now,
     );
   }
+
+  /// Every device of the running test.
+  static final all = <Device>[];
 
   final Directory root;
   final MemoryLocation cloud;
@@ -142,6 +146,11 @@ void main() {
   });
 
   tearDown(() async {
+    // A closed service can still be writing: closing waits for nothing.
+    for (final d in Device.all) {
+      await d.service.idle();
+    }
+    Device.all.clear();
     await tmp.delete(recursive: true);
   });
 
