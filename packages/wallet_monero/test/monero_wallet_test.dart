@@ -432,7 +432,7 @@ void main() {
       // The value pinned in wallet_domain's seed_secret_test.
       expect(
         backend.legacyRestores.single.bip39Root,
-        '07164f6b01d8517e44b760152876d2ce39a3db160ea536b1685570854f14eded',
+        'cc609675a57805d79aca585b461d56f60c3261b1c52d095f6ef20423bc24af3e',
       );
       expect(backend.legacyRestores.single.mnemonic, isNot(phrase), reason: 'the 25 words');
     });
@@ -959,6 +959,17 @@ void main() {
       expect(wallet.txHistory.single.status, TxStatus.unknown);
       expect(told, greaterThan(0));
       expect(backend.called('refresh'), isFalse, reason: 'there may be no connection');
+    });
+
+    test('a payment built for another address than the confirmed one is refused', () async {
+      final backup = _RecordingBackup();
+      MetadataBackup.instance = backup;
+      addTearDown(() => MetadataBackup.instance = null);
+      final tx = await pending();
+      backend.pendingIds = ['ab' * 32];
+      await expectLater(wallet.commitTx(tx, '4${'B' * 94}'), throwsA(isA<ArgumentError>()));
+      expect(backend.called('commitPendingTx'), isFalse);
+      expect(backup.sent, isEmpty);
     });
 
     test('a clean commit succeeds and persists', () async {

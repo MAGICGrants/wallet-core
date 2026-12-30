@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
 import 'package:wallet_ui/wallet_ui.dart';
 
 import '../fhse_vault.dart' show FhseSetup, SecurityKeyRecord;
@@ -81,7 +80,8 @@ class _SecurityKeySetupScreenState extends State<SecurityKeySetupScreen> {
         body: i18n.securityKeysOneKeyBody,
         confirmLabel: i18n.securityKeysFinishAnyway,
         cancelLabel: i18n.securityKeysAddAnother,
-        confirmColor: BrandColors.warning,
+        // Two keys are what the text recommends.
+        preferCancel: true,
       );
       if (!mounted) return;
       if (!anyway) return _addKey();
@@ -145,6 +145,7 @@ class _SecurityKeySetupScreenState extends State<SecurityKeySetupScreen> {
             const SizedBox(height: BrandSpacing.xl),
             SettingsGroup(
               label: i18n.securityKeysYourKeys,
+              icon: HeadingIcons.keys,
               tiles: [for (final key in keys) SecurityKeyTile(record: key, justAdded: true)],
             ),
           ],
@@ -225,16 +226,16 @@ class SecurityKeyTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final i18n = FhseLocalizations.of(context);
-    final locale = Localizations.localeOf(context).toLanguageTag();
+    final locale = dateLocaleOf(context);
     final details = [
       if (record.serial != null) i18n.securityKeysSerial('${record.serial}'),
       if (record.addedAt.year > 1 && !justAdded)
-        i18n.securityKeysAdded(DateFormat.yMMMd(locale).format(record.addedAt)),
+        i18n.securityKeysAdded(formatDate(record.addedAt, locale: locale)),
     ];
     // One item: the name with its details, read without the dots between them.
     return MergeSemantics(
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 13),
+        padding: settingsRowPadding(context),
         child: Row(
           children: [
             IconBadge(

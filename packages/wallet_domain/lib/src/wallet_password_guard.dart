@@ -27,6 +27,12 @@ abstract class WalletPasswordGuard {
   /// Called before any wallet file is written.
   Future<String> passwordForNewWallet(SeedSource seed);
 
+  /// The password for a wallet of [seed] that is there, whose files are under
+  /// [current], as it moves onto the guard. [current] itself where a guard gave
+  /// it that, so that nothing is encrypted again for want of the guard's record.
+  Future<String> passwordForWallet(SeedSource seed, {required String current}) =>
+      passwordForNewWallet(seed);
+
   /// The new wallet's files are about to be written, encrypted with
   /// [password]. Persist whatever the guard needs to engage later. Called
   /// before any wallet file, as the keystore copy is, so a restore cut short
@@ -40,7 +46,7 @@ abstract class WalletPasswordGuard {
   /// Whether what [keepForNewWallet] kept for this wallet is here and opens
   /// with [password]. False for a wallet made before the guard existed, which
   /// [WalletManager] brings over at its next unlock: the wallet password
-  /// becomes [passwordForNewWallet]'s, as a wallet created now gets. A guard
+  /// becomes [passwordForWallet]'s, as a wallet created now gets. A guard
   /// that keeps nothing per wallet has nothing to bring over.
   Future<bool> keptUnder(String password) async => true;
 

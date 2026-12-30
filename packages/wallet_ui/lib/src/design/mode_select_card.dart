@@ -4,28 +4,27 @@ import 'brand.dart';
 import 'click_cursor.dart';
 import 'radio_dot.dart';
 
-/// A selectable radio card — title + description with a radio dot. Selected pops
-/// white with a 2px primary border; the rest recede on a tinted fill. The dot
-/// sits on the right by default ([radioLeading] moves it to the left); [expanded]
-/// reveals extra controls below the row while selected.
+/// A selectable card for every pick-one choice: the mark on the left, then the
+/// title and, where there is one, a description. Selected pops white with a 2px
+/// primary border; the rest recede on a tinted fill. [expanded] reveals extra
+/// controls below the row while selected.
 class ModeSelectCard extends StatelessWidget {
   final String title;
-  final String description;
+  final String? description;
   final bool selected;
   final VoidCallback onTap;
-  final bool radioLeading;
   final Widget? expanded;
 
-  /// Optional leading widget (e.g. a theme preview swatch) shown before the text.
+  /// Optional leading widget (e.g. a theme preview swatch) shown between the
+  /// mark and the text.
   final Widget? leading;
 
   const ModeSelectCard({
     super.key,
     required this.title,
-    required this.description,
+    this.description,
     required this.selected,
     required this.onTap,
-    this.radioLeading = false,
     this.expanded,
     this.leading,
   });
@@ -37,8 +36,10 @@ class ModeSelectCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(title, style: BrandText.listTitle),
-          const SizedBox(height: 3),
-          Text(description, style: BrandText.caption),
+          if (description != null) ...[
+            const SizedBox(height: 3),
+            Text(description!, style: BrandText.caption),
+          ],
         ],
       ),
     );
@@ -72,10 +73,10 @@ class ModeSelectCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                if (radioLeading) ...[dot, const SizedBox(width: 13)],
+                dot,
+                const SizedBox(width: 13),
                 if (leading != null) ...[leading!, const SizedBox(width: 13)],
                 text,
-                if (!radioLeading) ...[const SizedBox(width: 13), dot],
               ],
             ),
             // Its own controls, not part of the card's name.

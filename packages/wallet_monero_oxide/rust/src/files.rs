@@ -233,7 +233,7 @@ impl Files {
 
   /// Write each file whose contents changed since it was last written.
   pub fn save(&mut self, data: &WalletData, public_spend: &str, how: Save) -> Result<()> {
-    let records = encode_records(data)?;
+    let records = encode_records(data, public_spend)?;
     let now = hash(&records);
     if now != self.last_records {
       let plain = with_saves(data, self.saves + 1, &records);
@@ -370,7 +370,7 @@ fn open_directory(
   let from = |name: &str, data: &WalletData| -> core::result::Result<_, Fail> {
     let (plain, key) = unseal(Kind::Records, &With::Root(&root), &read(&dir.join(name))?)?;
     let mut with = data.clone();
-    let saves = decode_records(&plain, &mut with)?;
+    let saves = decode_records(&plain, &mut with, &public)?;
     Ok((with, key, saves))
   };
   let previous = format!("{RECORDS}{PREVIOUS}");
@@ -424,7 +424,7 @@ fn open_directory(
   );
   files.saves = saves;
   if !notes.contains(&Note::RecordsPrevious) && !notes.contains(&Note::RecordsLost) {
-    files.last_records = hash(&encode_records(&data)?);
+    files.last_records = hash(&encode_records(&data, &public)?);
   }
   // What the file holds, for the next save to compare with. One that was
   // missing or damaged is written by the next save whatever the scan has found
@@ -472,10 +472,11 @@ fn keep_damaged(dir: &Path, name: &str) -> Result<()> {
 
 /// `data`, of a wallet about to be made at `base`, with the records of a wallet
 /// from the same seed that is there or was set aside: what was sent and to
-/// whom, and the notes, which no scan finds again. They are under a key made
-/// from the seed, so they open though the keys file no longer does, and none
-/// but the same wallet's do.
-pub fn with_records_there(base: &Path, data: WalletData) -> Result<WalletData> {
+/// whom, and the notes, which no scan finds again. A Polyseed or a BIP39 phrase
+/// gives the key they are under, so they open though the keys file no longer
+/// does, and only the same wallet's are taken. 25 words do not give it: such a
+/// wallet begins without them.
+pub fn with_records_there(base: &Path, data: WalletData, public_spend: &str) -> Result<WalletData> {
   let root = root(&data)?;
   let mut aside = set_aside_dirs(base)?;
   // The newest first.
@@ -485,7 +486,7 @@ pub fn with_records_there(base: &Path, data: WalletData) -> Result<WalletData> {
       let Ok(bytes) = read(&dir.join(name)) else { continue };
       let Ok((plain, _)) = unseal(Kind::Records, &With::Root(&root), &bytes) else { continue };
       let mut with = data.clone();
-      if decode_records(&plain, &mut with).is_err() {
+      if decode_records(&plain, &mut with, public_spend).is_err() {
         continue;
       }
       // Neither may leave out what the other knows of.
@@ -537,7 +538,7 @@ pub fn create(
   let (again, _, notes) = open_directory(&new, password, data.mode)?;
   if !notes.is_empty()
     || encode_keys(&again, public_spend)? != encode_keys(data, public_spend)?
-    || encode_records(&again)? != encode_records(data)?
+    || encode_records(&again, public_spend)? != encode_records(data, public_spend)?
     || encode_scan(&again, public_spend)? != encode_scan(data, public_spend)?
   {
     return Err(Error::new(ErrorKind::Io, "the wallet's files read back differently"));

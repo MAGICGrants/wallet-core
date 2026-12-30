@@ -11,8 +11,12 @@
 //! found and sent, and the figures here are worked out from that again on every
 //! open.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+  collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+  sync::Arc,
+};
 
+use polyseed::Polyseed;
 use zeroize::{Zeroize, Zeroizing};
 
 /// How many recent block hashes node mode keeps to find a reorganization's
@@ -72,11 +76,46 @@ pub enum SeedRecord {
     language: String,
   },
   /// Restored from the 25 words an app made of a BIP39 phrase. The backend
-  /// never sees that phrase, which the app keeps. `root` is what the app
-  /// derived from it for the wallet's files (`contents::root`).
-  Bip39 {
-    root: Zeroizing<[u8; 32]>,
-  },
+  /// never sees that phrase, which the app keeps.
+  Bip39,
+}
+
+/// A seed to make a wallet from: how the wallet records it, and the root its
+/// files are encrypted under ([`WalletData::root`]).
+pub struct NewSeed {
+  pub record: SeedRecord,
+  pub root: Root,
+}
+
+/// What the keys of a wallet's files are derived from ([`WalletData::root`]).
+/// Shared, so that a copy of the wallet's data copies a pointer: a save may
+/// make one on any thread.
+pub type Root = Arc<Zeroizing<[u8; 32]>>;
+
+impl NewSeed {
+  pub fn polyseed(seed: &Polyseed) -> Self {
+    let record = SeedRecord::Polyseed { phrase: crate::seed::polyseed_phrase(seed) };
+    Self { record, root: Arc::new(crate::seed::polyseed_files_root(seed)) }
+  }
+
+  /// `root` is what the app derived from the phrase, which it keeps.
+  pub fn bip39(root: Zeroizing<[u8; 32]>) -> Self {
+    Self { record: SeedRecord::Bip39, root: Arc::new(root) }
+  }
+
+  /// 25 words are the spend key, whose public half is in every address:
+  /// whoever could work back from that would have anything derived from them.
+  /// So the root is random, and the words alone do not open the files.
+  pub fn legacy(language: &str) -> Self {
+    let record = SeedRecord::Legacy { language: language.to_owned() };
+    Self { record, root: Arc::new(crate::file::random_root()) }
+  }
+
+  /// Keys with no seed, for tests.
+  #[cfg(test)]
+  pub fn none() -> Self {
+    Self { record: SeedRecord::None, root: Arc::new(crate::file::random_root()) }
+  }
 }
 
 impl Drop for SeedRecord {
@@ -343,6 +382,9 @@ pub struct WalletData {
   pub spend: Option<Zeroizing<String>>,
   pub view: Zeroizing<String>,
   pub seed: SeedRecord,
+  /// What the keys of the records and scan files are derived from
+  /// (`contents::root`). It is in the keys file. The background copy has none.
+  pub root: Option<Root>,
   /// The first block to scan. `None` for a new wallet until the first
   /// successful sync, which sets it: in node mode to where the chain was when
   /// the wallet was made ([`Self::created_at`]), in light-wallet mode to the
@@ -411,6 +453,7 @@ impl WalletData {
       spend,
       view,
       seed,
+      root: None,
       restore_height,
       attributes: BTreeMap::new(),
       outputs: vec![],
@@ -448,6 +491,7 @@ impl WalletData {
     }
     copy.spend = None;
     copy.seed = SeedRecord::None;
+    copy.root = None;
     copy.attributes.clear();
     for sent in copy.sent.values_mut() {
       sent.tx_key.zeroize();

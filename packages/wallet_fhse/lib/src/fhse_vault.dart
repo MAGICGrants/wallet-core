@@ -221,6 +221,23 @@ class FhseVault {
     return FhseSecret.rootZ85ForSeed(sf);
   }
 
+  /// [passwordForNewWallet], for a wallet there already, whose password is
+  /// [current]. One the first released versions derived from the same phrase
+  /// stays ([WalletKeyTree.releasedFhseSeedFor]).
+  static Future<String> passwordForWallet(SeedSource seed, {required String current}) async {
+    final password = await passwordForNewWallet(seed);
+    if (password == current) return password;
+    final released = await WalletKeyTree.releasedFhseSeedFor(seed);
+    if (released == null) return password;
+    if (FhseSecret.rootZ85ForSeed(released) != current) {
+      released.fillRange(0, released.length, 0);
+      return password;
+    }
+    _pendingSeed?.fillRange(0, _pendingSeed!.length, 0);
+    _pendingSeed = released;
+    return current;
+  }
+
   /// Persists the FHSE seed under the wallet's [password], before any wallet
   /// file is written ([WalletPasswordGuard.keepForNewWallet]).
   static Future<void> keepForNewWallet(String password) async {
@@ -409,22 +426,24 @@ class FhseVault {
   /// The wallet password rebuilt from the recovery phrase, for when every key
   /// is lost. Works only where the FHSE seed comes from the seed
   /// ([WalletKeyTree.isSeedDerived]), and is checked against the stored FHSE
-  /// seed so a different wallet's phrase is refused.
+  /// seed so a different wallet's phrase is refused. A BIP39 wallet can also
+  /// have the seed the first released versions gave it
+  /// ([WalletKeyTree.releasedFhseSeedFor]).
   static Future<String> recoverWithSeed(SeedSource seed) async {
     if (!WalletKeyTree.isSeedDerived(seed)) {
       throw const FhseVaultException(FhseVaultFailure.recoveryNotPossible);
     }
-    final sf = await WalletKeyTree.fhseSeedFor(seed);
-    try {
-      final password = FhseSecret.rootZ85ForSeed(sf);
-      final stored = await _readSeed(password).catchError(
-        (Object _) => throw const FhseVaultException(FhseVaultFailure.wrongRecoveryPhrase),
-      );
-      stored.fillRange(0, stored.length, 0);
-      return password;
-    } finally {
-      sf.fillRange(0, sf.length, 0);
+    for (final derive in [WalletKeyTree.fhseSeedFor, WalletKeyTree.releasedFhseSeedFor]) {
+      final sf = await derive(seed);
+      if (sf == null) continue;
+      try {
+        final password = FhseSecret.rootZ85ForSeed(sf);
+        if (await keptUnder(password)) return password;
+      } finally {
+        sf.fillRange(0, sf.length, 0);
+      }
     }
+    throw const FhseVaultException(FhseVaultFailure.wrongRecoveryPhrase);
   }
 
   /// Whether this session holds the unlocked file, so [addKey] can work. False
@@ -738,6 +757,10 @@ class FhseWalletGuard extends WalletPasswordGuard {
 
   @override
   Future<String> passwordForNewWallet(SeedSource seed) => FhseVault.passwordForNewWallet(seed);
+
+  @override
+  Future<String> passwordForWallet(SeedSource seed, {required String current}) =>
+      FhseVault.passwordForWallet(seed, current: current);
 
   @override
   Future<void> keepForNewWallet(String password) => FhseVault.keepForNewWallet(password);

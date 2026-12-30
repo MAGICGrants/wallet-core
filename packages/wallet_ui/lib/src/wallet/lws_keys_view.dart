@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../design/section_header.dart';
 import 'key_reveal_view.dart';
 
 /// Translated strings for [LwsKeysView]. Injected so the view stays
@@ -72,9 +73,22 @@ class LwsKeysView extends StatelessWidget {
       asModal: asModal,
       fieldsOnly: fieldsOnly,
       fields: [
-        KeyRevealField(label: labels.primaryAddressLabel, value: primaryAddress),
-        KeyRevealField(label: labels.viewKeyLabel, value: secretViewKey, revealable: true),
-        KeyRevealField(label: labels.restoreHeightLabel, value: restoreHeight),
+        KeyRevealField(
+          label: labels.primaryAddressLabel,
+          icon: HeadingIcons.wallet,
+          value: primaryAddress,
+        ),
+        KeyRevealField(
+          label: labels.viewKeyLabel,
+          icon: HeadingIcons.viewKeys,
+          value: secretViewKey,
+          revealable: true,
+        ),
+        KeyRevealField(
+          label: labels.restoreHeightLabel,
+          icon: HeadingIcons.height,
+          value: restoreHeight,
+        ),
       ],
     );
   }

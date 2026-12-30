@@ -18,7 +18,7 @@ use monero_wallet::{
 
 use crate::{
   keys::{hash_to_dscalar, mpoint, mscalar, AccountKeys},
-  state::{Mode, SeedRecord, SentTx, WalletData},
+  state::{Mode, NewSeed, SeedRecord, SentTx, WalletData},
   test_support::{json, random_keys, random_scalar, serve, serve_counting, temp_path, Handler},
   wallet::{Outcome, Wallet, WalletCell},
 };
@@ -361,7 +361,8 @@ fn wallet(port: u16, restore: Option<u64>) -> Wallet {
   let keys = random_keys(Network::Testnet);
   let spend = keys.secret_spend_bytes().map(|s| Zeroizing::new(hex::encode(*s)));
   let view = Zeroizing::new(keys.secret_view_hex());
-  let data = WalletData::new(1, Mode::Node, spend, view, SeedRecord::None, restore);
+  let mut data = WalletData::new(1, Mode::Node, spend, view, SeedRecord::None, restore);
+  data.root = Some(std::sync::Arc::new(crate::file::random_root()));
   Wallet {
     path: PathBuf::from("/nonexistent/node-test-wallet"),
     keys,
@@ -2303,7 +2304,7 @@ async fn a_build_that_waits_for_the_node_holds_no_spend_key() {
     mode: Mode::Node,
     replace: false,
   };
-  let mut w = Wallet::create(new, keys, SeedRecord::None, Some(1000)).unwrap();
+  let mut w = Wallet::create(new, keys, NewSeed::none(), Some(1000)).unwrap();
   w.setup_background_sync(2, "pw").unwrap();
   let cell = WalletCell::new(Ok(w));
   cell.init(&format!("http://127.0.0.1:{port}"), "", false).unwrap();
@@ -2347,7 +2348,7 @@ async fn a_pause_ends_a_sync_that_waits_for_another() {
   let port = serve(Arc::new(|_, _| (crate::test_support::SILENT, vec![]))).await;
   let path = temp_path("oxide-queued-sync");
   let new = crate::test_support::new_wallet(&path, "pw", Network::Testnet, Mode::Lws);
-  let w = Wallet::create(new, random_keys(Network::Testnet), SeedRecord::None, Some(1000)).unwrap();
+  let w = Wallet::create(new, random_keys(Network::Testnet), NewSeed::none(), Some(1000)).unwrap();
   let cell = WalletCell::new(Ok(w));
   cell.init(&format!("http://127.0.0.1:{port}"), "", true).unwrap();
   let sync = |cell: Arc<WalletCell>| tokio::spawn(async move { cell.sync_once().await.is_err() });
@@ -2376,7 +2377,7 @@ fn an_unlock_that_cannot_save_holds_no_spend_key() {
   let path = temp_path("oxide-unlock-full-disk");
   let new = crate::test_support::new_wallet(&path, "pw", Network::Testnet, Mode::Node);
   let mut w =
-    Wallet::create(new, random_keys(Network::Testnet), SeedRecord::None, Some(1000)).unwrap();
+    Wallet::create(new, random_keys(Network::Testnet), NewSeed::none(), Some(1000)).unwrap();
   w.setup_background_sync(2, "pw").unwrap();
   let image = "11".repeat(32);
   w.start_background_mode().unwrap();

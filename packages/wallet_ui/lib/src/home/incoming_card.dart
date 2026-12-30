@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../design/brand.dart';
+import '../design/section_header.dart';
 import 'home_card.dart';
 
 /// One payment on its way in: what it is, how far along, and how much.
@@ -39,11 +40,7 @@ class IncomingCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return HomeCard(
       children: [
-        HomeCardTitle(
-          icon: Icons.hourglass_bottom_rounded,
-          iconColor: BrandColors.warning,
-          title: title,
-        ),
+        HomeCardTitle(icon: HeadingIcons.incoming, title: title),
         for (final item in items) _IncomingRow(item: item),
       ],
     );

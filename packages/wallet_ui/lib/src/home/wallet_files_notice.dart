@@ -150,10 +150,7 @@ class _MigrationNoticeState extends State<MigrationNotice> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: BrandSpacing.sm,
           children: [
-            Semantics(
-              header: true,
-              child: Text(strings.walletMoveTitle, style: BrandText.sheetTitle),
-            ),
+            Semantics(header: true, child: Text(strings.walletMoveTitle, style: BrandText.section)),
             for (final line in lines) Text(line, style: BrandText.body),
             BrandButton(
               label: strings.walletMoveAccept,

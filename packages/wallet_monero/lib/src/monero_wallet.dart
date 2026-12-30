@@ -26,11 +26,15 @@ const int maxProbeResponseBytes = 256 * 1024;
 class MoneroPendingTransaction implements PendingTransaction {
   MoneroPendingTransaction({
     required this.handle,
+    required this.destinationAddress,
     required this.amountBaseUnits,
     required this.feeBaseUnits,
   });
 
   final NativeHandle handle;
+
+  /// The address it was built to pay.
+  final String destinationAddress;
 
   @override
   final BigInt amountBaseUnits;
@@ -2787,6 +2791,7 @@ class MoneroWallet extends CryptoWallet {
 
     return MoneroPendingTransaction(
       handle: handle,
+      destinationAddress: destinationAddress,
       amountBaseUnits: await _backend.pendingTxAmount(handle),
       feeBaseUnits: await _backend.pendingTxFee(handle),
     );
@@ -2795,6 +2800,9 @@ class MoneroWallet extends CryptoWallet {
   @override
   Future<void> commitTx(PendingTransaction tx, String destinationAddress) async {
     final pending = tx as MoneroPendingTransaction;
+    if (pending.destinationAddress != destinationAddress) {
+      throw ArgumentError('pending tx destination does not match the confirmed address');
+    }
 
     // Read before the broadcast: the handle's ids are what the backup record
     // is keyed on.

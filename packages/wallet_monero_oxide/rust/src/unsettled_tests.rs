@@ -1078,9 +1078,12 @@ async fn a_wallet_made_again_over_itself_keeps_the_tie() {
   let fresh = light.cell.with(|w| {
     let spend = w.data.spend.clone();
     let view = w.data.view.clone();
-    Ok(WalletData::new(1, Mode::Lws, spend, view, SeedRecord::None, Some(1000)))
+    let mut fresh = WalletData::new(1, Mode::Lws, spend, view, SeedRecord::None, Some(1000));
+    fresh.root = w.data.root.clone();
+    Ok((fresh, w.keys.public_spend_hex()))
   });
-  let again = crate::files::with_records_there(&light.path, fresh.unwrap()).unwrap();
+  let (fresh, public) = fresh.unwrap();
+  let again = crate::files::with_records_there(&light.path, fresh, &public).unwrap();
   let ties = again.unsettled(crate::state::now(), 2_000);
   assert_eq!(ties.iter().flatten().map(|o| &o.key_image).collect::<Vec<_>>(), [&light.first]);
   assert!(again.sent[&hex::encode(built.hash)].refused);

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
+import 'brand.dart';
 import '../l10n/ui_strings.dart';
 
 enum RoutePillIcon { tor, https, proxy, local, server, electrum }
@@ -86,7 +87,7 @@ class RoutePill extends StatelessWidget {
                   Text(
                     label,
                     style: TextStyle(
-                      fontFamily: 'Ubuntu Mono',
+                      fontFamily: BrandFonts.text,
                       fontSize: 9,
                       height: 1,
                       fontWeight: FontWeight.w700,

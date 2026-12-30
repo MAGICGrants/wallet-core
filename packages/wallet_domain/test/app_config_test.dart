@@ -189,6 +189,13 @@ void main() {
     }
   });
 
+  // A new label would no longer give an existing wallet's password back from
+  // its phrase.
+  test('each app has its own seed label, which never changes', () {
+    expect(WalletAppConfig.skylight.seedLabel, 'Skylight Wallet');
+    expect(WalletAppConfig.spice.seedLabel, 'Spice Wallet');
+  });
+
   group('the shipped wallet-file layouts', () {
     test('Skylight writes one mywallet, whatever the coin is called', () {
       installSkylight();

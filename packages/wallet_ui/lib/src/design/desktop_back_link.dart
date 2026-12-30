@@ -4,7 +4,7 @@ import 'brand.dart';
 
 /// Shared style for a desktop screen's large title (Settings, Contacts, …).
 TextStyle get desktopTitleStyle => TextStyle(
-  fontFamily: 'Ubuntu',
+  fontFamily: BrandFonts.text,
   fontSize: 26,
   height: 1.2,
   fontWeight: FontWeight.w700,
@@ -42,7 +42,7 @@ class DesktopBackLink extends StatelessWidget {
                 Text(
                   label,
                   style: TextStyle(
-                    fontFamily: 'Ubuntu',
+                    fontFamily: BrandFonts.text,
                     fontSize: 12.5,
                     height: 1,
                     fontWeight: FontWeight.w500,

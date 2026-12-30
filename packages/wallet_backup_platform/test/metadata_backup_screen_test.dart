@@ -8,7 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_backup/wallet_backup.dart' show MetadataBackupService;
 import 'package:wallet_backup_platform/backup_ui.dart';
 import 'package:wallet_backup_platform/wallet_backup_platform.dart';
-import 'package:wallet_ui/wallet_ui.dart' show BrandButton, BrandSwitch, OptionCard;
+import 'package:wallet_backup_platform/src/ui/backed_up_card.dart';
+import 'package:wallet_backup_platform/src/ui/backup_place_row.dart';
+import 'package:wallet_ui/wallet_ui.dart' show BrandButton, BrandSwitch;
 import 'package:wallet_domain/testing.dart';
 import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_infra/testing.dart';
@@ -115,11 +117,18 @@ void main() {
     ]),
   );
 
-  /// The switch in the card titled [title].
+  /// The switch in the row titled [title].
   Finder switchOf(String title) => find.descendant(
-    of: find.widgetWithText(OptionCard, title),
+    of: find.widgetWithText(BackupPlaceRow, title),
     matching: find.byType(BrandSwitch),
   );
+
+  /// What a backup holds, shown while one is on, can push the switch out of
+  /// view.
+  Future<void> tapSwitch(WidgetTester tester, String title) async {
+    await tester.ensureVisible(switchOf(title));
+    await tester.tap(switchOf(title));
+  }
 
   Future<void> tapText(WidgetTester tester, String text) async {
     await tester.ensureVisible(find.text(text));
@@ -137,6 +146,7 @@ void main() {
     expect(find.text(i18n.backupComingSoon), findsOneWidget);
     expect(find.text(i18n.backupExport), findsOneWidget);
     expect(find.text(i18n.backupImport), findsOneWidget);
+    expect(find.byType(BackedUpCard), findsNothing, reason: 'nothing is backed up');
 
     await tester.runAsync(service.close);
   });
@@ -170,14 +180,14 @@ void main() {
     await addContact(tester);
     await openScreen(tester);
     syncFolder.next = null;
-    await tester.tap(switchOf(i18n.backupSyncFolder));
+    await tapSwitch(tester, i18n.backupSyncFolder);
     await waitIdle(tester);
     expect(syncFolder.picks, 1);
     expect(service.enabled, isFalse);
     expect(find.text(i18n.backupSyncFolderChange), findsNothing);
 
     syncFolder.next = 'Documents/Skylight Backup';
-    await tester.tap(switchOf(i18n.backupSyncFolder));
+    await tapSwitch(tester, i18n.backupSyncFolder);
     await waitIdle(tester);
     expect(service.enabled, isTrue);
     expect(find.text('Documents/Skylight Backup'), findsOneWidget);
@@ -198,10 +208,9 @@ void main() {
     MetadataBackupSetup.androidForTesting = true;
     await addContact(tester);
     await openScreen(tester);
-    await tester.tap(switchOf(i18n.backupAndroid));
+    await tapSwitch(tester, i18n.backupAndroid);
     await waitIdle(tester);
-    await tester.ensureVisible(switchOf(i18n.backupSyncFolder));
-    await tester.tap(switchOf(i18n.backupSyncFolder));
+    await tapSwitch(tester, i18n.backupSyncFolder);
     await waitIdle(tester);
     // A second location's first sync runs after its switch: wait for it.
     await serviceIdle(tester);
@@ -219,15 +228,38 @@ void main() {
     await tester.runAsync(service.close);
   });
 
+  testWidgets('while a place is on, the box says what the backup holds and when it was checked', (
+    tester,
+  ) async {
+    await addContact(tester);
+    await openScreen(tester);
+    await tapSwitch(tester, i18n.backupSyncFolder);
+    await waitIdle(tester);
+    await serviceIdle(tester);
+    await settle(tester);
+
+    final box = find.byType(BackedUpCard);
+    expect(box, findsOneWidget);
+    expect(tester.widget<BackedUpCard>(box).contacts, 1);
+    expect(tester.widget<BackedUpCard>(box).checkedAt, service.lastSync);
+    expect(find.descendant(of: box, matching: find.text(i18n.backupBackedUp)), findsOneWidget);
+
+    await tapSwitch(tester, i18n.backupSyncFolder);
+    await waitIdle(tester);
+    expect(box, findsNothing, reason: 'the last place off');
+
+    await tester.runAsync(service.close);
+  });
+
   testWidgets('sync folder: off forgets the folder and leaves its files', (tester) async {
     await addContact(tester);
     await openScreen(tester);
-    await tester.tap(switchOf(i18n.backupSyncFolder));
+    await tapSwitch(tester, i18n.backupSyncFolder);
     await waitIdle(tester);
     final written = Map.of(syncFolder.files.folders[service.folderName]!);
     expect(written, isNotEmpty);
 
-    await tester.tap(switchOf(i18n.backupSyncFolder));
+    await tapSwitch(tester, i18n.backupSyncFolder);
     await waitIdle(tester);
     expect(syncFolder.chosen, isNull);
     expect(service.enabled, isFalse, reason: 'the last location off');
@@ -240,7 +272,7 @@ void main() {
   testWidgets('sync folder: another folder chosen gets every file', (tester) async {
     await addContact(tester);
     await openScreen(tester);
-    await tester.tap(switchOf(i18n.backupSyncFolder));
+    await tapSwitch(tester, i18n.backupSyncFolder);
     await waitIdle(tester);
     final folder = service.folderName!;
     final written = Map.of(syncFolder.files.folders[folder]!);
@@ -284,7 +316,7 @@ void main() {
     expect(find.text(i18n.backupDeleteAndroid), findsOneWidget);
 
     await tapText(tester, i18n.backupDeleteAndroid);
-    await tester.tap(find.text(i18n.backupDeleteConfirm));
+    await tester.tap(find.widgetWithText(BrandButton, i18n.backupDeleteAndroid));
     await waitIdle(tester);
     expect(await tester.runAsync(restored.exists), isFalse);
     expect(find.text(i18n.backupDeleteAndroid), findsNothing);
@@ -329,7 +361,7 @@ void main() {
     });
 
     // On, then off.
-    await tester.tap(switchOf(i18n.backupAndroid));
+    await tapSwitch(tester, i18n.backupAndroid);
     await waitIdle(tester);
     expect(
       await tester.runAsync(
@@ -337,7 +369,7 @@ void main() {
       ),
       isTrue,
     );
-    await tester.tap(switchOf(i18n.backupAndroid));
+    await tapSwitch(tester, i18n.backupAndroid);
     await waitIdle(tester);
     expect(
       await tester.runAsync(kept.exists),
@@ -349,7 +381,7 @@ void main() {
     expect(find.text(i18n.backupDeleteAndroid), findsOneWidget);
 
     await tapText(tester, i18n.backupDeleteAndroid);
-    await tester.tap(find.text(i18n.backupDeleteConfirm));
+    await tester.tap(find.widgetWithText(BrandButton, i18n.backupDeleteAndroid));
     await waitIdle(tester);
     expect(await tester.runAsync(kept.exists), isFalse);
 
@@ -449,4 +481,93 @@ void main() {
       await tester.runAsync(service.close);
     },
   );
+
+  group('Backed Up box', () {
+    Future<void> show(
+      WidgetTester tester,
+      BackedUpCard card, {
+      Locale locale = const Locale('en'),
+      double textScale = 1,
+    }) async {
+      tester.view.physicalSize = const Size(1170, 2532);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: locale,
+          localizationsDelegates: BackupLocalizations.localizationsDelegates,
+          supportedLocales: BackupLocalizations.supportedLocales,
+          home: MediaQuery.withClampedTextScaling(
+            minScaleFactor: textScale,
+            maxScaleFactor: textScale,
+            child: Scaffold(
+              body: ListView(padding: const EdgeInsets.symmetric(horizontal: 20), children: [card]),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    BackedUpCard card({int unrecorded = 0, DateTime? now, bool saved = true}) => BackedUpCard(
+      payments: 7,
+      contacts: 5,
+      labels: 3,
+      saved: saved,
+      checkedAt: DateTime(2026, 12, 7, 9, 38),
+      now: now ?? DateTime(2026, 12, 7, 20),
+      unrecorded: unrecorded,
+    );
+
+    testWidgets('three numbers, each read with its name, and the time on a 24-hour clock', (
+      tester,
+    ) async {
+      final semantics = tester.ensureSemantics();
+      await show(tester, card());
+      expect(find.text('Checked 09:38'), findsOneWidget);
+      for (final (name, count) in [('Payments', 7), ('Contacts', 5), ('Address Labels', 3)]) {
+        expect(find.bySemanticsLabel('$name\n$count'), findsOneWidget);
+      }
+      expect(find.textContaining('no backup record'), findsNothing);
+      semantics.dispose();
+    });
+
+    testWidgets('it says backed up only once a place has it', (tester) async {
+      await show(tester, card());
+      expect(find.text('Backed Up'), findsOneWidget);
+      expect(find.byIcon(Icons.check), findsOneWidget);
+      await show(tester, card(saved: false));
+      expect(find.text('Backed Up'), findsNothing);
+      expect(find.byIcon(Icons.check), findsNothing);
+      expect(find.text('Not Backed Up Yet'), findsOneWidget);
+    });
+
+    testWidgets('a check from another day says the day', (tester) async {
+      await show(tester, card(now: DateTime(2026, 12, 9)));
+      expect(find.text('Checked 7 Dec 2026'), findsOneWidget);
+    });
+
+    testWidgets('payments without a record are named in the same box', (tester) async {
+      await show(tester, card(unrecorded: 2));
+      expect(
+        find.descendant(
+          of: find.byType(BackedUpCard),
+          matching: find.text(i18n.backupUnrecorded(2)),
+        ),
+        findsOneWidget,
+      );
+    });
+
+    for (final locale in BackupLocalizations.supportedLocales) {
+      for (final scale in [1.0, 1.3, 3.0]) {
+        testWidgets('fits in $locale at text size $scale', (tester) async {
+          await show(tester, card(unrecorded: 2), locale: locale, textScale: scale);
+          expect(tester.takeException(), isNull);
+          for (final count in ['7', '5', '3']) {
+            expect(find.text(count), findsOneWidget);
+          }
+        });
+      }
+    }
+  });
 }

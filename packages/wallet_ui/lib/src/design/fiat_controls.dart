@@ -43,7 +43,7 @@ class FiatCurrencyChip extends StatelessWidget {
                 Text(
                   code,
                   style: TextStyle(
-                    fontFamily: 'Ubuntu Mono',
+                    fontFamily: BrandFonts.text,
                     fontSize: 12.5,
                     fontWeight: FontWeight.w500,
                     color: fg,
@@ -53,7 +53,7 @@ class FiatCurrencyChip extends StatelessWidget {
                 Text(
                   symbol,
                   style: TextStyle(
-                    fontFamily: 'Ubuntu Mono',
+                    fontFamily: BrandFonts.text,
                     fontSize: 11.5,
                     color: selected
                         ? BrandColors.onPrimary.withValues(alpha: 0.7)

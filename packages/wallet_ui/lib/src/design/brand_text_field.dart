@@ -4,15 +4,12 @@ import 'package:flutter/services.dart';
 import 'brand.dart';
 import 'desktop_layout.dart';
 
-/// Inset text field on a sunken warm ground.
-///
-/// [caption] renders a small static uppercase label above the field (versus
-/// [label], the Material floating label inside it).
+/// Inset text field on a sunken warm ground. [label] is Material's floating label
+/// inside it; a heading above it is the page's own.
 class BrandTextField extends StatelessWidget {
   final TextEditingController? controller;
   final String? hint;
   final String? label;
-  final String? caption;
   final bool obscureText;
   final TextInputType? keyboardType;
   final ValueChanged<String>? onChanged;
@@ -39,8 +36,7 @@ class BrandTextField extends StatelessWidget {
   final TextCapitalization textCapitalization;
   final TextInputAction? textInputAction;
 
-  /// The field's name to screen readers where neither [label] nor [caption]
-  /// gives one; [caption] already names it.
+  /// The field's name to screen readers where [label] does not give one.
   final String? semanticLabel;
 
   const BrandTextField({
@@ -48,7 +44,6 @@ class BrandTextField extends StatelessWidget {
     this.controller,
     this.hint,
     this.label,
-    this.caption,
     this.obscureText = false,
     this.keyboardType,
     this.onChanged,
@@ -111,23 +106,8 @@ class BrandTextField extends StatelessWidget {
       ),
     );
 
-    // The caption names the field to screen readers, read as written rather
-    // than upper-cased, so it is not also read on its own.
     // A name the hint already gives is not added again ("Password, Password").
-    final name = caption ?? semanticLabel;
-    final named = name == null || name == hint ? field : Semantics(label: name, child: field);
-    if (caption == null) return named;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 2, bottom: BrandSpacing.sm),
-          child: ExcludeSemantics(
-            child: Text(caption!.toUpperCase(), style: BrandText.section.copyWith(height: 1)),
-          ),
-        ),
-        named,
-      ],
-    );
+    final name = semanticLabel;
+    return name == null || name == hint ? field : Semantics(label: name, child: field);
   }
 }

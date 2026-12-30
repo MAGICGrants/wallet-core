@@ -8,6 +8,7 @@ import '../design/brand_card.dart';
 import '../design/brand_screen_header.dart';
 import '../design/section_header.dart';
 import '../design/sheet.dart' show isDesktopModal;
+import '../design/square_icon_button.dart';
 import '../design/warning_callout.dart';
 import '../l10n/ui_strings.dart';
 
@@ -19,10 +20,22 @@ class KeyRevealField {
   final String value;
   final bool revealable;
 
-  const KeyRevealField({required this.label, required this.value, this.revealable = false});
+  /// In front of the label, from [HeadingIcons].
+  final IconData? icon;
+
+  /// The value is words to read (a recovery phrase), not characters to check.
+  final bool words;
+
+  const KeyRevealField({
+    required this.label,
+    required this.value,
+    this.revealable = false,
+    this.icon,
+    this.words = false,
+  });
 }
 
-/// A read-only screen of labelled value cards, each with a copy chip and an
+/// A read-only screen of labelled value cards, each with a copy button and an
 /// optional blur-to-reveal — the shared style behind the LWS-keys and
 /// secret-keys screens. Presentational: the view owns per-field reveal state;
 /// the app supplies the values, [onCopy], and optionally [onBack] / a [footer].
@@ -44,8 +57,8 @@ class KeyRevealView extends StatefulWidget {
   /// embedding in another chrome (e.g. the onboarding scaffold's content slot).
   final bool fieldsOnly;
 
-  /// Onboarding shows the title big (below the header); settings shows it small
-  /// in the header centre.
+  /// Onboarding shows the title big (below the header), with the margins of the
+  /// other setup steps; settings shows it small in the header centre.
   final bool largeTitle;
 
   const KeyRevealView({
@@ -74,8 +87,9 @@ class _KeyRevealViewState extends State<KeyRevealView> {
   @override
   Widget build(BuildContext context) {
     // Desktop modal: the card owns the edge padding, so content drops its own.
-    final hpad = isDesktopModal ? 0.0 : 20.0;
-    final fieldInset = isDesktopModal ? 0.0 : 16.0;
+    final setup = widget.largeTitle;
+    final hpad = isDesktopModal ? 0.0 : (setup ? BrandSpacing.xl : 20.0);
+    final fieldInset = isDesktopModal ? 0.0 : (setup ? BrandSpacing.xl : 16.0);
     final scrollChildren = <Widget>[
       if (widget.description != null)
         Padding(
@@ -87,8 +101,7 @@ class _KeyRevealViewState extends State<KeyRevealView> {
         ),
       for (var i = 0; i < widget.fields.length; i++)
         _KeyField(
-          label: widget.fields[i].label,
-          value: widget.fields[i].value,
+          field: widget.fields[i],
           onCopy: () => widget.onCopy(widget.fields[i].value),
           revealLabel: widget.revealLabel,
           hidden: widget.fields[i].revealable && !_revealed.contains(i),
@@ -110,8 +123,7 @@ class _KeyRevealViewState extends State<KeyRevealView> {
         children: [
           for (var i = 0; i < widget.fields.length; i++)
             _KeyField(
-              label: widget.fields[i].label,
-              value: widget.fields[i].value,
+              field: widget.fields[i],
               onCopy: () => widget.onCopy(widget.fields[i].value),
               revealLabel: widget.revealLabel,
               hidden: widget.fields[i].revealable && !_revealed.contains(i),
@@ -189,7 +201,7 @@ class _KeyRevealViewState extends State<KeyRevealView> {
                       children: [
                         if (widget.largeTitle)
                           Padding(
-                            padding: const EdgeInsets.fromLTRB(20, 4, 20, 6),
+                            padding: EdgeInsets.fromLTRB(hpad, 4, hpad, 6),
                             child: Semantics(
                               header: true,
                               namesRoute: true,
@@ -202,7 +214,12 @@ class _KeyRevealViewState extends State<KeyRevealView> {
                   ),
                 ),
                 if (widget.footer != null)
-                  Padding(padding: const EdgeInsets.fromLTRB(16, 6, 16, 12), child: widget.footer!),
+                  Padding(
+                    padding: setup
+                        ? const EdgeInsets.fromLTRB(BrandSpacing.xl, 6, BrandSpacing.xl, 8)
+                        : const EdgeInsets.fromLTRB(16, 6, 16, 12),
+                    child: widget.footer!,
+                  ),
               ],
             ),
           ),
@@ -212,11 +229,12 @@ class _KeyRevealViewState extends State<KeyRevealView> {
   }
 }
 
-/// A labelled read-only value card with a copy chip. [hidden] blurs the value
-/// behind a "tap to reveal" overlay.
+/// A read-only value in a box, under its heading, with a copy button beside
+/// both. [hidden] blurs the value behind a "tap to reveal" overlay, which takes
+/// every tap in the box, and leaves the copy button out for keyboards and
+/// screen readers: nothing is copied before it is shown.
 class _KeyField extends StatelessWidget {
-  final String label;
-  final String value;
+  final KeyRevealField field;
   final VoidCallback onCopy;
   final bool hidden;
   final VoidCallback? onReveal;
@@ -224,8 +242,7 @@ class _KeyField extends StatelessWidget {
   final double horizontalInset;
 
   const _KeyField({
-    required this.label,
-    required this.value,
+    required this.field,
     required this.onCopy,
     this.hidden = false,
     this.onReveal,
@@ -236,108 +253,113 @@ class _KeyField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final valueText = Text(
-      value,
+      field.value,
       style: TextStyle(
-        fontFamily: 'Ubuntu Mono',
+        fontFamily: field.words ? BrandFonts.text : BrandFonts.mono,
         fontSize: 12.5,
         height: 1.6,
         color: BrandColors.ink,
       ),
     );
 
+    final covered = hidden && onReveal != null;
+    final Widget value = !hidden
+        ? valueText
+        : Stack(
+            alignment: Alignment.center,
+            children: [
+              // The blur hides a secret only from the eye: kept out of the
+              // semantics tree, no screen reader or accessibility service can
+              // read it until the user reveals it.
+              SizedBox(
+                width: double.infinity,
+                child: ExcludeSemantics(
+                  child: ImageFiltered(
+                    imageFilter: ui.ImageFilter.blur(sigmaX: 5, sigmaY: 5),
+                    child: valueText,
+                  ),
+                ),
+              ),
+              // Drawn here, tapped through the overlay below.
+              if (onReveal != null) ExcludeSemantics(child: _RevealPill(label: revealLabel ?? '')),
+            ],
+          );
+
     return Padding(
       padding: EdgeInsets.fromLTRB(horizontalInset, 0, horizontalInset, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SectionHeader(label: label, padding: const EdgeInsets.only(left: 4, bottom: 9)),
-          BrandCard(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-            child: Stack(
+      child: BrandCard(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+        child: Stack(
+          children: [
+            Row(
               children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Expanded(
-                      // The blur hides a secret only from the eye: kept out of
-                      // the semantics tree, no screen reader or accessibility
-                      // service can read it until the user reveals it.
-                      child: hidden
-                          ? ExcludeSemantics(
-                              child: ImageFiltered(
-                                imageFilter: ui.ImageFilter.blur(sigmaX: 5, sigmaY: 5),
-                                child: valueText,
-                              ),
-                            )
-                          : valueText,
-                    ),
-                    const SizedBox(width: 11),
-                    _CopyChip(onTap: onCopy, label: label),
-                  ],
-                ),
-                if (hidden && onReveal != null)
-                  Positioned.fill(
-                    child: Tappable(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: onReveal,
-                      // Named for the value it reveals; the pill's own text
-                      // ("Tap to reveal") does not say which.
-                      semanticLabel: revealLabel == null ? null : '$revealLabel, $label',
-                      excludeSemantics: true,
-                      child: Center(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 7),
-                          decoration: BoxDecoration(
-                            color: BrandColors.inverseSurface,
-                            borderRadius: BorderRadius.circular(100),
-                          ),
-                          child: Text(
-                            revealLabel ?? '',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
-                              color: BrandColors.onPrimary,
-                            ),
-                          ),
-                        ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SectionHeader(
+                        label: field.label,
+                        icon: field.icon,
+                        padding: const EdgeInsets.only(bottom: 9),
                       ),
+                      value,
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                // Named by the field's label ("Copy Secret View Key"), never by
+                // its value.
+                ExcludeFocus(
+                  excluding: covered,
+                  child: ExcludeSemantics(
+                    excluding: covered,
+                    child: SquareIconButton(
+                      icon: Icons.copy_outlined,
+                      onTap: onCopy,
+                      semanticLabel: uiStringsOf(context)?.a11yCopyValue(field.label),
                     ),
                   ),
+                ),
               ],
             ),
-          ),
-        ],
+            if (covered)
+              Positioned.fill(
+                child: Tappable(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onReveal,
+                  // Named for the value it reveals; the pill's own text ("Tap
+                  // to Reveal") does not say which.
+                  semanticLabel: revealLabel == null ? null : '$revealLabel, ${field.label}',
+                  excludeSemantics: true,
+                  child: const SizedBox.expand(),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
 }
 
-/// The 34×34 tan copy button used inside a key card. Named to screen readers
-/// by the field's [label] ("Copy Secret View Key"), never by its value.
-class _CopyChip extends StatelessWidget {
-  final VoidCallback onTap;
+class _RevealPill extends StatelessWidget {
   final String label;
 
-  const _CopyChip({required this.onTap, required this.label});
+  const _RevealPill({required this.label});
 
   @override
-  Widget build(BuildContext context) {
-    return Tappable(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      semanticLabel: uiStringsOf(context)?.a11yCopyValue(label),
-      focusRadius: BorderRadius.circular(11),
-      child: Container(
-        width: 34,
-        height: 34,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: BrandColors.surfaceSunken,
-          borderRadius: BorderRadius.circular(11),
-          border: Border.all(color: BrandColors.border),
-        ),
-        child: Icon(Icons.copy_outlined, size: 15, color: BrandColors.primaryDeep),
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 7),
+    decoration: BoxDecoration(
+      color: BrandColors.inverseSurface,
+      borderRadius: BorderRadius.circular(100),
+    ),
+    child: Text(
+      label,
+      style: const TextStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w500,
+        color: BrandColors.onPrimary,
       ),
-    );
-  }
+    ),
+  );
 }

@@ -59,6 +59,7 @@ void main() {
     WidgetTester tester, {
     String? availableText = '1.23 available',
     double width = 360,
+    String amountError = '',
   }) async {
     tester.view.physicalSize = Size(width, 800);
     tester.view.devicePixelRatio = 1;
@@ -69,18 +70,32 @@ void main() {
         home: SendView(
           labels: _labels,
           onBack: () {},
-          addressController: TextEditingController(),
-          addressError: '',
-          openAliasResolving: false,
-          onPaste: () {},
-          onPickContact: () {},
-          amount: amount,
-          amountError: '',
-          onMax: () => amount.setMax(BigInt.parse('1234567890123')),
-          availableText: availableText,
-          selectedPriority: 1,
-          onSelectPriority: (_) {},
-          feeValue: const Text('—'),
+          toCard: SendToCard(
+            labels: _labels,
+            controller: TextEditingController(),
+            isAddress: (_) => false,
+            coinSymbol: 'XMR',
+            iconAsset: '',
+            error: '',
+            onPaste: () {},
+            onPickContact: () {},
+            onClear: () {},
+          ),
+          amountCard: SendAmountCard(
+            label: _labels.amount,
+            amount: amount,
+            error: amountError,
+            maxLabel: _labels.maxButton,
+            switchUnitLabel: _labels.switchUnit,
+            onMax: () => amount.setMax(BigInt.parse('1234567890123')),
+            availableText: availableText,
+          ),
+          priorityCard: SendPriorityCard(
+            labels: _labels,
+            selected: 1,
+            onSelect: (_) {},
+            feeValue: const Text('—'),
+          ),
           onCancel: () {},
           onSend: null,
         ),
@@ -107,8 +122,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('XMR'), findsOneWidget);
-    expect(find.text('≈ \$178.02'), findsOneWidget);
-    expect(find.text('1 XMR ≈ \$356.03'), findsOneWidget);
+    expect(find.text('≈ \$178.02 at \$356.03/XMR'), findsOneWidget);
 
     await tester.tap(find.text('XMR'));
     await tester.pump();
@@ -116,7 +130,8 @@ void main() {
     expect(amount.unit, AmountUnit.fiat);
     expect(find.text('USD'), findsOneWidget);
     expect(find.text('\$'), findsOneWidget); // the prefix
-    expect(find.text('0.5 XMR'), findsOneWidget);
+    // Exact, so without the ≈.
+    expect(find.text('0.5 XMR at \$356.03/XMR'), findsOneWidget);
   });
 
   testWidgets('tapping the converted amount swaps too', (tester) async {
@@ -124,7 +139,7 @@ void main() {
     amount.field.text = '0.5';
     await tester.pump();
 
-    await tester.tap(find.text('≈ \$178.02'));
+    await tester.tap(find.textContaining('≈ \$178.02'));
     await tester.pump();
     expect(amount.unit, AmountUnit.fiat);
   });
@@ -383,7 +398,7 @@ void main() {
           // Without it, the same number is taken, and shown with it.
           await enter(tester, '1234${decimal.mark}56', paste: false);
           expect((amount.refused, amount.coinText), (false, '1234.56'));
-          expect(find.text('1 XMR ≈ \$${userNumber('53412.50')}'), findsOneWidget);
+          expect(find.textContaining('at \$${userNumber('53412.50')}/XMR'), findsOneWidget);
         }
       }
     });
@@ -409,7 +424,10 @@ void main() {
           await tester.pump();
           expect(amount.field.text, '1234567${decimal.mark}89', reason: reason);
           expect((amount.refused, amount.baseUnits), (false, max), reason: reason);
-          expect(find.text('${userNumber('12345.678901234567')} XMR'), findsOneWidget);
+          expect(
+            find.text('${userNumber('12345.678901234567')} XMR at \$${userNumber('100.00')}/XMR'),
+            findsOneWidget,
+          );
 
           // Without a price any more, it is in coins again.
           quotes.set(null);
@@ -453,12 +471,11 @@ void main() {
       await pump(tester);
       expect(find.text('0,000000'), findsOneWidget, reason: 'the hint');
       await enter(tester, '0,5', paste: false);
-      expect(find.text('≈ \$26.706,25'), findsOneWidget);
-      expect(find.text('1 XMR ≈ \$53.412,50'), findsOneWidget);
+      expect(find.text('≈ \$26.706,25 at \$53.412,50/XMR'), findsOneWidget);
       amount.swap();
       await tester.pump();
       expect(amount.field.text, '26706,25');
-      expect(find.text('0,5 XMR'), findsOneWidget);
+      expect(find.text('0,5 XMR at \$53.412,50/XMR'), findsOneWidget);
       expect((amount.coinText, amount.fiatMinorUnits), ('0.5', BigInt.from(2670625)));
       amount.setMax(BigInt.parse('1234567890123'));
       amount.swap();
@@ -488,8 +505,34 @@ void main() {
     });
   });
 
-  testWidgets('without an available line the bottom line is the rate alone', (tester) async {
+  testWidgets('the line is there before an amount, in either unit, so nothing jumps', (
+    tester,
+  ) async {
     await pump(tester, availableText: null);
-    expect(find.text('1 XMR ≈ \$356.03'), findsOneWidget);
+    final field = tester.getSize(find.byType(SendAmountCard));
+    expect(find.text('≈ \$0.00 at \$356.03/XMR'), findsOneWidget);
+    amount.swap();
+    await tester.pump();
+    expect(find.text('0 XMR at \$356.03/XMR'), findsOneWidget);
+    amount.field.text = '20';
+    await tester.pump();
+    expect(tester.getSize(find.byType(SendAmountCard)), field);
+  });
+
+  testWidgets('what is wrong is the last line of the box, and a refused number has no value', (
+    tester,
+  ) async {
+    await pump(tester, amountError: 'Insufficient balance.');
+    amount.field.text = '25';
+    await tester.pump();
+    final box = tester.getRect(find.byType(SendAmountCard));
+    final error = tester.getRect(find.text('Insufficient balance.'));
+    expect(box.contains(error.topLeft) && box.contains(error.bottomRight), isTrue);
+    expect(error.top, greaterThan(tester.getRect(find.text('1.23 available')).bottom));
+
+    amount.field.text = '1,234.56';
+    await tester.pump();
+    expect(find.textContaining('/XMR'), findsNothing);
+    expect(find.textContaining('digit group separators'), findsOneWidget);
   });
 }

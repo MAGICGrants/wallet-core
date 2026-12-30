@@ -1597,7 +1597,7 @@ class WalletManager with ChangeNotifier {
         await GuardUpgradeFiles.discard();
         return _GuardUpgrade.notDue;
       }
-      final to = await guard.passwordForNewWallet(kept.seed);
+      final to = await guard.passwordForWallet(kept.seed, current: from);
       // A seed-derived password the wallet already has (a creation cut short
       // before the guard's record) needs only that record.
       if (to != from) {

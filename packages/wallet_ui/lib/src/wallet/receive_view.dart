@@ -11,6 +11,7 @@ import '../design/brand_screen_header.dart';
 import '../design/brand_segmented.dart';
 import '../design/dropdown_layer.dart';
 import '../design/icon_circle_button.dart';
+import '../design/radio_dot.dart';
 import '../design/section_header.dart';
 import '../design/share_anchor.dart';
 import '../design/warning_callout.dart';
@@ -455,6 +456,8 @@ class ReceiveAssetSelectorCardState extends State<ReceiveAssetSelectorCard> {
               padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 11),
               child: Row(
                 children: [
+                  RadioDot(selected: selected),
+                  const SizedBox(width: 12),
                   CoinMark(coinSymbol: o.coinSymbol, iconAsset: o.iconAsset, size: 32),
                   const SizedBox(width: 12),
                   Expanded(
@@ -474,7 +477,7 @@ class ReceiveAssetSelectorCardState extends State<ReceiveAssetSelectorCard> {
                         Text(
                           o.coinSymbol,
                           style: TextStyle(
-                            fontFamily: 'Ubuntu Mono',
+                            fontFamily: BrandFonts.mono,
                             fontSize: 11.5,
                             height: 1.3,
                             color: BrandColors.inkMuted,
@@ -483,10 +486,6 @@ class ReceiveAssetSelectorCardState extends State<ReceiveAssetSelectorCard> {
                       ],
                     ),
                   ),
-                  if (selected) ...[
-                    const SizedBox(width: 8),
-                    Icon(Icons.check, size: 18, color: BrandColors.primary),
-                  ],
                 ],
               ),
             ),
@@ -659,7 +658,7 @@ class ReceiveQrCard extends StatelessWidget {
                     address,
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                      fontFamily: 'Ubuntu Mono',
+                      fontFamily: BrandFonts.mono,
                       fontSize: 12.5,
                       height: 1.7,
                       color: BrandColors.ink,

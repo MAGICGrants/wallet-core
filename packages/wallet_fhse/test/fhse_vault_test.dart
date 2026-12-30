@@ -242,6 +242,75 @@ void main() {
     );
   }, skip: skip);
 
+  test('the phrase of a BIP39 wallet gives its password, whichever version made it', () async {
+    const seed = Bip39Seed(
+      'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon '
+      'abandon about',
+    );
+    const other = Bip39Seed(
+      'legal winner thank year wave sausage worth useful legal winner thank yellow',
+    );
+    final password = await createWallet(seed);
+    expect(await FhseVault.recoverWithSeed(seed), password);
+
+    // As Skylight 2.3.0 and Spice 1.3.0 left it, keys turned on.
+    final sf = (await WalletKeyTree.releasedFhseSeedFor(seed))!;
+    final released = FhseSecret.rootZ85ForSeed(sf);
+    expect(released, isNot(password));
+    final file = tmp
+        .listSync(recursive: true)
+        .whereType<File>()
+        .singleWhere((f) => f.uri.pathSegments.last == 'fhse_seed');
+    file.writeAsStringSync(await WalletFileCrypto.encryptToBase64(base64.encode(sf), released));
+    final setup = await FhseVault.beginSetup(walletPassword: released);
+    final key = FakeSecurityKey();
+    await setup.addKey(authenticator: key, verification: _pin, name: 'Key');
+    await setup.commit();
+    FhseVault.endSession();
+    expect(await FhseVault.recoverWithSeed(seed), released);
+    expect(await FhseVault.unlock(authenticator: key, verification: _pin), released);
+
+    await expectLater(
+      FhseVault.recoverWithSeed(other),
+      throwsA(
+        isA<FhseVaultException>().having(
+          (e) => e.reason,
+          'reason',
+          FhseVaultFailure.wrongRecoveryPhrase,
+        ),
+      ),
+    );
+  }, skip: skip);
+
+  // Without its `fhse_seed` a wallet looks like one from before security keys,
+  // and the manager moves it onto the guard at the next unlock.
+  test('a wallet that lost its record keeps the password its phrase gave it', () async {
+    const guard = FhseWalletGuard();
+    const seed = Bip39Seed(
+      'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon '
+      'abandon about',
+    );
+    final released = FhseSecret.rootZ85ForSeed((await WalletKeyTree.releasedFhseSeedFor(seed))!);
+    final now = await guard.passwordForNewWallet(seed);
+    expect(released, isNot(now));
+
+    for (final (before, after) in [(released, released), (now, now), ('a random one', now)]) {
+      expect(await guard.passwordForWallet(seed, current: before), after);
+      await guard.keepForNewWallet(after);
+      expect(await guard.keptUnder(after), isTrue);
+      expect(await FhseVault.recoverWithSeed(seed), after);
+      // The seed kept is the password's own: keys can be set up over it.
+      final setup = await FhseVault.beginSetup(walletPassword: after);
+      setup.cancel();
+      await guard.forgetKept();
+    }
+
+    final polyseed = PolyseedSeed(newPolyseed());
+    final password = await guard.passwordForNewWallet(polyseed);
+    expect(await guard.passwordForWallet(polyseed, current: password), password);
+    expect(await guard.passwordForWallet(polyseed, current: 'a random one'), password);
+  }, skip: skip);
+
   test('a 25-word wallet gets a random FHSE seed that still sets up', () async {
     final seed = MoneroLegacySeed(List.filled(25, 'abbey').join(' '));
     final password = await createWallet(seed);

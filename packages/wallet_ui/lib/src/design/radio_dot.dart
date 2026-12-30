@@ -8,7 +8,10 @@ class RadioDot extends StatelessWidget {
   final bool selected;
   final double size;
 
-  const RadioDot({super.key, required this.selected, this.size = 22});
+  /// The hollow ring's colour; [BrandColors.inkDisabled] unless set.
+  final Color? ringColor;
+
+  const RadioDot({super.key, required this.selected, this.size = 22, this.ringColor});
 
   @override
   Widget build(BuildContext context) {
@@ -19,7 +22,9 @@ class RadioDot extends StatelessWidget {
       decoration: BoxDecoration(
         color: selected ? BrandColors.primary : BrandColors.card,
         shape: BoxShape.circle,
-        border: selected ? null : Border.all(color: BrandColors.inkDisabled, width: 1.6),
+        border: selected
+            ? null
+            : Border.all(color: ringColor ?? BrandColors.inkDisabled, width: 1.6),
       ),
       child: selected ? Icon(Icons.check, size: size * 0.64, color: BrandColors.onPrimary) : null,
     );

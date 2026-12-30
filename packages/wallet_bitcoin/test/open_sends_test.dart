@@ -242,9 +242,14 @@ void main() {
     bool all = false,
   }) async => await w.createTx(to, BigInt.from(sats), all) as BitcoinPendingTx;
 
-  Future<BroadcastOutcome> commit(BitcoinWallet w, BitcoinPendingTx tx) async {
+  /// [to] is the address on the sheet, the one [tx] was built for.
+  Future<BroadcastOutcome> commit(
+    BitcoinWallet w,
+    BitcoinPendingTx tx, {
+    String to = _theirs,
+  }) async {
     try {
-      await w.commitTx(tx, _theirs);
+      await w.commitTx(tx, to);
       return BroadcastOutcome.accepted;
     } on BroadcastFailure catch (e) {
       return e.outcome;
@@ -318,7 +323,7 @@ void main() {
       await sync(w);
       server.says = null;
       final second = await build(w, to: to, all: all);
-      expect(await commit(w, second), BroadcastOutcome.accepted);
+      expect(await commit(w, second, to: to), BroadcastOutcome.accepted);
       expect(server.raws, isNot(contains(computeTxid(first.rawHex))));
       expect(server.raws, contains(computeTxid(second.rawHex)));
     });
@@ -341,7 +346,11 @@ void main() {
       await sync(w);
       server.says = null;
       final tx = await build(w, to: _theirTaproot);
-      expect(await commit(w, tx), BroadcastOutcome.accepted, reason: '$rate sat/vB');
+      expect(
+        await commit(w, tx, to: _theirTaproot),
+        BroadcastOutcome.accepted,
+        reason: '$rate sat/vB',
+      );
     }
   });
 
@@ -533,12 +542,13 @@ void main() {
       final w = await open();
       final earlier = <BitcoinPendingTx>[];
       for (var k = 0; k < 6; k++) {
+        final to = random.nextBool() ? _theirs : _theirTaproot;
         final BitcoinPendingTx tx;
         try {
           tx = await build(
             w,
             sats: 600 + random.nextInt(random.nextBool() ? 5000 : 2000000),
-            to: random.nextBool() ? _theirs : _theirTaproot,
+            to: to,
             all: random.nextInt(4) == 0,
           );
         } catch (e) {
@@ -558,7 +568,7 @@ void main() {
         for (final e in earlier) {
           expect(coins.intersection(server.coinsOf(e.rawHex)), isNotEmpty);
         }
-        expect(await commit(w, tx), BroadcastOutcome.rejected);
+        expect(await commit(w, tx, to: to), BroadcastOutcome.rejected);
         earlier.add(tx);
         if (random.nextInt(3) == 0) {
           server.handlers['blockchain.scripthash.listunspent'] = (_) => <Object>[];

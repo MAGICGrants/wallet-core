@@ -17,8 +17,14 @@ String hex(List<int> b) => b.map((x) => x.toRadixString(16).padLeft(2, '0')).joi
 String newPolyseed() => MoneroSeedCodec.current.newPolyseed();
 
 void main() {
-  setUpAll(() => MoneroSeedCodec.current = const RecordedSeedCodec());
-  tearDownAll(() => MoneroSeedCodec.current = null);
+  setUpAll(() {
+    MoneroSeedCodec.current = const RecordedSeedCodec();
+    WalletAppConfig.install(WalletAppConfig.skylight);
+  });
+  tearDownAll(() {
+    MoneroSeedCodec.current = null;
+    WalletAppConfig.resetForTesting();
+  });
 
   final skip = useHostLibrary();
 
@@ -47,14 +53,20 @@ void main() {
     expect(sf, isNot(m));
   }, skip: skip);
 
-  test('BIP39: the FHSE seed is H_32[r]("Monero FHSE seed" ‖ IntToBytes32(0))', () async {
+  test("BIP39: the FHSE seed is under the app's label, and was under Monero's", () async {
     const abandon =
         'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon '
         'abandon about';
+    const seed = Bip39Seed(abandon);
     expect(
-      hex(await WalletKeyTree.fhseSeedFor(const Bip39Seed(abandon))),
+      hex(await WalletKeyTree.fhseSeedFor(seed)),
+      'ed79d2aca57cf35e6e1ea2d5f4e1d788e4fb9e4edebcf69ab1f42b2457183325',
+    );
+    expect(
+      hex((await WalletKeyTree.releasedFhseSeedFor(seed))!),
       '524b1b466ea9bb86e19cdc221886da67e3463687660f45151809883815354625',
     );
+    expect(await WalletKeyTree.releasedFhseSeedFor(PolyseedSeed(newPolyseed())), isNull);
   }, skip: skip);
 
   test('polyseed: the FHSE seed is a function of the seed alone', () async {

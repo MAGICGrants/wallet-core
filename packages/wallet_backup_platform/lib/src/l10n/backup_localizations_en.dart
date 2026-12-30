@@ -66,32 +66,24 @@ class BackupLocalizationsEn extends BackupLocalizations {
   String get backupOpening => 'Opening your backup…';
 
   @override
-  String backupSummary(int payments, int contacts, int labels) {
-    String _temp0 = intl.Intl.pluralLogic(
-      payments,
-      locale: localeName,
-      other: '$payments payments',
-      one: '1 payment',
-    );
-    String _temp1 = intl.Intl.pluralLogic(
-      contacts,
-      locale: localeName,
-      other: '$contacts contacts',
-      one: '1 contact',
-    );
-    String _temp2 = intl.Intl.pluralLogic(
-      labels,
-      locale: localeName,
-      other: '$labels address labels',
-      one: '1 address label',
-    );
-    return '$_temp0, $_temp1, and $_temp2 backed up';
+  String backupLastChecked(String time) {
+    return 'Checked $time';
   }
 
   @override
-  String backupLastChecked(String time) {
-    return 'Last checked $time';
-  }
+  String get backupBackedUp => 'Backed Up';
+
+  @override
+  String get backupNotYet => 'Not Backed Up Yet';
+
+  @override
+  String get backupPaymentsCount => 'Payments';
+
+  @override
+  String get backupContactsCount => 'Contacts';
+
+  @override
+  String get backupLabelsCount => 'Address Labels';
 
   @override
   String get backupICloud => 'iCloud';
@@ -167,13 +159,13 @@ class BackupLocalizationsEn extends BackupLocalizations {
   String get backupFileSection => 'Backup File';
 
   @override
-  String get backupExport => 'Save a Backup File';
+  String get backupExport => 'Save';
 
   @override
   String get backupExported => 'Backup file saved';
 
   @override
-  String get backupImport => 'Import a Backup File';
+  String get backupImport => 'Import';
 
   @override
   String backupImported(int count) {
@@ -187,7 +179,7 @@ class BackupLocalizationsEn extends BackupLocalizations {
   }
 
   @override
-  String get backupImportNothingNew => 'Nothing new in that file';
+  String get backupImportNothingNew => 'Nothing new in that file.';
 
   @override
   String get backupImportWrongWallet => 'That file isn\'t a backup of this wallet';
@@ -279,9 +271,6 @@ class BackupLocalizationsEn extends BackupLocalizations {
   String get backupDeletedAndroid => 'Android backup copy deleted';
 
   @override
-  String get backupDeleteConfirm => 'Delete';
-
-  @override
   String get backupCancel => 'Cancel';
 
   @override
@@ -307,7 +296,7 @@ class BackupLocalizationsEn extends BackupLocalizations {
       other: '$labels address labels',
       one: '1 address label',
     );
-    return 'Restored $_temp0, $_temp1, and $_temp2 from your backup';
+    return 'Restored $_temp0, $_temp1, and $_temp2 from your backup.';
   }
 
   @override

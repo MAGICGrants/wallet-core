@@ -10,8 +10,8 @@ use crate::{
   file::cut,
   keys::{dscalar, mpoint, AccountKeys},
   state::{
-    ChainTx, Migration, Origin, OutputKind, OwnedOutput, SeedRecord, SentTx, SpendCandidate,
-    SpentBy,
+    ChainTx, Migration, NewSeed, Origin, OutputKind, OwnedOutput, SeedRecord, SentTx,
+    SpendCandidate, SpentBy,
   },
   test_support::{random_keys, random_scalar, remove_wallet, temp_path},
 };
@@ -56,6 +56,7 @@ fn full(mode: Mode) -> (WalletData, AccountKeys) {
   let seed = SeedRecord::Legacy { language: "Português".into() };
   let mut data = WalletData::new(1, mode, spend, view, seed, Some(900));
   data.spend_public = Some(keys.public_spend_hex());
+  data.root = Some(std::sync::Arc::new(file::random_root()));
 
   let received = |amount, coinbase| ChainTx {
     height: Some(1_000),
@@ -163,7 +164,7 @@ fn contents(data: &WalletData) -> (Vec<u8>, Vec<u8>, (Vec<u8>, Vec<u8>)) {
   let public = data.spend_public.as_deref().unwrap();
   (
     encode_keys(data, public).unwrap().to_vec(),
-    encode_records(data).unwrap().to_vec(),
+    encode_records(data, public).unwrap().to_vec(),
     encode_scan(data, public).unwrap(),
   )
 }
@@ -360,37 +361,63 @@ fn a_new_password_rewrites_the_keys_file_alone() {
   remove_wallet(&base);
 }
 
-/// With the keys file gone, the seed typed again opens the records: whatever
-/// kind of seed it is.
+/// With the keys file gone, a Polyseed or a BIP39 phrase typed again opens the
+/// records. 25 words do not, nor do they say what would.
 #[test]
-fn the_seed_alone_opens_the_records() {
-  let (legacy, _) = full(Mode::Node);
-  let phrase = || crate::seed::polyseed_phrase(&crate::seed::new_polyseed());
-  let polyseed = SeedRecord::Polyseed { phrase: phrase() };
-  let bip39 = SeedRecord::Bip39 { root: Zeroizing::new([9; 32]) };
-  let mut roots = vec![];
-  for seed in [legacy.seed.clone(), polyseed, bip39] {
+fn a_seed_that_gives_the_root_opens_the_records() {
+  let polyseed = crate::seed::new_polyseed();
+  let words = |given: &NewSeed| matches!(given.record, SeedRecord::Legacy { .. });
+  let given: [&dyn Fn() -> NewSeed; 3] =
+    [&|| NewSeed::polyseed(&polyseed), &|| NewSeed::bip39(Zeroizing::new([9; 32])), &|| {
+      NewSeed::legacy("English")
+    }];
+  for seed in given {
     let base = temp_path("oxide-files-test");
-    let mut data = legacy.clone();
-    data.seed = seed.clone();
-    let public = data.spend_public.clone().unwrap();
+    let (mut data, keys) = full(Mode::Node);
+    let made = seed();
+    (data.seed, data.root) = (made.record, Some(made.root));
+    let public = keys.public_spend_hex();
     create(&base, PASSWORD, &data, &public, false).unwrap();
+    fs::write(directory(&base).join("keys"), b"damaged").unwrap();
+
     // Only the spend key and the seed, as a restore has them.
-    let typed =
-      WalletData::new(1, Mode::Node, data.spend.clone(), data.view.clone(), seed, Some(0));
-    let root = root(&typed).unwrap();
-    let bytes = fs::read(directory(&base).join("records")).unwrap();
-    let (plain, _) = unseal(Kind::Records, &With::Root(&root), &bytes).unwrap();
-    let mut read = typed.clone();
-    decode_records(&plain, &mut read).unwrap();
-    assert_eq!(read.sent.len(), 2);
-    roots.push(*root);
+    let typed = seed();
+    let gives_none = words(&typed);
+    let mut fresh =
+      WalletData::new(1, Mode::Node, data.spend.clone(), data.view.clone(), typed.record, Some(0));
+    fresh.root = Some(typed.root);
+    let again = with_records_there(&base, fresh, &public).unwrap();
+    assert_eq!(again.sent.len(), if gives_none { 0 } else { 2 });
+    // Neither the spend key nor the view key is a way in.
+    for key in [data.spend.as_ref().unwrap(), &data.view] {
+      let mut root = Zeroizing::new([0; 32]);
+      hex::decode_to_slice(key.as_str(), root.as_mut()).unwrap();
+      let bytes = fs::read(directory(&base).join("records")).unwrap();
+      assert!(unseal(Kind::Records, &With::Root(&root), &bytes).is_err());
+    }
     remove_wallet(&base);
   }
-  // Only 25 words have nothing better than the spend key.
-  let spend = hex::decode(legacy.spend.as_ref().unwrap().as_str()).unwrap();
-  assert_eq!(roots[0].as_slice(), spend);
-  assert!(roots[1..].iter().all(|root| root.as_slice() != spend));
+}
+
+/// One BIP39 phrase could give two wallets, and both the same root.
+#[test]
+fn records_of_another_wallet_with_the_same_root_are_not_taken() {
+  let (base, data, _) = make(Mode::Node);
+  let (mut other, keys) = full(Mode::Node);
+  (other.root, other.sent) = (data.root.clone(), Default::default());
+  let public = keys.public_spend_hex();
+  assert!(with_records_there(&base, other.clone(), &public).unwrap().sent.is_empty());
+
+  // Nor when they are put where the wallet's own were.
+  let records = fs::read(directory(&base).join("records")).unwrap();
+  let theirs = temp_path("oxide-files-test");
+  create(&theirs, PASSWORD, &other, &public, false).unwrap();
+  fs::write(directory(&theirs).join("records"), &records).unwrap();
+  let _ = fs::remove_file(directory(&theirs).join("records.prev"));
+  let (opened, _, notes) = open(&theirs, PASSWORD, Mode::Node).unwrap();
+  assert!(opened.sent.is_empty() && notes.contains(&Note::RecordsLost));
+  remove_wallet(&base);
+  remove_wallet(&theirs);
 }
 
 #[test]
@@ -423,7 +450,9 @@ fn a_refused_send_an_earlier_version_found_mined_is_no_longer_refused() {
   let sent = data.sent.get_mut(&hex_of(0xb2)).unwrap();
   (sent.given_up_at, sent.mined_at) = (None, Some(1_060));
   let mut again = data.clone();
-  decode_records(&with_saves(&data, 1, &encode_records(&data).unwrap()), &mut again).unwrap();
+  let public = data.spend_public.clone().unwrap();
+  let records = encode_records(&data, &public).unwrap();
+  decode_records(&with_saves(&data, 1, &records), &mut again, &public).unwrap();
   let back = &again.sent[&hex_of(0xb2)];
   assert_eq!((back.refused, back.failed, back.mined_at), (false, false, Some(1_060)));
 }
@@ -708,7 +737,7 @@ fn contents_that_make_no_sense_are_damage_and_never_a_panic() {
     let mut into = data.clone();
     let result = match which {
       0 => decode_keys(&bytes, Mode::Node).map(|_| ()),
-      1 => decode_records(&bytes, &mut into).map(|_| ()),
+      1 => decode_records(&bytes, &mut into, &public).map(|_| ()),
       _ => decode_scan(&bytes, &mut into, &public),
     };
     match result {

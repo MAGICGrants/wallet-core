@@ -1025,7 +1025,7 @@ mod tests {
     let keys = crate::test_support::random_keys(monero_wallet::address::Network::Testnet);
     let path = crate::test_support::temp_path("oxide-api-test");
     let w =
-      Wallet::create(node_wallet(&path), keys, crate::state::SeedRecord::None, Some(1)).unwrap();
+      Wallet::create(node_wallet(&path), keys, crate::state::NewSeed::none(), Some(1)).unwrap();
     let cell = WalletCell::new(Ok(w));
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     registry().wallets.insert(id, cell.clone());
@@ -1085,9 +1085,7 @@ mod tests {
       )
     };
     let keys = crate::test_support::random_keys(monero_wallet::address::Network::Testnet);
-    drop(
-      Wallet::create(node_wallet(&path), keys, crate::state::SeedRecord::None, Some(1)).unwrap(),
-    );
+    drop(Wallet::create(node_wallet(&path), keys, crate::state::NewSeed::none(), Some(1)).unwrap());
     let left_open = open();
     assert_eq!(call("wallet.error", json!({"wallet": left_open})), json!(""));
 

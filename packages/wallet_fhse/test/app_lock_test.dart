@@ -7,6 +7,7 @@ import 'package:wallet_domain/wallet_domain.dart';
 import 'package:wallet_fhse/security_keys_ui.dart';
 import 'package:wallet_infra/testing.dart';
 import 'package:wallet_infra/wallet_infra.dart';
+import 'package:wallet_ui/wallet_ui.dart' show ModeSelectCard;
 
 /// App Lock is always on. Its one setting is how long the app may be away
 /// first: in the background on a phone, without use on a computer. The time is
@@ -382,6 +383,21 @@ void main() {
       expect(asked, isEmpty);
       expect(await AppLockPreferences.minutes(), 10);
       expect(find.text('10 minutes'), findsOneWidget);
+    });
+
+    testWidgets('each time is a choice card, and only the current one is picked', (tester) async {
+      await openTile(tester);
+      await tester.tap(find.text('Lock App After'));
+      await tester.pumpAndSettle();
+      final cards = tester.widgetList<ModeSelectCard>(find.byType(ModeSelectCard)).toList();
+      expect(cards, hasLength(AppLockPreferences.minuteOptions.length));
+      expect(
+        [
+          for (final c in cards)
+            if (c.selected) c.title,
+        ],
+        ['10 minutes'],
+      );
     });
 
     testWidgets('a longer time asks the owner first', (tester) async {

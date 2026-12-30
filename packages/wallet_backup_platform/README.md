@@ -66,15 +66,15 @@ nothing is written anywhere, on the device or off it.
 - **Everywhere:** saving the whole backup as one file (the share sheet on a
   phone, a save dialog on a desktop OS) and importing one.
 - **The screens:** Settings > Backup (`MetadataBackupScreen`): the automatic
-  locations as toggles (with the sync folder's folder, status and "Change
-  Folder" in its card while on), and the backup file below them, usable at
+  locations as toggles in one box (with the sync folder's folder, status and
+  "Change Folder" in its row while on), and the backup file below them, usable at
   any time and alongside them. There is no switch of its own: the copy on this device
   is kept only while a location is on, and turning the last one off deletes it,
   leaving iCloud's, Android backup's, every saved file, the wallets and the
   address book. With none on, saving a file or importing one uses the copy for
   that step alone. The only deletes of a
   location's files are its own links, "Delete the iCloud Copy" and "Delete the
-  Android Backup Copy", each shown in its card while that location is off. Then "Import Wallet Data" after
+  Android Backup Copy", each shown in its row while that location is off. Then "Import Wallet Data" after
   a restore from the seed (`ImportWalletDataScreen`, shown by
   `scheduleImportWalletData`), with three choices:
   - *From iCloud / Android Backup:* looks there first without writing
@@ -112,8 +112,9 @@ app's Tor.
    app's name, iCloud container and export file name. Background isolates do
    not install it.
 2. Add `BackupLocalizations.delegate`, route to `MetadataBackupScreen` from
-   Settings, and call `scheduleImportWalletData(context)` just before a
-   restore from the seed leaves for the home screen.
+   Settings, and call `scheduleImportWalletData(context, logo: …)`, with the
+   logo its setup screens show, just before a restore from the seed leaves for
+   the home screen.
 3. **iOS.** In `Runner.entitlements`:
 
    ```xml

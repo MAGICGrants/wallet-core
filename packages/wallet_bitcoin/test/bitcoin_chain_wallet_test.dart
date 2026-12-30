@@ -1405,6 +1405,36 @@ void main() {
       expect(wallet.commitTx(_NotABitcoinTx(), _theirs), throwsA(isA<ArgumentError>()));
     });
 
+    test('a tx built for another address than the confirmed one is refused', () async {
+      await fundedWallet();
+      final tx = await wallet.createTx(_theirs, BigInt.from(50000), false);
+      // The change comes back to the wallet, and is not what was confirmed.
+      for (final other in [_receive0, '1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2', 'no address', '']) {
+        await expectLater(wallet.commitTx(tx, other), throwsA(isA<ArgumentError>()), reason: other);
+      }
+      expect(fake.broadcasts, isEmpty);
+      await wallet.commitTx(tx, _theirs);
+      expect(fake.broadcasts, hasLength(1));
+    });
+
+    for (final (form, address) in [
+      ('p2wpkh', _theirs),
+      ('p2wpkh in capitals', _theirs.toUpperCase()),
+      ('p2pkh', '1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2'),
+      ('p2sh', '3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy'),
+      ('p2tr', 'bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0'),
+    ]) {
+      for (final max in [false, true]) {
+        test('a tx to $form goes out to that address${max ? ', with everything' : ''}', () async {
+          await fundedWallet();
+          expect(wallet.isAddressValid(address), isTrue);
+          final tx = await wallet.createTx(address, BigInt.from(50000), max);
+          await wallet.commitTx(tx, address);
+          expect(fake.broadcasts, hasLength(1));
+        });
+      }
+    }
+
     group('each coin is checked against its parent before signing', () {
       // A SegWit v0 signature commits to its own
       // input's value and no other, and that value is whatever `listunspent`

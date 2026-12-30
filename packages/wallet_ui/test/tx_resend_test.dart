@@ -56,7 +56,6 @@ const _labels = TxDetailsSheetLabels(
   copied: 'Copied!',
   received: 'Received',
   sent: 'Sent',
-  copyHint: 'tap any value to copy',
 );
 
 void main() {

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../design/section_header.dart';
 import '../design/brand.dart';
 import '../design/brand_button.dart';
 import '../design/settings_group.dart';
@@ -181,6 +182,7 @@ class _SecurityChecklistSheetState extends State<_SecurityChecklistSheet> {
                           children: [
                             SettingsGroup(
                               label: l.homeSection,
+                              icon: HeadingIcons.homeScreen,
                               tiles: [
                                 SettingsToggleTile(
                                   title: l.showOnHome,
@@ -194,6 +196,7 @@ class _SecurityChecklistSheetState extends State<_SecurityChecklistSheet> {
                               const SizedBox(height: 18),
                               SettingsGroup(
                                 label: l.stepsSection,
+                                icon: HeadingIcons.reminders,
                                 tiles: [
                                   for (final MapEntry(key: step, value: done) in steps.entries)
                                     SettingsToggleTile(

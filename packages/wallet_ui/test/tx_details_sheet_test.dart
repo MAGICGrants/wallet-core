@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_domain/wallet_domain.dart';
+import 'package:wallet_fiat/wallet_fiat.dart';
 import 'package:wallet_ui/wallet_ui.dart';
 
 /// The sheet is localization-agnostic: it renders and copies using only the
@@ -28,6 +29,18 @@ class _FakeWallet implements CryptoWallet {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _Prices extends FiatRateModel {
+  _Prices({this.off = false});
+
+  final bool off;
+
+  @override
+  bool get isDisabled => off;
+
+  @override
+  double? rateFor(String coinSymbol, {bool? walletActive}) => 508.83;
+}
+
 const _labels = TxDetailsSheetLabels(
   title: 'Transaction',
   hash: 'Hash',
@@ -43,13 +56,16 @@ const _labels = TxDetailsSheetLabels(
   copied: 'Copied!',
   received: 'Received',
   sent: 'Sent',
-  copyHint: 'tap any value to copy',
 );
 
 void main() {
-  TxDetails sampleTx({TxStatus status = TxStatus.ok, int height = 100}) => TxDetails(
+  TxDetails sampleTx({
+    TxStatus status = TxStatus.ok,
+    int height = 100,
+    int direction = txDirectionIncoming,
+  }) => TxDetails(
     index: 0,
-    direction: 0,
+    direction: direction,
     hash: 'deadbeefcafe0123456789',
     amountBaseUnits: BigInt.from(1500000000000), // 1.5 XMR
     feeBaseUnits: BigInt.zero,
@@ -112,6 +128,37 @@ void main() {
 
     // Drain SecureClipboard's 60s auto-clear timer so no timer outlives the test.
     await tester.pump(const Duration(seconds: 61));
+  });
+
+  testWidgets('what it is worth today is a row under the amount, and not with prices off', (
+    tester,
+  ) async {
+    for (final (prices, shown) in [(_Prices(), true), (_Prices(off: true), false), (null, false)]) {
+      if (prices != null) addTearDown(prices.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: const [WalletUiLocalizations.delegate],
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showTxDetailsSheet(
+                context: context,
+                wallet: _FakeWallet(),
+                tx: sampleTx(),
+                labels: _labels,
+                fiatRate: prices,
+              ),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      expect(find.text('Value Today'), shown ? findsOneWidget : findsNothing);
+      expect(find.text(r'$763.25'), shown ? findsOneWidget : findsNothing);
+      tester.state<NavigatorState>(find.byType(Navigator)).pop();
+      await tester.pumpAndSettle();
+    }
   });
 
   testWidgets('shows every digit of the amount and fee, never rounded', (tester) async {
@@ -209,7 +256,7 @@ void main() {
       final copied = mockClipboard(tester);
       await open(tester, withRecipients([TxRecipient(addrA, BigInt.from(1000000000000))]));
 
-      await tapIcon(tester, lineIcons('4AdUnd…F8Fh').at(0));
+      await tapIcon(tester, lineIcons('4AdUndZH…QKLhF8Fh').at(0));
 
       expect(copied(), addrA);
       expect(copied(), isNot(contains('…')), reason: 'never the shortened display text');
@@ -221,7 +268,7 @@ void main() {
       final copied = mockClipboard(tester);
       await open(tester, withRecipients([TxRecipient(addrA, BigInt.from(1000000000000))]));
 
-      await tapIcon(tester, lineIcons('4AdUnd…F8Fh').at(1));
+      await tapIcon(tester, lineIcons('4AdUndZH…QKLhF8Fh').at(1));
 
       // The same text the amount row above the list copies.
       expect(copied(), '1 XMR');
@@ -236,7 +283,7 @@ void main() {
       // The confirmations row ('5') sets the value column and the icon column.
       final row = find.ancestor(of: find.text('5'), matching: find.byType(Row)).first;
       final rowIcon = find.descendant(of: row, matching: find.byIcon(Icons.copy_outlined));
-      final amountIcon = lineIcons('4AdUnd…F8Fh').at(1);
+      final amountIcon = lineIcons('4AdUndZH…QKLhF8Fh').at(1);
 
       expect(
         tester.getRect(find.text('1 XMR')).right,
@@ -258,10 +305,10 @@ void main() {
         ]),
       );
 
-      await tapIcon(tester, lineIcons('86bNCY…hkGz').at(0));
+      await tapIcon(tester, lineIcons('86bNCYdW…VGaBhkGz').at(0));
       expect(copied(), addrB);
 
-      await tapIcon(tester, lineIcons('86bNCY…hkGz').at(1));
+      await tapIcon(tester, lineIcons('86bNCYdW…VGaBhkGz').at(1));
       expect(copied(), '0.5 XMR');
       await tester.pump(const Duration(seconds: 61));
     });
@@ -310,7 +357,9 @@ void main() {
 
       await open(tester, sent());
 
-      final line = find.ancestor(of: find.text('86bNCY…hkGz'), matching: find.byType(Row)).first;
+      final line = find
+          .ancestor(of: find.text('86bNCYdW…VGaBhkGz'), matching: find.byType(Row))
+          .first;
       final icons = find.descendant(of: line, matching: find.byIcon(Icons.copy_outlined));
 
       await tester.ensureVisible(icons.at(0));
@@ -336,13 +385,28 @@ void main() {
       expect(find.textContaining('not confirmed'), findsNothing);
     });
 
-    testWidgets('a failed transaction says so, above everything else', (tester) async {
+    testWidgets('a payment of ours that failed is no reason to pay again at once', (tester) async {
+      await open(tester, sampleTx(status: TxStatus.failed, direction: txDirectionOutgoing));
+      expect(
+        find.text(
+          'Your server says this payment failed, so the recipient was probably not paid. '
+          'Check with the recipient and a trusted block explorer before you pay again.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('The funds were not sent'), findsNothing);
+    });
+
+    testWidgets('one to us that failed says so', (tester) async {
       await open(tester, sampleTx(status: TxStatus.failed));
       expect(find.text('This transaction failed. The funds were not sent.'), findsOneWidget);
     });
 
     testWidgets('one in no block is not said to have moved nothing', (tester) async {
-      await open(tester, sampleTx(status: TxStatus.failed, height: 0));
+      await open(
+        tester,
+        sampleTx(status: TxStatus.failed, height: 0, direction: txDirectionOutgoing),
+      );
       expect(
         find.text(
           'Your server has not seen this payment, so it was probably not sent. '
@@ -382,7 +446,6 @@ void main() {
           copied: 'Copied!',
           received: 'Received',
           sent: 'Sent',
-          copyHint: 'tap any value to copy',
           failed: 'Transaktion fehlgeschlagen',
         ),
       );

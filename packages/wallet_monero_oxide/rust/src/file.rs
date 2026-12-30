@@ -20,8 +20,8 @@
 //! and never from an error's text.
 //!
 //! The keys file is sealed with a key from the wallet password (Argon2id). The
-//! others' keys come from the seed ([`Key::derived`]): the seed alone opens
-//! them, and a new password rewrites the one small file.
+//! others' keys come from the root it holds ([`Key::derived`]), so a new
+//! password rewrites the one small file.
 
 use std::{
   fs,
@@ -142,6 +142,13 @@ fn random<const N: usize>() -> [u8; N] {
   let mut bytes = [0u8; N];
   OsRng.fill_bytes(&mut bytes);
   bytes
+}
+
+/// A root for the files of a wallet whose seed gives none (`contents::root`).
+pub fn random_root() -> Zeroizing<[u8; 32]> {
+  let mut root = Zeroizing::new([0u8; 32]);
+  OsRng.fill_bytes(root.as_mut());
+  root
 }
 
 impl Key {

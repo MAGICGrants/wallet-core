@@ -119,8 +119,6 @@ const _labels = HomeLabels(
   change: _change,
   chartTitle: 'Balance · 90 days',
   chartToday: 'Today',
-  chartEachCoin: "Each coin's balance",
-  chartNew: 'New',
   chartEmpty: 'Nothing yet',
 );
 String _incomingMore(int others) => 'Incoming (+$others)';
@@ -626,7 +624,7 @@ void main() {
       expect(sections.incoming([(wallet: xmr, tokens: const <CryptoWallet>[])], now: _now), isNull);
     });
 
-    test('one coin: its change in coins; several: a percentage or "New"', () {
+    test('the change is in coins, for one coin and for each of several', () {
       final sections = HomeSections(activity: HomeActivity(), labels: _labels);
       final xmr = _Coin('XMR')
         ..total = BigInt.from(8100000000000)
@@ -642,8 +640,27 @@ void main() {
         (wallet: xmr, tokens: const <CryptoWallet>[]),
         (wallet: btc, tokens: const <CryptoWallet>[]),
       ], now: _now);
-      expect(several.note, "Each coin's balance");
-      expect(several.series.map((s) => s.change), ['+170%', 'New']);
+      expect(several.note, isNull);
+      expect(several.series.map((s) => s.change), ['+5.1 XMR', '+0.00001 BTC']);
+      expect(several.series.map((s) => s.up), [true, true]);
+    });
+
+    test('a coin keeps its line, whatever else is on the chart', () {
+      final sections = HomeSections(activity: HomeActivity(), labels: _labels);
+      HomeCoin held(String symbol) => (
+        wallet: _Coin(symbol)
+          ..total = BigInt.from(8100000000000)
+          ..history = [_tx(daysAgo: 30, amount: 5100000000000)],
+        tokens: const <CryptoWallet>[],
+      );
+      List<List<double>?> dashes(List<String> coins) => [
+        for (final s in sections.chart(coins.map(held).toList(), now: _now).series) s.dash,
+      ];
+      final all = dashes(['BTC', 'ETH', 'DAI', 'XMR']);
+      expect(all.map((d) => '$d').toSet(), hasLength(4), reason: 'each its own');
+      expect(all.last, isNull, reason: "Monero's is solid");
+      expect(dashes(['XMR', 'BTC']), [null, all.first]);
+      expect(dashes(['TBTC', 'XMR']), [all.first, null]);
     });
 
     test('before any transaction the chart says so instead of drawing', () {

@@ -7,8 +7,7 @@ import 'package:wallet_ui/wallet_ui.dart';
 /// app could read it; anything else pasted there is left alone.
 void main() {
   final labels = RestoreWalletLabels(
-    title: 'Restore',
-    subtitle: 'Enter your seed',
+    title: 'Enter Your Recovery Phrase',
     seedLength: 'Length',
     paste: 'Paste',
     restoreButton: 'Restore',
@@ -54,6 +53,49 @@ void main() {
     await tester.pumpAndSettle();
     return clipboard;
   }
+
+  testWidgets('the title is above the words on a phone, and left to the shell on desktop', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(400, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    Future<void> show({required bool embedded}) => tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RestoreWalletView(
+            labels: labels,
+            seedTypes: const [
+              SeedTypeOption(id: 'polyseed', label: 'Polyseed', fixedWordCount: 16),
+              SeedTypeOption(id: 'legacy', label: 'Legacy', fixedWordCount: 25),
+            ],
+            restorePointFields: const SizedBox(),
+            onRestore: (_, _) {},
+            stepCount: embedded ? null : 6,
+            stepIndex: embedded ? null : 4,
+            embedded: embedded,
+          ),
+        ),
+      ),
+    );
+
+    final semantics = tester.ensureSemantics();
+    await show(embedded: false);
+    final title = find.text('Enter Your Recovery Phrase');
+    expect(
+      tester.getSemantics(title),
+      isSemantics(label: 'Enter Your Recovery Phrase', isHeader: true, namesRoute: true),
+    );
+    expect(
+      tester.getBottomLeft(title).dy,
+      lessThan(tester.getTopLeft(find.byType(BrandSegmented)).dy),
+    );
+    expect(find.byType(StepDots), findsOneWidget);
+
+    await show(embedded: true);
+    expect(title, findsNothing);
+    semantics.dispose();
+  });
 
   testWidgets('a pasted seed fills the grid and leaves the clipboard', (tester) async {
     final words = [for (var i = 0; i < 16; i++) 'word$i'];

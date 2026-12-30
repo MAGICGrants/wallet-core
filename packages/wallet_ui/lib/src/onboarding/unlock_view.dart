@@ -123,14 +123,6 @@ class UnlockView extends StatelessWidget {
                 const SizedBox(height: BrandSpacing.lg),
                 _title(),
                 const SizedBox(height: BrandSpacing.xl),
-                if (labels.passwordLabel != null) ...[
-                  // Names the field below, read as written rather than
-                  // upper-cased, so it is not also read on its own.
-                  ExcludeSemantics(
-                    child: Text(labels.passwordLabel!.toUpperCase(), style: BrandText.section),
-                  ),
-                  const SizedBox(height: BrandSpacing.sm),
-                ],
                 BrandTextField(
                   controller: passwordController,
                   // Desktop only (this layout): the screen is for typing it.
@@ -233,7 +225,7 @@ class UnlockView extends StatelessWidget {
           Text(
             version!,
             style: TextStyle(
-              fontFamily: 'Ubuntu Mono',
+              fontFamily: BrandFonts.text,
               fontSize: 10.5,
               height: 1,
               color: BrandColors.inkFaint,
@@ -296,7 +288,7 @@ class _TorStatusLineState extends State<_TorStatusLine> {
           Text(
             text,
             style: TextStyle(
-              fontFamily: 'Ubuntu',
+              fontFamily: BrandFonts.text,
               fontSize: 12,
               height: 1,
               color: BrandColors.inkMuted,

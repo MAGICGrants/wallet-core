@@ -40,7 +40,7 @@ use crate::{
   seed,
   node::{self, Daemon},
   send::{self, BuildInput, BuiltTx, Source},
-  state::{Mode, OwnedOutput, SeedRecord, SentTx, WalletData, MAX_SUBADDRESS},
+  state::{Mode, NewSeed, OwnedOutput, SeedRecord, SentTx, WalletData, MAX_SUBADDRESS},
 };
 
 #[derive(Clone)]
@@ -158,7 +158,7 @@ impl Wallet {
 
   /// Restore from a 25-word seed, keeping its language for [`Self::legacy_seed`].
   /// With `bip39_root`, the words are ones the app made of a BIP39 phrase, and
-  /// that is what it derived for the files ([`SeedRecord::Bip39`]).
+  /// that is what it derived for the files ([`NewSeed::bip39`]).
   pub fn restore_legacy(
     new: NewWallet,
     mnemonic: &str,
@@ -169,8 +169,8 @@ impl Wallet {
     let (spend, language) = seed::decode_legacy(mnemonic, offset)?;
     let keys = AccountKeys::from_spend_bytes(spend, new.network)?;
     let seed = match bip39_root {
-      Some(root) => SeedRecord::Bip39 { root },
-      None => SeedRecord::Legacy { language: seed::legacy_language_name(language).to_owned() },
+      Some(root) => NewSeed::bip39(root),
+      None => NewSeed::legacy(seed::legacy_language_name(language)),
     };
     Self::create(new, keys, seed, Some(restore_height))
   }
@@ -186,8 +186,7 @@ impl Wallet {
   ) -> Result<Box<Self>> {
     let decoded = seed::decode_polyseed(mnemonic, offset)?;
     let keys = AccountKeys::from_spend_bytes(decoded.key(), new.network)?;
-    let seed = SeedRecord::Polyseed { phrase: seed::polyseed_phrase(&decoded) };
-    Self::create(new, keys, seed, restore_height)
+    Self::create(new, keys, NewSeed::polyseed(&decoded), restore_height)
   }
 
   /// wallet2's `get_seed`: the 25-word phrase, in the language the wallet was
@@ -662,17 +661,18 @@ impl Wallet {
   pub fn create(
     new: NewWallet,
     keys: AccountKeys,
-    seed: SeedRecord,
+    seed: NewSeed,
     restore_height: Option<u64>,
   ) -> Result<Box<Self>> {
     let lock = Lock::acquire(&files::lock_path(&new.path))?;
     let spend = keys.secret_spend_bytes().map(|s| Zeroizing::new(hex::encode(*s)));
     let view = Zeroizing::new(hex::encode(*keys.secret_view_bytes()));
     let network = network_to(keys.network());
-    let data = WalletData::new(network, new.mode, spend, view, seed, restore_height);
-    let data = files::with_records_there(&new.path, data)?;
-    let files =
-      files::create(&new.path, &new.password, &data, &keys.public_spend_hex(), new.replace)?;
+    let mut data = WalletData::new(network, new.mode, spend, view, seed.record, restore_height);
+    data.root = Some(seed.root);
+    let public = keys.public_spend_hex();
+    let data = files::with_records_there(&new.path, data, &public)?;
+    let files = files::create(&new.path, &new.password, &data, &public, new.replace)?;
     Self::from_files(new.path, data, files, lock)
   }
 

@@ -19,8 +19,8 @@ K    ──► k_enc(e)   H_32[K]("encryption key" ‖ IntToBytes16(e))     seal
 domain). Every step is a hash, so a quantum computer that can compute the view
 and spend keys from an address learns nothing here. **25-word seeds have
 no backup**: they are the spend key. The strings are fixed: changing one would
-move every backup to a new key and folder. The security-key (FHSE) seed is a sibling of `M` under the
-same seed root, with its own domain string, not derived from `M`.
+move every backup to a new key and folder. The security-key (FHSE) seed is not derived from `M`: it
+has a string of its own, and for BIP39 the app's own label, while `M` is the same in both apps.
 
 The keys are derived at unlock (PBKDF2 for polyseed and BIP39, off the UI
 isolate), held in memory while the wallet is open, and wiped on a lock.

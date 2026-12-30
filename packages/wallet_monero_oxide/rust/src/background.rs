@@ -233,6 +233,7 @@ mod tests {
     let keys = keys();
     let mut main = data(&keys, 150);
     main.seed = SeedRecord::Polyseed { phrase: Zeroizing::new("words".into()) };
+    main.root = Some(std::sync::Arc::new(crate::file::random_root()));
     main.attributes.insert("label".into(), "rent".into());
     main.sent.insert(
       "5e".repeat(32),
@@ -251,7 +252,8 @@ mod tests {
     );
     let copy = main.background_projection(&keys.public_spend_hex());
     let sent = &copy.sent[&"5e".repeat(32)];
-    assert!(copy.spend.is_none() && matches!(copy.seed, SeedRecord::None));
+    assert!(copy.spend.is_none() && copy.root.is_none());
+    assert!(matches!(copy.seed, SeedRecord::None));
     assert!(copy.attributes.is_empty() && sent.tx_key.is_empty() && sent.destinations.is_empty());
     // What the balance and the settling of sends need stays.
     assert_eq!((sent.change, sent.key_images.len(), sent.sent_height), (2, 1, 140));

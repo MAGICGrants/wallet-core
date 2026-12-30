@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../design/brand.dart';
 import '../design/click_cursor.dart';
 import '../design/brand_button.dart';
 import '../design/brand_card.dart';
 import '../design/brand_segmented.dart';
+import '../design/check_box.dart';
+import '../design/inset_field.dart';
 import '../design/section_header.dart';
 import '../design/sheet.dart';
+import '../design/square_icon_button.dart';
 import '../design/warning_callout.dart';
 import '../l10n/ui_strings.dart';
 import 'connection_pills.dart';
@@ -59,7 +61,7 @@ class ConnectionFormLabels {
 /// no state — the app wrapper keeps every controller and all
 /// test/save/network logic and passes state + callbacks down. Renders: an
 /// optional connection-type segmented control (hidden when ≤1 option), a
-/// floating-label address field (mono, with an optional QR trailing button),
+/// address field (with an optional Scan button beside it),
 /// an inline error line, a proxy-port field (disabled under Tor), a Use-Tor
 /// check row with route pills, optional sync check rows, the test card, and a
 /// Save button (optionally pinned to the bottom of a scroll view).
@@ -68,6 +70,7 @@ class ConnectionFormView extends StatelessWidget {
 
   // Address field.
   final String addressLabel;
+  final IconData addressIcon;
   final String addressHint;
   final TextEditingController addressController;
   final ValueChanged<String> onAddressChanged;
@@ -110,7 +113,13 @@ class ConnectionFormView extends StatelessWidget {
   final String saveButtonLabel;
   final bool canSave;
   final VoidCallback onSave;
+
+  /// Save stays at the bottom of the screen, with the margins of the other
+  /// setup steps.
   final bool pinnedSave;
+
+  /// The side margins with [pinnedSave].
+  final double sideMargin;
 
   /// Hide the built-in Save button — the host renders its own (e.g. the desktop
   /// onboarding footer's Continue button sits beside Back).
@@ -125,6 +134,7 @@ class ConnectionFormView extends StatelessWidget {
     super.key,
     required this.labels,
     required this.addressLabel,
+    this.addressIcon = HeadingIcons.server,
     required this.addressHint,
     required this.addressController,
     required this.onAddressChanged,
@@ -152,6 +162,7 @@ class ConnectionFormView extends StatelessWidget {
     this.onScan,
     this.successLatency,
     this.pinnedSave = false,
+    this.sideMargin = BrandSpacing.xl,
     this.showSave = true,
     this.cancelLabel,
     this.onCancel,
@@ -218,18 +229,18 @@ class ConnectionFormView extends StatelessWidget {
         ),
         const SizedBox(height: 20),
       ],
-      _InsetField(
+      InsetField(
         label: addressLabel,
+        icon: addressIcon,
         controller: addressController,
         hint: addressHint,
-        mono: true,
         keyboardType: TextInputType.url,
         onChanged: onAddressChanged,
         trailing: onScan != null
-            ? _FieldIconButton(
-                icon: Icons.qr_code_2,
+            ? SquareIconButton(
+                icon: Icons.qr_code_scanner,
                 semanticLabel: uiStringsOf(context)?.a11yScanQrCode,
-                onPressed: onScan!,
+                onTap: onScan!,
               )
             : null,
       ),
@@ -244,11 +255,11 @@ class ConnectionFormView extends StatelessWidget {
           ),
         ),
       const SizedBox(height: 16),
-      _InsetField(
+      InsetField(
         label: labels.proxyPortLabel,
+        icon: HeadingIcons.port,
         controller: proxyController,
         hint: labels.proxyPortHint,
-        mono: true,
         number: true,
         enabled: proxyEnabled,
         onChanged: onProxyChanged,
@@ -283,7 +294,7 @@ class ConnectionFormView extends StatelessWidget {
         children: [
           Expanded(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+              padding: EdgeInsets.fromLTRB(sideMargin, 0, sideMargin, 16),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -293,7 +304,7 @@ class ConnectionFormView extends StatelessWidget {
           ),
           if (warningCallout != null || showSave)
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
+              padding: EdgeInsets.fromLTRB(sideMargin, 8, sideMargin, 8),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -314,115 +325,6 @@ class ConnectionFormView extends StatelessWidget {
         if (warningCallout != null) ...[const SizedBox(height: 16), warningCallout],
         if (showSave) ...[const SizedBox(height: 16), saveButton],
       ],
-    );
-  }
-}
-
-/// Bordered inset field with an optional floating label sitting on the border.
-class _InsetField extends StatelessWidget {
-  final String? label;
-  final TextEditingController controller;
-  final String hint;
-  final bool enabled;
-  final bool mono;
-  final bool number;
-  final TextInputType? keyboardType;
-  final ValueChanged<String>? onChanged;
-  final Widget? trailing;
-
-  const _InsetField({
-    required this.controller,
-    required this.hint,
-    this.label,
-    this.enabled = true,
-    this.mono = false,
-    this.number = false,
-    this.keyboardType,
-    this.onChanged,
-    this.trailing,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    // Disabled state dims the whole field via Opacity below, so the text keeps
-    // its normal colour here.
-    final field = TextField(
-      controller: controller,
-      enabled: enabled,
-      onChanged: onChanged,
-      keyboardType: number ? TextInputType.number : keyboardType,
-      textInputAction: TextInputAction.done,
-      inputFormatters: number ? [FilteringTextInputFormatter.digitsOnly] : null,
-      strutStyle: const StrutStyle(forceStrutHeight: true, height: 1.1, fontSize: 13.5),
-      style: TextStyle(
-        fontFamily: mono ? 'Ubuntu Mono' : 'Ubuntu',
-        fontSize: 13.5,
-        height: 1,
-        color: BrandColors.ink,
-      ),
-      decoration: InputDecoration(
-        isCollapsed: true,
-        border: InputBorder.none,
-        hintText: hint,
-        hintStyle: TextStyle(
-          fontFamily: mono ? 'Ubuntu Mono' : 'Ubuntu',
-          fontSize: 13.5,
-          height: 1,
-          color: BrandColors.inkMuted,
-        ),
-      ),
-    );
-
-    final box = BrandCard(
-      radius: 14,
-      borderColor: BrandColors.inputBorder,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
-      child: Row(
-        children: [
-          // Named by the label above it; the placeholder goes once it is typed in.
-          Expanded(
-            child: Semantics(label: label ?? hint, child: field),
-          ),
-          ?trailing,
-        ],
-      ),
-    );
-
-    final content = label == null
-        ? box
-        : Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SectionHeader(label: label!, padding: const EdgeInsets.only(left: 2, bottom: 9)),
-              box,
-            ],
-          );
-
-    // Dim the whole field when disabled (e.g. the proxy port while Use Tor is on).
-    return enabled ? content : Opacity(opacity: 0.45, child: content);
-  }
-}
-
-/// Small icon button that sits inside a field's trailing slot (QR scan).
-class _FieldIconButton extends StatelessWidget {
-  final IconData icon;
-  final VoidCallback onPressed;
-
-  /// What a screen reader calls it: the icon alone says nothing.
-  final String? semanticLabel;
-
-  const _FieldIconButton({required this.icon, required this.onPressed, this.semanticLabel});
-
-  @override
-  Widget build(BuildContext context) {
-    return Tappable(
-      behavior: HitTestBehavior.opaque,
-      onTap: onPressed,
-      semanticLabel: semanticLabel,
-      child: Padding(
-        padding: const EdgeInsets.only(left: 8),
-        child: Icon(icon, size: 20, color: BrandColors.primaryDeep),
-      ),
     );
   }
 }
@@ -458,18 +360,7 @@ class _CheckRow extends StatelessWidget {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Container(
-                    width: 22,
-                    height: 22,
-                    decoration: BoxDecoration(
-                      color: checked ? BrandColors.primary : BrandColors.card,
-                      borderRadius: BorderRadius.circular(6),
-                      border: checked ? null : Border.all(color: BrandColors.inputBorder),
-                    ),
-                    child: checked
-                        ? const Icon(Icons.check, size: 15, color: BrandColors.onPrimary)
-                        : null,
-                  ),
+                  BrandCheckBox(checked: checked),
                   const SizedBox(width: 11),
                   Text(
                     label,
@@ -627,7 +518,7 @@ class _ResultCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
-            padding: EdgeInsets.only(top: 8, bottom: isFailure ? 4 : 10),
+            padding: EdgeInsets.only(top: 8, bottom: isFailure ? 4 : 14),
             decoration: isFailure
                 ? null
                 : BoxDecoration(
@@ -666,7 +557,6 @@ class _ResultCard extends StatelessWidget {
                   Text(
                     trailing!,
                     style: TextStyle(
-                      fontFamily: 'Ubuntu Mono',
                       fontSize: 11.5,
                       height: 1,
                       fontWeight: FontWeight.w500,
@@ -677,7 +567,7 @@ class _ResultCard extends StatelessWidget {
             ),
           ),
           Padding(
-            padding: EdgeInsets.only(top: isFailure ? 2 : 10, bottom: isFailure ? 8 : 4),
+            padding: EdgeInsets.only(top: isFailure ? 2 : 14, bottom: isFailure ? 8 : 4),
             child: Text(
               detail,
               style: TextStyle(

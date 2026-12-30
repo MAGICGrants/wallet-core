@@ -67,32 +67,24 @@ class BackupLocalizationsPt extends BackupLocalizations {
   String get backupOpening => 'Abrindo o backup…';
 
   @override
-  String backupSummary(int payments, int contacts, int labels) {
-    String _temp0 = intl.Intl.pluralLogic(
-      payments,
-      locale: localeName,
-      other: '$payments pagamentos',
-      one: '1 pagamento',
-    );
-    String _temp1 = intl.Intl.pluralLogic(
-      contacts,
-      locale: localeName,
-      other: '$contacts contatos',
-      one: '1 contato',
-    );
-    String _temp2 = intl.Intl.pluralLogic(
-      labels,
-      locale: localeName,
-      other: '$labels rótulos de endereço',
-      one: '1 rótulo de endereço',
-    );
-    return '$_temp0, $_temp1 e $_temp2 no backup';
-  }
-
-  @override
   String backupLastChecked(String time) {
     return 'Verificado $time';
   }
+
+  @override
+  String get backupBackedUp => 'Backup Feito';
+
+  @override
+  String get backupNotYet => 'Backup Ainda Não Feito';
+
+  @override
+  String get backupPaymentsCount => 'Pagamentos';
+
+  @override
+  String get backupContactsCount => 'Contatos';
+
+  @override
+  String get backupLabelsCount => 'Rótulos';
 
   @override
   String get backupICloud => 'iCloud';
@@ -168,13 +160,13 @@ class BackupLocalizationsPt extends BackupLocalizations {
   String get backupFileSection => 'Arquivo de Backup';
 
   @override
-  String get backupExport => 'Salvar um Arquivo de Backup';
+  String get backupExport => 'Salvar';
 
   @override
   String get backupExported => 'Arquivo de backup salvo';
 
   @override
-  String get backupImport => 'Importar um Arquivo de Backup';
+  String get backupImport => 'Importar';
 
   @override
   String backupImported(int count) {
@@ -188,7 +180,7 @@ class BackupLocalizationsPt extends BackupLocalizations {
   }
 
   @override
-  String get backupImportNothingNew => 'Nada de novo nesse arquivo';
+  String get backupImportNothingNew => 'Nada de novo nesse arquivo.';
 
   @override
   String get backupImportWrongWallet => 'Esse arquivo não é um backup desta carteira';
@@ -280,9 +272,6 @@ class BackupLocalizationsPt extends BackupLocalizations {
   String get backupDeletedAndroid => 'Cópia do backup do Android apagada';
 
   @override
-  String get backupDeleteConfirm => 'Apagar';
-
-  @override
   String get backupCancel => 'Cancelar';
 
   @override
@@ -308,7 +297,7 @@ class BackupLocalizationsPt extends BackupLocalizations {
       other: '$labels rótulos de endereço',
       one: '1 rótulo de endereço',
     );
-    return '$_temp0, $_temp1 e $_temp2 restaurados do backup';
+    return '$_temp0, $_temp1 e $_temp2 restaurados do backup.';
   }
 
   @override

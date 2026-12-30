@@ -12,10 +12,8 @@ import 'section_header.dart';
 ///
 /// Presentational only. Mode is an int index (0=torOnly, 1=clearnet,
 /// 2=disabled — matching each app's `FiatApiMode.index`) so it couples to no
-/// fiat enum. [modeLabel] adds a section header above the cards (settings shows
-/// one; onboarding, which has its own title, passes null).
+/// fiat enum.
 class FiatModesView extends StatelessWidget {
-  final String? modeLabel;
   final String torOnly;
   final String torOnlyDesc;
   final String clearnet;
@@ -38,7 +36,6 @@ class FiatModesView extends StatelessWidget {
 
   const FiatModesView({
     super.key,
-    this.modeLabel,
     required this.torOnly,
     required this.torOnlyDesc,
     required this.clearnet,
@@ -63,12 +60,6 @@ class FiatModesView extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (modeLabel != null) ...[
-          // Its own node: in a list, a heading that is not one takes in the
-          // text around it.
-          Semantics(container: true, child: SectionHeader(label: modeLabel!)),
-          const SizedBox(height: BrandSpacing.md),
-        ],
         if (offerTorOnly) ...[
           ModeSelectCard(
             title: torOnly,
@@ -93,23 +84,52 @@ class FiatModesView extends StatelessWidget {
         ),
         if (modeIndex != _disabled) ...[
           const SizedBox(height: BrandSpacing.xl),
-          Semantics(container: true, child: SectionHeader(label: currencyLabel)),
-          const SizedBox(height: BrandSpacing.md),
-          Wrap(
-            spacing: BrandSpacing.sm,
-            runSpacing: BrandSpacing.sm,
-            children: [
-              for (final option in currencies)
-                FiatCurrencyChip(
-                  code: option.code,
-                  symbol: option.symbol,
-                  selected: currency == option.code,
-                  onTap: () => onCurrencyChanged(option.code),
-                ),
-            ],
+          FiatCurrencyBox(
+            label: currencyLabel,
+            currencies: currencies,
+            currency: currency,
+            onChanged: onCurrencyChanged,
           ),
         ],
       ],
+    );
+  }
+}
+
+/// The display currencies as [FiatCurrencyChip]s in a box under their heading.
+/// Shared by [FiatModesView] and the apps' desktop setup step.
+class FiatCurrencyBox extends StatelessWidget {
+  final String label;
+  final List<FiatCurrency> currencies;
+  final String currency;
+  final ValueChanged<String> onChanged;
+
+  const FiatCurrencyBox({
+    super.key,
+    required this.label,
+    this.currencies = FiatCurrency.all,
+    required this.currency,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return SectionCard(
+      label: label,
+      icon: HeadingIcons.currency,
+      child: Wrap(
+        spacing: BrandSpacing.sm,
+        runSpacing: BrandSpacing.sm,
+        children: [
+          for (final option in currencies)
+            FiatCurrencyChip(
+              code: option.code,
+              symbol: option.symbol,
+              selected: currency == option.code,
+              onTap: () => onChanged(option.code),
+            ),
+        ],
+      ),
     );
   }
 }

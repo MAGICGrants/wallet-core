@@ -1,3 +1,4 @@
+import 'package:flutter/widgets.dart' show BuildContext, Localizations;
 import 'package:intl/intl.dart';
 import 'package:wallet_domain/wallet_domain.dart' show baseUnitsToDecimalString;
 import 'package:wallet_fiat/wallet_fiat.dart' show FiatCurrency;
@@ -88,6 +89,54 @@ String formatFiat(double amount, FiatCurrency currency) {
   return '${currency.symbol}${userNumber(format.format(amount))}';
 }
 
-/// Middle-truncates a long string (address / hash / key): `abcdef…uvwxyz`.
+/// Middle-truncates a long string (hash / key): `abcdef…uvwxyz`.
 String shortenMiddle(String s, {int head = 6, int tail = 6}) =>
     s.length <= head + tail + 1 ? s : '${s.substring(0, head)}…${s.substring(s.length - tail)}';
+
+const _addressEnd = 8;
+
+/// An address where there is no room for all of it: its first and last 8
+/// characters, the same on every screen, so the user compares like with like.
+/// The whole address is on Confirm Send, Receive and the key screens.
+String shortAddress(String address) => shortenMiddle(address, head: _addressEnd, tail: _addressEnd);
+
+/// [shortAddress] as a screen reader says it: [ends] (`a11yAddressEnds`,
+/// "starting ..., ending ...") from its two ends. Null when the address is
+/// shown whole.
+String? shortAddressSpoken(String address, String Function(String start, String end) ends) =>
+    address.length <= _addressEnd * 2 + 1
+    ? null
+    : ends(address.substring(0, _addressEnd), address.substring(address.length - _addressEnd));
+
+// Dates and times, one style everywhere: "7 Dec 2026", "09:38" on a 24-hour
+// clock, and "Dec 2026" for a month alone.
+//
+// Without a [locale] the month's name is English. Pass [dateLocaleOf].
+
+/// The language the app shows, for a date's month; null (English) where its
+/// month names are not loaded. Flutter's own localizations load them for the
+/// language in use, and nothing else does.
+String? dateLocaleOf(BuildContext context) {
+  final tag = Localizations.localeOf(context).toLanguageTag();
+  try {
+    return DateFormat.localeExists(tag) ? tag : null;
+  } catch (_) {
+    // How intl says that no language is loaded at all.
+    return null;
+  }
+}
+
+/// `7 Dec 2026`.
+String formatDate(DateTime at, {String? locale}) => DateFormat('d MMM yyyy', locale).format(at);
+
+/// `09:38`.
+String formatTime(DateTime at) => DateFormat('HH:mm').format(at);
+
+/// `29 Sep`.
+String formatDayMonth(DateTime at, {String? locale}) => DateFormat('d MMM', locale).format(at);
+
+/// `Dec`.
+String formatShortMonth(DateTime at, {String? locale}) => DateFormat('MMM', locale).format(at);
+
+/// `Dec 2026`.
+String formatMonth(DateTime at, {String? locale}) => DateFormat('MMM yyyy', locale).format(at);

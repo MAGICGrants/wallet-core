@@ -87,7 +87,7 @@ class _LicenseTextViewState extends State<LicenseTextView> {
 
   Widget _paragraph(LicenseParagraph p) {
     final style = TextStyle(
-      fontFamily: 'Ubuntu Mono',
+      fontFamily: BrandFonts.mono,
       fontSize: 13,
       height: 1.4,
       color: BrandColors.ink,

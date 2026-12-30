@@ -77,13 +77,19 @@ abstract class BackupLocalizations {
   /// delegates.
   ///
   /// Returns a list of localizations delegates containing this delegate along with
-  /// GlobalMaterialLocalizations.delegates.
+  /// GlobalMaterialLocalizations.delegate, GlobalCupertinoLocalizations.delegate,
+  /// and GlobalWidgetsLocalizations.delegate.
   ///
   /// Additional delegates can be added by appending to this list in
   /// MaterialApp. This list does not have to be used at all if a custom list
   /// of delegates is preferred or required.
   static const List<LocalizationsDelegate<dynamic>> localizationsDelegates =
-      <LocalizationsDelegate<dynamic>>[delegate, ...GlobalMaterialLocalizations.delegates];
+      <LocalizationsDelegate<dynamic>>[
+        delegate,
+        GlobalMaterialLocalizations.delegate,
+        GlobalCupertinoLocalizations.delegate,
+        GlobalWidgetsLocalizations.delegate,
+      ];
 
   /// A list of this localizations delegate's supported locales.
   static const List<Locale> supportedLocales = <Locale>[Locale('en'), Locale('pt')];
@@ -184,17 +190,41 @@ abstract class BackupLocalizations {
   /// **'Opening your backup…'**
   String get backupOpening;
 
-  /// No description provided for @backupSummary.
-  ///
-  /// In en, this message translates to:
-  /// **'{payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}}, and {labels, plural, =1{1 address label} other{{labels} address labels}} backed up'**
-  String backupSummary(int payments, int contacts, int labels);
-
   /// No description provided for @backupLastChecked.
   ///
   /// In en, this message translates to:
-  /// **'Last checked {time}'**
+  /// **'Checked {time}'**
   String backupLastChecked(String time);
+
+  /// Title of the box that says what the backup holds; shown while a backup is on. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Backed Up'**
+  String get backupBackedUp;
+
+  /// In place of backupBackedUp while no place that is on has everything. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Not Backed Up Yet'**
+  String get backupNotYet;
+
+  /// Label over the number of payments in the backup. Title Case; short, three fit side by side.
+  ///
+  /// In en, this message translates to:
+  /// **'Payments'**
+  String get backupPaymentsCount;
+
+  /// Label over the number of contacts in the backup. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Contacts'**
+  String get backupContactsCount;
+
+  /// Label over the number of address labels in the backup. Title Case.
+  ///
+  /// In en, this message translates to:
+  /// **'Address Labels'**
+  String get backupLabelsCount;
 
   /// No description provided for @backupICloud.
   ///
@@ -319,7 +349,7 @@ abstract class BackupLocalizations {
   /// No description provided for @backupExport.
   ///
   /// In en, this message translates to:
-  /// **'Save a Backup File'**
+  /// **'Save'**
   String get backupExport;
 
   /// No description provided for @backupExported.
@@ -331,7 +361,7 @@ abstract class BackupLocalizations {
   /// No description provided for @backupImport.
   ///
   /// In en, this message translates to:
-  /// **'Import a Backup File'**
+  /// **'Import'**
   String get backupImport;
 
   /// No description provided for @backupImported.
@@ -343,7 +373,7 @@ abstract class BackupLocalizations {
   /// No description provided for @backupImportNothingNew.
   ///
   /// In en, this message translates to:
-  /// **'Nothing new in that file'**
+  /// **'Nothing new in that file.'**
   String get backupImportNothingNew;
 
   /// No description provided for @backupImportWrongWallet.
@@ -424,12 +454,6 @@ abstract class BackupLocalizations {
   /// **'Android backup copy deleted'**
   String get backupDeletedAndroid;
 
-  /// No description provided for @backupDeleteConfirm.
-  ///
-  /// In en, this message translates to:
-  /// **'Delete'**
-  String get backupDeleteConfirm;
-
   /// No description provided for @backupCancel.
   ///
   /// In en, this message translates to:
@@ -445,7 +469,7 @@ abstract class BackupLocalizations {
   /// No description provided for @backupRestoreFound.
   ///
   /// In en, this message translates to:
-  /// **'Restored {payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}}, and {labels, plural, =1{1 address label} other{{labels} address labels}} from your backup'**
+  /// **'Restored {payments, plural, =1{1 payment} other{{payments} payments}}, {contacts, plural, =1{1 contact} other{{contacts} contacts}}, and {labels, plural, =1{1 address label} other{{labels} address labels}} from your backup.'**
   String backupRestoreFound(int payments, int contacts, int labels);
 
   /// No description provided for @backupEnable.

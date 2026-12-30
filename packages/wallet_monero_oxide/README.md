@@ -497,7 +497,7 @@ see *Light-wallet unattended runs* below):
   spend key, outputs and history, and no spend key, seed, transaction keys,
   recipients or app attributes. It is sealed with a key of its own, which the
   app gets back and keeps in the keystore; that key opens no other file. The
-  main wallet works it out again from the seed, so every save of its scan
+  main wallet works it out again from the root in `keys`, so every save of its scan
   refreshes the copy, and the next open reads it back.
 - An unattended run (iOS background task, Android WorkManager) opens the copy
   with that key, scans with the view key, and saves it.
@@ -564,7 +564,7 @@ exactly what is in it; the ideas behind it:
 
 | File | Holds | If it is damaged |
 |---|---|---|
-| `keys` | spend key, view key, seed | made again from the seed the app keeps, or typed |
+| `keys` | spend key, view key, seed, the root of the other files' keys | made again from the seed the app keeps, or typed |
 | `records` | transaction keys, recipients, what unsettled sends spend, rings, app attributes, notes | the one before the last save (`records.prev`) is used |
 | `scan-node`, `scan-lws` | outputs, spends, history, position | scanned again; nothing else is lost |
 
@@ -577,18 +577,24 @@ exactly what is in it; the ideas behind it:
   password, and both from a newer version of the app and a file that cannot be
   read just now. The app acts on that word (`wallet.error_kind`), never on an
   error's text, and nothing but a scan is ever deleted for not opening.
-- **The seed alone opens the records.** Only `keys` is sealed with the
-  password. The others' keys come from a Polyseed's own secret, from what the
-  app derives from a BIP39 phrase, or for 25 words from the spend key. A new
-  password rewrites one small file.
+- **Only `keys` is sealed with the password.** The others' keys come from a
+  root it holds, so a new password rewrites one small file. The root comes
+  from the seed where the seed can give one, and the records then open again
+  when it is typed:
+
+  | Seed | Root |
+  |---|---|
+  | Polyseed | `H_32[keygen(64)[32:64]]("Monero wallet files secret")` (`seed.rs`) |
+  | BIP39 | SLIP-21 `Key(m/"<the app's label>"/"Monero wallet files")`, which the app derives (wallet_domain's `SeedSecret`) |
+  | 25 words | random: they are the spend key, and nothing is derived from that. Without `keys`, the records are lost and the funds are not |
 - **Saves are atomic**: a temporary file, synced, renamed. `records` is saved
   before a node or server is asked for decoys and before a transaction goes
   out. A scan that only got further is saved every 5 minutes (60 seconds while
   catching up), and when the app pauses.
 - **A wallet is made whole or not at all**, under another name, read back, then
   renamed, whether it is new, restored, or taken over. One made again from its
-  seed takes the records of the one it replaces, which that seed opens, and the
-  replaced directory is kept as `<name>.mox.aside-<time>` until the wallet is
+  Polyseed or BIP39 phrase takes the records of the one it replaces, if they
+  name the same wallet, and the replaced directory is kept as `<name>.mox.aside-<time>` until the wallet is
   deleted.
 
 ### Taking over an earlier app's wallet

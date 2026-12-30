@@ -37,7 +37,7 @@ use monero_wallet::address::Network;
 
 use super::*;
 use crate::{
-  state::{Mode, SeedRecord, SentTx, MAX_SUBADDRESS, POOL_LIFETIME_SECS},
+  state::{Mode, NewSeed, SentTx, MAX_SUBADDRESS, POOL_LIFETIME_SECS},
   test_support::{random_keys, random_scalar, temp_path},
 };
 
@@ -162,7 +162,7 @@ fn wallet() -> (Box<Wallet>, PathBuf) {
   let w = Wallet::create(
     crate::test_support::new_wallet(&path, "pw", Network::Mainnet, Mode::Lws),
     keys,
-    SeedRecord::None,
+    NewSeed::none(),
     Some(100),
   )
   .unwrap();

@@ -19,10 +19,11 @@
 //!          2 seed {0 => 0}                keys only
 //!                 {0 => 1, 1 => text}     Polyseed: the phrase
 //!                 {0 => 2, 2 => text}     25 words: their language
-//!                 {0 => 3, 1 => 32 bytes} BIP39: the root the app derived; it keeps the phrase
+//!                 {0 => 3}                BIP39: the app keeps the phrase
 //!          3 {? 0 restore height, ? 1 when it was made, if it was made here}
 //!          4 {0 where from: 0 made here, 1 restored, 2 wallet2, 3 LWSF,
 //!             ? 1 [* [name, size, BLAKE2b-256]] the earlier app's files read}
+//!          5 the root the other files' keys are derived from, 32 bytes
 //!
 //! records  0 how often saved
 //!          1 {* hash => send}
@@ -33,6 +34,7 @@
 //!          9 {0 the earlier app's total or null, 1 accepted (0 or 1), 2 app version,
 //!             3 [* file not used], 4 when, 5 held in other accounts,
 //!             6 [* [transaction, height]] of that total}
+//!          10 public spend key: whose records these are
 //! send     0 [0, [+ key]] r and any additional keys, or [1, [+ key]] one per destination
 //!          1 [* [address, amount]]   2 fee   3 change   4 [* key image]   5 when
 //!          6 chain height or null   ? 8 the signed transaction, until it is settled
@@ -68,7 +70,10 @@
 //! ([`Unknown`]); a scan file may drop it. Contents that do not parse are a
 //! damaged file.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  sync::Arc,
+};
 
 use minicbor::{data::Type, Decoder, Encoder};
 use zeroize::Zeroizing;
@@ -77,35 +82,22 @@ use crate::{
   error::{Error, Result},
   feed::unlock_height,
   file::Fail,
-  seed,
   state::{
     count_outputs, ChainTx, LegacyFile, LwsInfo, Migration, Mode, NodeScan, Origin, OutputKind,
-    OwnedOutput, SeedRecord, SentTx, SpendCandidate, SpentBy, Unknown, WalletData,
+    OwnedOutput, Root, SeedRecord, SentTx, SpendCandidate, SpentBy, Unknown, WalletData,
   },
 };
 
 type Enc = Encoder<Vec<u8>>;
 type Read<T> = core::result::Result<T, Fail>;
 
-/// What the keys of the records and scan files are derived from: something the
-/// seed alone gives, so that typing the seed also brings back the records.
+/// What the keys of the records and scan files are derived from. Made with the
+/// wallet ([`NewSeed`](crate::state::NewSeed)) and kept in the keys file.
 ///
-/// A Polyseed's own secret, or for a BIP39 wallet what the app derived from
-/// the phrase, rather than the spend key they lead to: a spend key's public
-/// half is in every address, so whoever could work back from that would have
-/// it. 25 words are the spend key, and there is nothing better to take.
-pub fn root(data: &WalletData) -> Result<Zeroizing<[u8; 32]>> {
-  match &data.seed {
-    SeedRecord::Polyseed { phrase } => Ok(seed::decode_polyseed(phrase, "")?.entropy().clone()),
-    SeedRecord::Bip39 { root } => Ok(root.clone()),
-    SeedRecord::Legacy { .. } | SeedRecord::None => {
-      let spend = data.spend.as_ref().ok_or_else(|| Error::msg("the wallet has no spend key"))?;
-      let mut out = Zeroizing::new([0u8; 32]);
-      hex::decode_to_slice(spend.as_str(), out.as_mut())
-        .map_err(|_| Error::msg("corrupt spend key"))?;
-      Ok(out)
-    }
-  }
+/// A Polyseed gives it, and so does a BIP39 phrase, so that typing either again
+/// also brings back the records. 25 words do not: theirs is random.
+pub fn root(data: &WalletData) -> Result<Root> {
+  data.root.clone().ok_or_else(|| Error::msg("the wallet has no key for its files"))
 }
 
 // ----- Writing -----
@@ -171,7 +163,7 @@ fn encoder(capacity: usize) -> Enc {
 pub fn encode_keys(data: &WalletData, public_spend: &str) -> Result<Zeroizing<Vec<u8>>> {
   let spend = data.spend.as_ref().ok_or_else(|| Error::msg("the wallet has no spend key"))?;
   let e = &mut encoder(1024);
-  map(e, 5 + data.unknown_keys.len());
+  map(e, 6 + data.unknown_keys.len());
   key(e, 0).u8(data.network).expect(WRITES);
   key(e, 1);
   map(e, 3);
@@ -195,10 +187,9 @@ pub fn encode_keys(data: &WalletData, public_spend: &str) -> Result<Zeroizing<Ve
       key(e, 0).u8(2).expect(WRITES);
       key(e, 2).str(language).expect(WRITES);
     }
-    SeedRecord::Bip39 { root } => {
-      map(e, 2);
+    SeedRecord::Bip39 => {
+      map(e, 1);
       key(e, 0).u8(3).expect(WRITES);
-      key(e, 1).bytes(root.as_ref()).expect(WRITES);
     }
   }
   key(e, 3);
@@ -229,6 +220,7 @@ pub fn encode_keys(data: &WalletData, public_spend: &str) -> Result<Zeroizing<Ve
         .expect(WRITES);
     }
   }
+  key(e, 5).bytes(root(data)?.as_slice()).expect(WRITES);
   put_unknown(e, &data.unknown_keys);
   Ok(done(core::mem::replace(e, encoder(0))))
 }
@@ -357,7 +349,7 @@ fn put_output(e: &mut Enc, output: &OwnedOutput, coinbase: bool, payment_id: &st
 
 /// The records, but for how often they were saved: what [`with_saves`] puts in
 /// front changes with every save, and this only with what they hold.
-pub fn encode_records(data: &WalletData) -> Result<Zeroizing<Vec<u8>>> {
+pub fn encode_records(data: &WalletData, public_spend: &str) -> Result<Zeroizing<Vec<u8>>> {
   let e = &mut encoder(512 * data.sent.len() + 256 * data.rings.len() + 1024);
   key(e, 1);
   map(e, data.sent.len());
@@ -421,13 +413,15 @@ pub fn encode_records(data: &WalletData) -> Result<Zeroizing<Vec<u8>>> {
       e.u64(*height).expect(WRITES);
     }
   }
+  key(e, 10);
+  put_hash(e, public_spend)?;
   put_unknown(e, &data.unknown_records);
   Ok(done(core::mem::replace(e, encoder(0))))
 }
 
 /// The records file's whole contents.
 pub fn with_saves(data: &WalletData, saves: u64, records: &[u8]) -> Zeroizing<Vec<u8>> {
-  let entries = 6 + usize::from(data.migration.is_some()) + data.unknown_records.len();
+  let entries = 7 + usize::from(data.migration.is_some()) + data.unknown_records.len();
   let e = &mut encoder(records.len() + 32);
   map(e, entries);
   key(e, 0).u64(saves).expect(WRITES);
@@ -691,7 +685,7 @@ fn whole<'b, T>(plain: &'b [u8], read: impl FnOnce(&mut Dec<'b>) -> Read<T>) -> 
 pub fn decode_keys(plain: &[u8], mode: Mode) -> Read<WalletData> {
   let (mut network, mut spend, mut view, mut public) = (None, None, None, None);
   let (mut start, mut created_at) = (None, None);
-  let mut seed = None;
+  let (mut seed, mut root) = (None, None);
   let (mut origin, mut legacy_files) = (Origin::Created, vec![]);
   let unknown = whole(plain, |d| {
     entries(d, |number, d| {
@@ -743,17 +737,22 @@ pub fn decode_keys(plain: &[u8], mode: Mode) -> Read<WalletData> {
             Ok(true)
           })?;
         }
+        5 => {
+          let bytes: [u8; 32] = d.bytes().map_err(bad)?.try_into().map_err(bad)?;
+          root = Some(Zeroizing::new(bytes));
+        }
         _ => return Ok(false),
       }
       Ok(true)
     })
   })?;
-  let (Some(network), Some(spend), Some(view), Some(public), Some(seed)) =
-    (network, spend, view, public, seed)
+  let (Some(network), Some(spend), Some(view), Some(public), Some(seed), Some(root)) =
+    (network, spend, view, public, seed, root)
   else {
     return Err(BAD);
   };
   let mut data = WalletData::new(network, mode, Some(spend), view, seed, start);
+  data.root = Some(Arc::new(root));
   data.created_at = created_at;
   data.spend_public = Some(public);
   (data.origin, data.legacy_files) = (origin, legacy_files);
@@ -762,25 +761,21 @@ pub fn decode_keys(plain: &[u8], mode: Mode) -> Read<WalletData> {
 }
 
 fn decode_seed(d: &mut Dec) -> Read<SeedRecord> {
-  let (mut kind, mut phrase, mut language, mut root) = (None, None, None, None);
+  let (mut kind, mut phrase, mut language) = (None, None, None);
   entries(d, |number, d| {
-    match (number, d.datatype().map_err(bad)?) {
-      (0, _) => kind = Some(n(d)?),
-      (1, Type::String) => phrase = Some(Zeroizing::new(text(d)?)),
-      (1, _) => {
-        let bytes: [u8; 32] = d.bytes().map_err(bad)?.try_into().map_err(bad)?;
-        root = Some(Zeroizing::new(bytes));
-      }
-      (2, _) => language = Some(text(d)?),
+    match number {
+      0 => kind = Some(n(d)?),
+      1 => phrase = Some(Zeroizing::new(text(d)?)),
+      2 => language = Some(text(d)?),
       _ => return Ok(false),
     }
     Ok(true)
   })?;
-  match (kind, phrase, language, root) {
+  match (kind, phrase, language) {
     (Some(0), ..) => Ok(SeedRecord::None),
-    (Some(1), Some(phrase), ..) => Ok(SeedRecord::Polyseed { phrase }),
-    (Some(2), _, Some(language), _) => Ok(SeedRecord::Legacy { language }),
-    (Some(3), .., Some(root)) => Ok(SeedRecord::Bip39 { root }),
+    (Some(1), Some(phrase), _) => Ok(SeedRecord::Polyseed { phrase }),
+    (Some(2), _, Some(language)) => Ok(SeedRecord::Legacy { language }),
+    (Some(3), ..) => Ok(SeedRecord::Bip39),
     _ => Err(BAD),
   }
 }
@@ -836,9 +831,10 @@ fn decode_send(d: &mut Dec, hash_: String) -> Read<SentTx> {
   Ok(sent)
 }
 
-/// Add what a records file holds to `data`. How often it was saved.
-pub fn decode_records(plain: &[u8], data: &mut WalletData) -> Read<u64> {
-  let mut saves = 0;
+/// Add what a records file holds to `data`, if it is `data`'s. How often it was
+/// saved. On an error `data` may have some of it.
+pub fn decode_records(plain: &[u8], data: &mut WalletData, public_spend: &str) -> Read<u64> {
+  let (mut saves, mut wallet) = (0, None);
   let unknown = whole(plain, |d| {
     entries(d, |number, d| {
       match number {
@@ -903,11 +899,16 @@ pub fn decode_records(plain: &[u8], data: &mut WalletData) -> Read<u64> {
           })?;
           data.migration = Some(migration);
         }
+        10 => wallet = Some(hash(d)?),
         _ => return Ok(false),
       }
       Ok(true)
     })
   })?;
+  // One BIP39 phrase could give two wallets, and both the same root.
+  if wallet.as_deref() != Some(public_spend) {
+    return Err(Fail::Damaged("another wallet's records"));
+  }
   data.unknown_records = unknown;
   // Where the scan starts, unless there is one that got further.
   data.restart_scan();

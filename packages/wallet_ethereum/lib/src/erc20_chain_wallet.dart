@@ -259,8 +259,9 @@ class Erc20ChainWallet extends EthereumChainWallet {
     await _fetchExplorer();
   }
 
-  /// Records [logs], all of `from..to`. One recorded from these blocks before
-  /// and missing now was dropped by a reorganization.
+  /// Records [logs], all of `from..to`, and notes which of our sends they show
+  /// as made. One recorded from these blocks before and missing now was dropped
+  /// by a reorganization.
   void _applyLogs(
     List<EthTransferLog> logs, {
     required int from,
@@ -273,12 +274,21 @@ class Erc20ChainWallet extends EthereumChainWallet {
       (key, r) =>
           r.fromLog && r.blockNumber >= from && r.blockNumber <= to && !present.contains(key),
     );
+    final made = {
+      for (final l in logs)
+        if (l.from == me) l.txHash.toLowerCase(),
+    };
+    for (final r in _txRecords.values) {
+      final at = r.loggedAt;
+      if (at != null && at >= from && at <= to && !made.contains(r.key)) r.loggedAt = null;
+    }
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     for (final l in logs) {
       // Address-poisoning spam; the wallet never sends 0.
       if (l.value == BigInt.zero) continue;
       // Our own send, recorded at broadcast, already stands for its transfer.
-      if (_txRecords.containsKey(l.txHash.toLowerCase())) {
+      if (_txRecords[l.txHash.toLowerCase()] case final own?) {
+        if (l.from == me) own.loggedAt = l.blockNumber;
         _noteListed(l.txHash);
         continue;
       }

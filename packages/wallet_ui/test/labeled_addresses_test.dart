@@ -75,7 +75,7 @@ void main() {
         (used: _used(9, ago: 3 * 3600), label: null),
         (used: _used(12, txs: 7, piconero: 4215000000000), label: 'Donations'),
       ]);
-      expect(find.text('Used Subaddresses · 2'.toUpperCase()), findsOneWidget);
+      expect(find.text('Used Subaddresses'), findsOneWidget);
       expect(find.text('Subaddress #9'), findsOneWidget);
       expect(find.text('Last used 3 hours ago'), findsOneWidget);
       expect(find.text('Donations'), findsOneWidget);
@@ -96,7 +96,7 @@ void main() {
       await tester.pump();
       expect(find.text('Subaddress #9'), findsNothing);
       expect(find.text('Donations'), findsOneWidget);
-      expect(find.text('Labeled Subaddresses · 1'.toUpperCase()), findsOneWidget);
+      expect(find.text('Labeled Subaddresses'), findsOneWidget);
     });
 
     testWidgets('nothing used yet says so; still loading spins', (tester) async {
@@ -145,7 +145,9 @@ void main() {
       await open(tester);
       expect(find.text('Label Subaddress #11'), findsOneWidget);
       expect(find.text('Last used 9 days ago'), findsOneWidget);
-      expect(find.text('LABEL'), findsOneWidget);
+      // The field alone, still named to screen readers.
+      expect(find.text('Label'), findsNothing);
+      expect(find.bySemanticsLabel('Label'), findsOneWidget);
 
       await tester.enterText(find.byType(TextField), '  Market stall ');
       await tester.tap(find.text('Save Label'));

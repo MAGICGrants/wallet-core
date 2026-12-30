@@ -12,7 +12,7 @@ fn wallet_with_background_copy(password: &str) -> (Box<Wallet>, PathBuf) {
   let mut w = Wallet::create(
     new_wallet(&path, password, Network::Testnet, Mode::Node),
     keys,
-    SeedRecord::None,
+    NewSeed::none(),
     Some(1000),
   )
   .unwrap();
@@ -45,7 +45,7 @@ fn closing_drops_the_wallet_whatever_still_holds_the_cell() {
   let w = Wallet::create(
     new_wallet(&path, "pw", Network::Testnet, Mode::Node),
     keys,
-    SeedRecord::None,
+    NewSeed::none(),
     None,
   )
   .unwrap();
@@ -90,7 +90,7 @@ fn subaddresses_are_handed_out_up_to_the_limit() {
   let mut w = Wallet::create(
     new_wallet(&path, "pw", Network::Testnet, Mode::Node),
     keys,
-    SeedRecord::None,
+    NewSeed::none(),
     None,
   )
   .unwrap();
@@ -145,7 +145,7 @@ fn a_wallet_file_is_held_while_it_is_open() {
   let first = Wallet::create(
     new_wallet(&path, "pw", Network::Testnet, Mode::Node),
     keys,
-    SeedRecord::None,
+    NewSeed::none(),
     Some(1),
   )
   .unwrap();

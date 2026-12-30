@@ -31,6 +31,7 @@ class WalletAppConfig {
     required this.prefKeyNamer,
     required this.seedPolicy,
     required this.securityKeyLabelDomain,
+    required this.seedLabel,
   }) : assert(securityKeyLabelDomain.length <= 16);
 
   /// Unix/macOS application directory, e.g. `.skylight_wallet`.
@@ -53,6 +54,12 @@ class WalletAppConfig {
   /// name.
   final String securityKeyLabelDomain;
 
+  /// The app's own SLIP-21 label, for what it derives from a BIP39 phrase and
+  /// no other wallet has a use for (`SeedPurpose.inApp`). It never changes, not
+  /// even if the app is renamed: a new one would no longer give an existing
+  /// wallet's password back from its phrase, nor open its files with it.
+  final String seedLabel;
+
   /// Preserves Skylight's shipped on-disk and prefs layout exactly: one coin,
   /// so no suffix and no namespace.
   static WalletAppConfig get skylight => WalletAppConfig(
@@ -63,6 +70,7 @@ class WalletAppConfig {
     prefKeyNamer: (_, key) => key,
     seedPolicy: SeedPolicy.skylight,
     securityKeyLabelDomain: 'skylight-label-1',
+    seedLabel: 'Skylight Wallet',
   );
 
   static WalletAppConfig get spice => WalletAppConfig(
@@ -73,6 +81,7 @@ class WalletAppConfig {
     prefKeyNamer: (coin, key) => '${coin.toLowerCase()}_$key',
     seedPolicy: SeedPolicy.spice,
     securityKeyLabelDomain: 'spice-label-1',
+    seedLabel: 'Spice Wallet',
   );
 
   static WalletAppConfig? _instance;

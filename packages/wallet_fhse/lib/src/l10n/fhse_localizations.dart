@@ -76,13 +76,19 @@ abstract class FhseLocalizations {
   /// delegates.
   ///
   /// Returns a list of localizations delegates containing this delegate along with
-  /// GlobalMaterialLocalizations.delegates.
+  /// GlobalMaterialLocalizations.delegate, GlobalCupertinoLocalizations.delegate,
+  /// and GlobalWidgetsLocalizations.delegate.
   ///
   /// Additional delegates can be added by appending to this list in
   /// MaterialApp. This list does not have to be used at all if a custom list
   /// of delegates is preferred or required.
   static const List<LocalizationsDelegate<dynamic>> localizationsDelegates =
-      <LocalizationsDelegate<dynamic>>[delegate, ...GlobalMaterialLocalizations.delegates];
+      <LocalizationsDelegate<dynamic>>[
+        delegate,
+        GlobalMaterialLocalizations.delegate,
+        GlobalCupertinoLocalizations.delegate,
+        GlobalWidgetsLocalizations.delegate,
+      ];
 
   /// A list of this localizations delegate's supported locales.
   static const List<Locale> supportedLocales = <Locale>[Locale('en'), Locale('pt')];
@@ -210,26 +216,14 @@ abstract class FhseLocalizations {
   /// No description provided for @securityKeysRemoveSubtitle.
   ///
   /// In en, this message translates to:
-  /// **'Set up again without that key'**
+  /// **'Set up again without that key.'**
   String get securityKeysRemoveSubtitle;
-
-  /// No description provided for @securityKeysRemoveLink.
-  ///
-  /// In en, this message translates to:
-  /// **'Set Up'**
-  String get securityKeysRemoveLink;
 
   /// No description provided for @securityKeysRemoveExplain.
   ///
   /// In en, this message translates to:
   /// **'To remove a key, set up again with only the keys you want to keep. Any key you leave out stops working. Have all the keys you\'re keeping with you.'**
   String get securityKeysRemoveExplain;
-
-  /// No description provided for @securityKeysRemoveConfirm.
-  ///
-  /// In en, this message translates to:
-  /// **'Set up again'**
-  String get securityKeysRemoveConfirm;
 
   /// No description provided for @securityKeysTurnOff.
   ///
@@ -242,12 +236,6 @@ abstract class FhseLocalizations {
   /// In en, this message translates to:
   /// **'Your wallet will open without a security key again.'**
   String get securityKeysTurnOffBody;
-
-  /// No description provided for @securityKeysTurnOffConfirm.
-  ///
-  /// In en, this message translates to:
-  /// **'Turn off'**
-  String get securityKeysTurnOffConfirm;
 
   /// No description provided for @securityKeysTurnedOff.
   ///

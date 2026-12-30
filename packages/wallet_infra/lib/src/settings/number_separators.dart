@@ -19,8 +19,8 @@ enum DigitSeparator {
   point('.'),
 
   /// A thin space, and a word joiner: a line may break at the space alone. (The
-  /// one that joins by itself, U+202F, is half of each font's own space: too
-  /// narrow in Ubuntu, and more than a thin space in Ubuntu Mono.)
+  /// one that joins by itself, U+202F, is drawn as half of a font's own space,
+  /// which is more than a thin space in Ubuntu Mono.)
   space('\u2009\u2060'),
   apostrophe("'"),
 

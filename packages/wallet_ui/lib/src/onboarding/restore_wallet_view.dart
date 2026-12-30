@@ -64,8 +64,9 @@ class SeedTypeOption {
 /// Translated strings for [RestoreWalletView]. Injected so the view stays
 /// localization-agnostic — each app passes its own generated l10n.
 class RestoreWalletLabels {
+  /// The screen's title, above the words. Not shown when embedded: the desktop
+  /// shell has it in its left pane.
   final String title;
-  final String subtitle;
   final String seedLength;
   final String paste;
   final String restoreButton;
@@ -74,7 +75,6 @@ class RestoreWalletLabels {
 
   const RestoreWalletLabels({
     required this.title,
-    required this.subtitle,
     required this.seedLength,
     required this.paste,
     required this.restoreButton,
@@ -115,7 +115,7 @@ class RestoreWalletController {
 ///
 /// Presentational: owns word controllers, selected type and (bip39) length; the
 /// app supplies strings, the restore-point widget and callbacks. StepDots show
-/// only when [stepCount]/[stepIndex] are both set (otherwise a plain title).
+/// only when [stepCount]/[stepIndex] are both set.
 class RestoreWalletView extends StatefulWidget {
   final RestoreWalletLabels labels;
   final List<SeedTypeOption> seedTypes;
@@ -355,9 +355,17 @@ class _RestoreWalletViewState extends State<RestoreWalletView> {
     final lengthRow = (type.lengthOptions != null && type.fixedWordCount == null)
         ? Row(
             children: [
-              SectionHeader(label: labels.seedLength, padding: EdgeInsets.zero),
-              const Spacer(),
+              Expanded(
+                child: SectionHeader(
+                  label: labels.seedLength,
+                  icon: HeadingIcons.phrase,
+                  padding: EdgeInsets.zero,
+                ),
+              ),
+              const SizedBox(width: 12),
               _SeedLengthSelector(
+                // As high as Paste beside it.
+                tall: widget.embedded,
                 lengths: type.lengthOptions!,
                 selected: _count,
                 onSelect: _setCount,
@@ -450,15 +458,13 @@ class _RestoreWalletViewState extends State<RestoreWalletView> {
         const SizedBox(height: BrandSpacing.sm),
         BrandScreenHeader(
           onBack: () => Navigator.maybePop(context),
-          center: showSteps
-              ? StepDots(count: widget.stepCount!, index: widget.stepIndex!)
-              : Text(labels.title, style: BrandText.appBar),
+          center: showSteps ? StepDots(count: widget.stepCount!, index: widget.stepIndex!) : null,
           action: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               if (widget.onScan != null) ...[
                 IconCircleButton(
-                  icon: Icons.qr_code_scanner_rounded,
+                  icon: Icons.qr_code_scanner,
                   onPressed: widget.onScan!,
                   semanticLabel: uiStringsOf(context)?.a11yScanQrCode,
                 ),
@@ -479,10 +485,16 @@ class _RestoreWalletViewState extends State<RestoreWalletView> {
           ),
         ),
         const SizedBox(height: BrandSpacing.lg),
+        // The step dots name only the step: this is the screen's title.
+        Semantics(
+          container: true,
+          header: true,
+          namesRoute: true,
+          child: Text(labels.title, style: BrandText.title),
+        ),
+        const SizedBox(height: BrandSpacing.lg),
         if (typeSelector != null) ...[typeSelector, const SizedBox(height: BrandSpacing.md)],
         if (lengthRow != null) ...[lengthRow, const SizedBox(height: BrandSpacing.md)],
-        Text(labels.subtitle, style: BrandText.bodyMuted),
-        const SizedBox(height: BrandSpacing.lg),
         gridList,
         // Keep the Restore button off the restore-point card when the words make
         // the list scroll (small screens / 2-column layout).
@@ -530,7 +542,11 @@ class _SeedLengthSelector extends StatelessWidget {
   final int selected;
   final ValueChanged<int> onSelect;
 
+  /// 44 high instead of 34.
+  final bool tall;
+
   const _SeedLengthSelector({
+    this.tall = false,
     required this.lengths,
     required this.selected,
     required this.onSelect,
@@ -557,7 +573,7 @@ class _SeedLengthSelector extends StatelessWidget {
               child: AnimatedContainer(
                 duration: BrandMotion.transition,
                 curve: Curves.easeInOut,
-                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                padding: EdgeInsets.symmetric(horizontal: 9, vertical: tall ? 11 : 6),
                 decoration: BoxDecoration(
                   color: n == selected ? BrandColors.paper : Colors.transparent,
                   borderRadius: BorderRadius.circular(7),

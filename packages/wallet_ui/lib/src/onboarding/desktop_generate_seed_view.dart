@@ -16,6 +16,11 @@ class DesktopGenerateSeedView extends StatefulWidget {
   final Widget logo;
   final String title;
   final String description;
+
+  /// Shown instead while the words are covered: what a recovery phrase is, and
+  /// never to share it.
+  final String coveredTitle;
+  final String coveredDescription;
   final List<String> seedWords;
   final String birthdayLabel;
   final String birthdayReason;
@@ -38,6 +43,8 @@ class DesktopGenerateSeedView extends StatefulWidget {
     required this.logo,
     required this.title,
     required this.description,
+    required this.coveredTitle,
+    required this.coveredDescription,
     required this.seedWords,
     required this.birthdayLabel,
     required this.birthdayReason,
@@ -75,8 +82,8 @@ class _DesktopGenerateSeedViewState extends State<DesktopGenerateSeedView> {
     final passwordNote = widget.passwordNote;
     return DesktopOnboardingScaffold(
       logo: widget.logo,
-      title: widget.title,
-      description: widget.description,
+      title: _revealed ? widget.title : widget.coveredTitle,
+      description: _revealed ? widget.description : widget.coveredDescription,
       step: widget.step,
       totalSteps: widget.totalSteps,
       continueLabel: widget.continueText,
@@ -130,7 +137,7 @@ class _DesktopGenerateSeedViewState extends State<DesktopGenerateSeedView> {
                         child: Text(
                           widget.confirmLabel,
                           style: TextStyle(
-                            fontFamily: 'Ubuntu',
+                            fontFamily: BrandFonts.text,
                             fontSize: 13,
                             height: 1.5,
                             color: BrandColors.inkMuted,
@@ -292,9 +299,9 @@ class _SeedCell extends StatelessWidget {
   static const _padding = EdgeInsets.symmetric(horizontal: 12, vertical: 8);
   static const double _borderWidth = 1;
   static const double _numberGap = 10;
-  static const _numberStyle = TextStyle(fontFamily: 'Ubuntu Mono', fontSize: 12);
+  static const _numberStyle = TextStyle(fontFamily: BrandFonts.text, fontSize: 12);
   static const _wordStyle = TextStyle(
-    fontFamily: 'Ubuntu',
+    fontFamily: BrandFonts.text,
     fontSize: 14,
     fontWeight: FontWeight.w500,
   );
@@ -375,7 +382,7 @@ class _BirthdayCard extends StatelessWidget {
                 Text(
                   label,
                   style: TextStyle(
-                    fontFamily: 'Ubuntu',
+                    fontFamily: BrandFonts.text,
                     fontSize: 14,
                     fontWeight: FontWeight.w500,
                     color: BrandColors.ink,
@@ -385,7 +392,7 @@ class _BirthdayCard extends StatelessWidget {
                 Text(
                   reason,
                   style: TextStyle(
-                    fontFamily: 'Ubuntu',
+                    fontFamily: BrandFonts.text,
                     fontSize: 12.5,
                     color: BrandColors.inkMuted,
                   ),
@@ -396,7 +403,7 @@ class _BirthdayCard extends StatelessWidget {
           Text(
             value,
             style: TextStyle(
-              fontFamily: 'Ubuntu',
+              fontFamily: BrandFonts.text,
               fontSize: 14,
               fontWeight: FontWeight.w500,
               color: BrandColors.primary,

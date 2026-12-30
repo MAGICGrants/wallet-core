@@ -10,8 +10,12 @@ import '../l10n/ui_strings.dart';
 enum BrandButtonVariant { filled, outline, secondary, ghost }
 
 /// Brand button. The accent defaults to the brand primary; pass [color] to
-/// recolour (e.g. `BrandColors.error` for a destructive action). [dense] is the
-/// compact size used for inline pills.
+/// recolour (e.g. `BrandColors.error` for a destructive action).
+///
+/// There are two sizes: large, 50 high, and [dense], 44 high, for a button
+/// beside or inside something else. Both heights are the least a button has:
+/// it grows with the text. [toolbar] is the bordered button at the top of a
+/// desktop page, 42 high.
 class BrandButton extends StatelessWidget {
   final String label;
   final VoidCallback? onPressed;
@@ -26,6 +30,7 @@ class BrandButton extends StatelessWidget {
   /// from the label [color] — e.g. a neutral cancel: muted label, hairline edge.
   final Color? borderColor;
   final bool dense;
+  final bool toolbar;
 
   const BrandButton({
     super.key,
@@ -39,7 +44,7 @@ class BrandButton extends StatelessWidget {
     this.color,
     this.borderColor,
     this.dense = false,
-  });
+  }) : toolbar = false;
 
   const BrandButton.outline({
     super.key,
@@ -52,7 +57,8 @@ class BrandButton extends StatelessWidget {
     this.color,
     this.borderColor,
     this.dense = false,
-  }) : variant = BrandButtonVariant.outline;
+  }) : variant = BrandButtonVariant.outline,
+       toolbar = false;
 
   const BrandButton.secondary({
     super.key,
@@ -65,6 +71,7 @@ class BrandButton extends StatelessWidget {
     this.color,
     this.borderColor,
     this.dense = false,
+    this.toolbar = false,
   }) : variant = BrandButtonVariant.secondary;
 
   const BrandButton.ghost({
@@ -78,7 +85,8 @@ class BrandButton extends StatelessWidget {
     this.color,
     this.borderColor,
     this.dense = false,
-  }) : variant = BrandButtonVariant.ghost;
+  }) : variant = BrandButtonVariant.ghost,
+       toolbar = false;
 
   @override
   Widget build(BuildContext context) {
@@ -115,15 +123,13 @@ class BrandButton extends StatelessWidget {
       side = BorderSide(color: borderColor!);
     }
 
-    // Design: the primary CTA (filled) is the larger button; the secondary
-    // bordered button is a size down (radius 14, 14px label, 13/24 padding).
-    final secondary = variant == BrandButtonVariant.secondary;
-    final radius = dense ? 12.0 : (secondary ? 14.0 : BrandRadii.button);
-    final fontSize = dense ? 13.5 : (secondary ? 14.0 : 16.0);
-    final iconSize = dense ? 15.0 : (secondary ? 16.0 : 18.0);
-    final iconGap = dense ? 6.0 : (secondary ? 9.0 : BrandSpacing.sm);
-    final vPad = dense ? 11.0 : (secondary ? 13.0 : 17.0);
-    final hPad = dense ? 14.0 : (secondary ? 24.0 : BrandSpacing.lg);
+    final radius = dense ? 12.0 : (toolbar ? 14.0 : BrandRadii.button);
+    final fontSize = dense ? 13.5 : (toolbar ? 14.0 : 16.0);
+    final iconSize = dense ? 15.0 : (toolbar ? 16.0 : 18.0);
+    final iconGap = dense ? 6.0 : (toolbar ? 9.0 : BrandSpacing.sm);
+    final minHeight = dense ? 44.0 : (toolbar ? 42.0 : 50.0);
+    final vPad = dense ? 11.0 : (toolbar ? 13.0 : 16.0);
+    final hPad = dense ? 14.0 : (toolbar ? 24.0 : BrandSpacing.lg);
 
     final labelStyle = BrandText.buttonLabel.copyWith(fontSize: fontSize, height: 1, color: fg);
 
@@ -149,7 +155,10 @@ class BrandButton extends StatelessWidget {
                 Icon(icon, size: iconSize, color: fg),
                 SizedBox(width: iconGap),
               ],
-              Text(label, style: labelStyle),
+              // A label that does not fit on one line takes two, not the edge.
+              Flexible(
+                child: Text(label, textAlign: TextAlign.center, style: labelStyle),
+              ),
               if (icon != null && iconTrailing) ...[
                 SizedBox(width: iconGap),
                 Icon(icon, size: iconSize, color: fg),
@@ -169,9 +178,12 @@ class BrandButton extends StatelessWidget {
           mouseCursor: WidgetStateMouseCursor.clickable,
           onTap: interactive ? onPressed : null,
           customBorder: shape,
-          child: Padding(
-            padding: EdgeInsets.symmetric(vertical: vPad, horizontal: hPad),
-            child: Center(widthFactor: expand ? null : 1, child: child),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: minHeight),
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: vPad, horizontal: hPad),
+              child: Center(widthFactor: expand ? null : 1, heightFactor: 1, child: child),
+            ),
           ),
         ),
       ),

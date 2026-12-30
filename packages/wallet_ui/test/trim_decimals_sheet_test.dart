@@ -12,6 +12,10 @@ void main() {
   tearDown(SharedPreferencesService.resetForTesting);
 
   Future<FiatRateModel> open(WidgetTester tester, {List<TrimPreviewCoin>? coins}) async {
+    // A phone's size.
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     final fiatRate = FiatRateModel();
     addTearDown(fiatRate.dispose);
     await tester.pumpWidget(
@@ -40,19 +44,40 @@ void main() {
     await open(tester);
     expect(find.text('Trim Decimals'), findsOneWidget);
     expect(find.text('Off'), findsOneWidget);
-    expect(find.text('Every digit'), findsOneWidget);
     expect(find.text(r'Below $0.01'), findsOneWidget);
     expect(find.text(r'Below $0.10'), findsOneWidget);
     expect(find.text(r'Below $1.00'), findsOneWidget);
   });
 
-  testWidgets('with no price yet, the levels say they wait for one', (tester) async {
+  testWidgets('with no price yet, the sample shows every digit and says why', (tester) async {
     await open(tester);
-    expect(find.text('Starts once prices load'), findsNWidgets(3));
-    expect(find.textContaining('Prices are still loading'), findsOneWidget);
+    expect(find.text('1.234567891234 XMR'), findsOneWidget);
+    final note = find.textContaining('Prices are still loading');
+    expect(find.descendant(of: find.byType(SampleBox), matching: note), findsOneWidget);
   });
 
-  testWidgets('saved digits preview the levels while prices load', (tester) async {
+  testWidgets('several coins sit two to a row, and one to a row with every digit', (tester) async {
+    await open(
+      tester,
+      coins: const [
+        (coinSymbol: 'BTC', baseUnitDecimals: 8),
+        (coinSymbol: 'ETH', baseUnitDecimals: 18),
+        (coinSymbol: 'XMR', baseUnitDecimals: 12),
+      ],
+    );
+    double top(String coin) => tester.getCenter(find.textContaining(' $coin')).dy;
+    expect(top('ETH'), top('BTC'));
+    expect(top('XMR'), greaterThan(top('BTC')));
+
+    await tester.tap(find.text('Off'));
+    await tester.pumpAndSettle();
+    expect(find.text('1.234567891234567891 ETH'), findsOneWidget);
+    expect(top('ETH'), greaterThan(top('BTC')));
+  });
+
+  testWidgets('the sample follows the checked level, from saved digits while prices load', (
+    tester,
+  ) async {
     await SharedPreferencesService.set<String>(
       SettingsKeys.trimDigits,
       SavedTrimDigits.empty.withRate('XMR', 152.37, FiatCurrency.usd).encode(),
@@ -67,9 +92,18 @@ void main() {
       await fiatRate.startService();
     });
     await tester.pumpAndSettle();
-    expect(find.text('1.23456 XMR'), findsOneWidget);
-    expect(find.text('1.2345 XMR'), findsOneWidget);
-    expect(find.text('1.234 XMR'), findsOneWidget);
+    for (final (level, sample) in const [
+      (r'Below $0.01', '1.23456 XMR'),
+      (r'Below $0.10', '1.2345 XMR'),
+      (r'Below $1.00', '1.234 XMR'),
+      ('Off', '1.234567891234 XMR'),
+    ]) {
+      // The test font is wider than the app's, so the sheet scrolls.
+      await tester.ensureVisible(find.text(level));
+      await tester.tap(find.text(level));
+      await tester.pumpAndSettle();
+      expect(find.text(sample), findsOneWidget, reason: level);
+    }
 
     // Stops the poll and retry timers the start armed.
     await tester.runAsync(() async {

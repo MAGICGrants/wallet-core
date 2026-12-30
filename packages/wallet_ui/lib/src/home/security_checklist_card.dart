@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../design/brand.dart';
 import '../design/click_cursor.dart';
+import '../design/section_header.dart';
 import 'home_card.dart';
 
 /// One step on the security checklist. An open step is tappable and takes the
@@ -35,9 +36,9 @@ class SecurityChecklistCard extends StatelessWidget {
     return HomeCard(
       children: [
         HomeCardTitle(
-          icon: Icons.shield_outlined,
+          icon: HeadingIcons.secure,
           title: title,
-          trailing: Text(progressLabel(done, items.length), style: homeMonoCaption),
+          trailing: Text(progressLabel(done, items.length), style: homeCaption),
         ),
         HomeProgressBar(
           value: items.isEmpty ? 0 : done / items.length,

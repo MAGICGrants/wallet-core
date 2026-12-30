@@ -1,10 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
 
 import 'package:wallet_domain/wallet_domain.dart'
     show CryptoWallet, TxDetails, TxRecipient, TxStatus, txDirectionIncoming, txDirectionOutgoing;
+import 'package:wallet_fiat/wallet_fiat.dart' show FiatRateModel;
 import 'package:wallet_infra/wallet_infra.dart' show SecureClipboard;
 
 import '../design/brand.dart';
@@ -34,12 +34,12 @@ class TxDetailsSheetLabels {
   final String copied;
   final String received;
   final String sent;
-  final String copyHint;
 
-  /// Shown in the status banner when the chain reports the transaction failed —
-  /// mined, fee spent, transfer did not happen. Not for one that failed without
-  /// being in a block: that one was only given up on, and the sheet says so in
-  /// words of this package.
+  /// Shown in the status banner when the chain reports that a payment to us
+  /// failed: mined, and the transfer did not happen. Not for one of ours: that
+  /// it failed is the server's word, and someone might pay again on it, so the
+  /// sheet says so in words of this package. The same goes for one that was only
+  /// given up on, and is in no block.
   ///
   /// Nullable, unlike its siblings, and that is deliberate. This package carries
   /// no localization of its own, so a *required* field would fail both apps'
@@ -79,7 +79,6 @@ class TxDetailsSheetLabels {
     required this.copied,
     required this.received,
     required this.sent,
-    required this.copyHint,
     this.failed,
     this.reverted,
     this.unknownStatus,
@@ -98,6 +97,9 @@ class TxDetailsSheetLabels {
 ///
 /// Presentational: the app injects its translated [labels]; no app l10n here.
 ///
+/// [fiatRate] adds what the amount is worth at the price now, the only one the
+/// app has; left out while prices are off or have not loaded.
+///
 /// [addressLabel] names the wallet's own addresses an incoming transaction
 /// arrived at, from the user's address labels; [onOpenAddress], when given,
 /// makes a label tappable: the sheet closes and the app opens that address.
@@ -106,9 +108,17 @@ void showTxDetailsSheet({
   required CryptoWallet wallet,
   required TxDetails tx,
   required TxDetailsSheetLabels labels,
+  FiatRateModel? fiatRate,
   String? Function(String address)? addressLabel,
   void Function(String address)? onOpenAddress,
 }) {
+  final rate = fiatRate == null || fiatRate.isDisabled ? null : fiatRate.rateFor(wallet.coinSymbol);
+  final valueToday = rate == null
+      ? null
+      : formatFiat(
+          displayAmount(tx.amountBaseUnits, wallet.baseUnitDecimals) * rate,
+          fiatRate!.fiatCurrency,
+        );
   showBrandSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -117,6 +127,7 @@ void showTxDetailsSheet({
       wallet: wallet,
       tx: tx,
       labels: labels,
+      valueToday: valueToday,
       addressLabel: addressLabel,
       onOpenAddress: onOpenAddress,
     ),
@@ -127,6 +138,7 @@ class _TxDetailsSheet extends StatelessWidget {
   final CryptoWallet wallet;
   final TxDetails tx;
   final TxDetailsSheetLabels labels;
+  final String? valueToday;
   final String? Function(String address)? addressLabel;
   final void Function(String address)? onOpenAddress;
 
@@ -134,6 +146,7 @@ class _TxDetailsSheet extends StatelessWidget {
     required this.wallet,
     required this.tx,
     required this.labels,
+    this.valueToday,
     this.addressLabel,
     this.onOpenAddress,
   });
@@ -141,9 +154,10 @@ class _TxDetailsSheet extends StatelessWidget {
   static TextStyle get _labelStyle =>
       TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: BrandColors.ink);
   static TextStyle get _valueStyle =>
-      TextStyle(fontFamily: 'Ubuntu Mono', fontSize: 13, color: BrandColors.ink);
+      TextStyle(fontFamily: BrandFonts.mono, fontSize: 13, color: BrandColors.ink);
   static TextStyle get _mutedMono =>
-      TextStyle(fontFamily: 'Ubuntu Mono', fontSize: 12.5, color: BrandColors.inkMuted);
+      TextStyle(fontFamily: BrandFonts.mono, fontSize: 12.5, color: BrandColors.inkMuted);
+  static TextStyle get _mutedText => TextStyle(fontSize: 12.5, color: BrandColors.inkMuted);
 
   void _copy(BuildContext context, String text) {
     SecureClipboard.copy(text);
@@ -166,6 +180,10 @@ class _TxDetailsSheet extends StatelessWidget {
       uiStringsOf(context)?.txDetailsNotSeen ??
           'Your server has not seen this payment, so it was probably not sent. '
               'Check with the recipient before you pay again.',
+    TxStatus.failed when tx.direction == txDirectionOutgoing =>
+      uiStringsOf(context)?.txDetailsPaymentFailed ??
+          'Your server says this payment failed, so the recipient was probably not paid. '
+              'Check with the recipient and a trusted block explorer before you pay again.',
     TxStatus.failed => labels.failed ?? 'This transaction failed. The funds were not sent.',
     TxStatus.unknown =>
       labels.unknownStatus ??
@@ -178,6 +196,7 @@ class _TxDetailsSheet extends StatelessWidget {
     final desktop = isDesktopModal;
     final incoming = tx.direction == txDirectionIncoming;
     final statusBanner = _statusBanner(context);
+    final valueTodayLabel = uiStringsOf(context)?.txDetailsValueToday;
     final date = DateTime.fromMillisecondsSinceEpoch(tx.timestamp * 1000);
     final feeText = formatExactAmount(
       tx.feeBaseUnits,
@@ -187,10 +206,9 @@ class _TxDetailsSheet extends StatelessWidget {
     // A mempool tx has no block/timestamp; shown raw they read as 0 / 31 Dec 1969.
     final unconfirmed = labels.unconfirmed ?? 'Unconfirmed';
     final heightText = tx.height <= 0 ? unconfirmed : userNumber('${tx.height}');
-    // Default (en) date symbols: initializeDateFormatting isn't wired.
     final dateText = tx.timestamp <= 0
         ? unconfirmed
-        : '${DateFormat('HH:mm').format(date)} · ${DateFormat('d MMM yyyy').format(date)}';
+        : '${formatTime(date)} · ${formatDate(date, locale: dateLocaleOf(context))}';
     // Read without the dot.
     final dateSpoken = dateText.replaceAll(' · ', ', ');
 
@@ -218,12 +236,14 @@ class _TxDetailsSheet extends StatelessWidget {
               child: SingleChildScrollView(
                 child: _card(context, [
                   _row(context, labels.amount, _fmtAmount(tx.amountBaseUnits), bold: true),
+                  if (valueToday != null && valueTodayLabel != null)
+                    _row(context, valueTodayLabel, valueToday!, bold: true),
                   // The fee is only paid by the sender; received txs don't show it.
                   if (!incoming) _row(context, labels.networkFee, feeText),
                   _row(context, labels.hash, shortenMiddle(tx.hash), copyText: tx.hash),
                   _row(context, labels.timeAndDate, dateText, mono: false, spoken: dateSpoken),
-                  _row(context, labels.confirmationHeight, heightText),
-                  _row(context, labels.confirmations, '${tx.confirmations}'),
+                  _row(context, labels.confirmationHeight, heightText, mono: false),
+                  _row(context, labels.confirmations, '${tx.confirmations}', mono: false),
                   if (tx.key.isNotEmpty)
                     _row(
                       context,
@@ -338,13 +358,11 @@ class _TxDetailsSheet extends StatelessWidget {
                 child: Text(labels.title, style: BrandText.sheetTitle),
               ),
               const SizedBox(height: 3),
-              // Its own node, so the sheet's heading stays the title alone; read
-              // without the dot.
+              // Its own node, so the sheet's heading stays the title alone.
               Semantics(
                 container: true,
                 child: Text(
-                  '${incoming ? labels.received : labels.sent} · ${labels.copyHint}',
-                  semanticsLabel: '${incoming ? labels.received : labels.sent}, ${labels.copyHint}',
+                  incoming ? labels.received : labels.sent,
                   style: BrandText.caption.copyWith(fontSize: 12.5, color: BrandColors.inkMuted),
                 ),
               ),
@@ -456,7 +474,7 @@ class _TxDetailsSheet extends StatelessWidget {
                 children: [
                   Text(label, style: _labelStyle),
                   const Spacer(),
-                  Text('${entries.length}', style: _mutedMono),
+                  Text('${entries.length}', style: _mutedText),
                 ],
               ),
             ),
@@ -472,14 +490,11 @@ class _TxDetailsSheet extends StatelessWidget {
               child: Row(
                 children: [
                   Text(
-                    shortenMiddle(r.address, head: 6, tail: 4),
+                    shortAddress(r.address),
                     // Its two ends, without the ellipsis between them.
-                    semanticsLabel: r.address.length <= 11 || strings == null
+                    semanticsLabel: strings == null
                         ? null
-                        : strings.a11yAddressEnds(
-                            r.address.substring(0, 6),
-                            r.address.substring(r.address.length - 4),
-                          ),
+                        : shortAddressSpoken(r.address, strings.a11yAddressEnds),
                     style: _mutedMono,
                   ),
                   _copyIcon(context, r.address, semanticLabel: copyAddress),

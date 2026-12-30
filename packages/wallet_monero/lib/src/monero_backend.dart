@@ -277,7 +277,8 @@ abstract class MoneroBackend {
   /// is whole and in its place.
   ///
   /// [bip39Root] is for a BIP39 phrase: the root of the wallet's files
-  /// (`SeedPurpose.walletFiles`), as hex, which the 25 words cannot give.
+  /// (`SeedPurpose.walletFiles`), as hex, which the 25 words cannot give. A
+  /// wallet of 25 words has none to pass: the backend gives it a random one.
   Future<NativeHandle> recoveryWallet(
     NativeHandle manager, {
     required String mnemonic,

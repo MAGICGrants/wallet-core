@@ -17,8 +17,15 @@ class _Guard extends WalletPasswordGuard {
   String? kept;
   int forgotten = 0;
 
+  /// The password it knows as its own on a wallet that is there.
+  String? own;
+
   @override
   Future<String> passwordForNewWallet(SeedSource seed) async => 'from-guard';
+
+  @override
+  Future<String> passwordForWallet(SeedSource seed, {required String current}) async =>
+      current == own ? current : await super.passwordForWallet(seed, current: current);
 
   @override
   Future<void> keepForNewWallet(String password) async => kept = password;
@@ -181,6 +188,24 @@ void main() {
     expect(await labelUnder('old'), isNull, reason: 'the labels moved with the other files');
     expect(await GuardUpgradeFiles.inProgress(), isFalse);
     expect(leftovers(), isEmpty, reason: 'no copy under the old password may outlast it');
+    m.dispose();
+  });
+
+  test("a wallet whose password is the guard's already gets the record back, no more", () async {
+    guard.own = 'old';
+    final w = _FileWallet();
+    await olderWallet(w);
+    final before = await (await w.file()).readAsString();
+    final m = WalletManager(coins: () => [w]);
+    await m.openAll();
+
+    expect(m.passwordForGuard, 'old');
+    expect(await readKeystoreWalletPassword(), 'old');
+    expect(guard.kept, 'old');
+    expect(await (await w.file()).readAsString(), before, reason: 'not encrypted again');
+    expect(await SeedStore.load('old'), isNotNull);
+    expect(await labelUnder('old'), 'Donations');
+    expect(leftovers(), isEmpty);
     m.dispose();
   });
 

@@ -87,26 +87,17 @@ class FhseLocalizationsPt extends FhseLocalizations {
   String get securityKeysRemoveTitle => 'Remover uma Chave';
 
   @override
-  String get securityKeysRemoveSubtitle => 'Configurar novamente sem essa chave';
-
-  @override
-  String get securityKeysRemoveLink => 'Configurar';
+  String get securityKeysRemoveSubtitle => 'Configurar novamente sem essa chave.';
 
   @override
   String get securityKeysRemoveExplain =>
       'Para remover uma chave, configure novamente só com as chaves que você quer manter. Qualquer chave que ficar de fora para de funcionar. Tenha com você todas as chaves que vai manter.';
 
   @override
-  String get securityKeysRemoveConfirm => 'Configurar novamente';
-
-  @override
   String get securityKeysTurnOff => 'Desativar Chaves de Segurança';
 
   @override
   String get securityKeysTurnOffBody => 'Sua carteira voltará a abrir sem uma chave de segurança.';
-
-  @override
-  String get securityKeysTurnOffConfirm => 'Desativar';
 
   @override
   String get securityKeysTurnedOff => 'As chaves de segurança estão desativadas';

@@ -47,6 +47,8 @@ void main() {
           logo: const SizedBox(height: 52),
           title: 'Your seed',
           description: 'Write these words down, in order.',
+          coveredTitle: 'Recovery phrase',
+          coveredDescription: 'These words are your wallet.',
           seedWords: words,
           birthdayLabel: 'Wallet birthday',
           birthdayReason: 'Where a restore starts scanning',

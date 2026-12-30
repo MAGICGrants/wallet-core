@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../design/brand.dart';
 import '../design/brand_button.dart';
 import '../design/brand_screen_header.dart';
+import '../design/check_box.dart';
+import '../design/inset_field.dart';
 import '../design/mode_select_card.dart';
+import '../design/section_header.dart';
 import '../design/step_dots.dart';
 import '../l10n/ui_strings.dart';
 
@@ -168,7 +170,6 @@ class _TorChoiceViewState extends State<TorChoiceView> {
                     title: labels.builtIn,
                     description: labels.builtInDesc,
                     selected: _selected == _builtIn,
-                    radioLeading: true,
                     onTap: () => _select(_builtIn),
                   ),
                   const SizedBox(height: 9),
@@ -176,7 +177,6 @@ class _TorChoiceViewState extends State<TorChoiceView> {
                     title: labels.external,
                     description: labels.externalDesc,
                     selected: _selected == _external,
-                    radioLeading: true,
                     onTap: () => _select(_external),
                     expanded: _externalFields(),
                   ),
@@ -185,7 +185,6 @@ class _TorChoiceViewState extends State<TorChoiceView> {
                     title: labels.noTor,
                     description: labels.noTorDesc,
                     selected: _selected == _disabled,
-                    radioLeading: true,
                     onTap: () => _select(_disabled),
                   ),
                 ],
@@ -220,17 +219,21 @@ class _TorChoiceViewState extends State<TorChoiceView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _PortField(
-          controller: _portController,
+        InsetField(
+          nested: true,
+          number: true,
           label: labels.socksPortLabel,
+          icon: HeadingIcons.port,
+          controller: _portController,
+          hint: '9050',
           enabled: portEnabled,
-          onChanged: () => setState(() {
+          onChanged: (_) => setState(() {
             _tested = false;
             _testOk = false;
           }),
         ),
         if (widget.isMobile)
-          _OrbotCheck(
+          OrbotCheck(
             value: _useOrbot,
             label: labels.orbotLabel,
             onChanged: (v) => setState(() {
@@ -245,7 +248,12 @@ class _TorChoiceViewState extends State<TorChoiceView> {
           children: [
             Expanded(child: _testStatus()),
             const SizedBox(width: BrandSpacing.md),
-            _TestChip(label: labels.testButton, onTap: _testing ? null : _test),
+            BrandButton.secondary(
+              label: labels.testButton,
+              dense: true,
+              expand: false,
+              onPressed: _testing ? null : _test,
+            ),
           ],
         ),
       ],
@@ -313,117 +321,14 @@ class _TorChoiceViewState extends State<TorChoiceView> {
   }
 }
 
-/// Labeled inset field — a small-caps mono label above the value, per the
-/// design (not a Material floating-label box).
-class _PortField extends StatelessWidget {
-  final TextEditingController controller;
-  final String label;
-  final bool enabled;
-  final VoidCallback onChanged;
-
-  const _PortField({
-    required this.controller,
-    required this.label,
-    required this.enabled,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 13),
-      decoration: BoxDecoration(
-        color: BrandColors.paper,
-        borderRadius: BorderRadius.circular(BrandRadii.tile),
-        border: Border.all(color: BrandColors.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // The label names the field to screen readers, read as written
-          // rather than upper-cased, so it is not also read on its own.
-          ExcludeSemantics(
-            child: Text(
-              label.toUpperCase(),
-              style: TextStyle(
-                fontFamily: 'Ubuntu Mono',
-                fontSize: 10,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 1.4,
-                color: BrandColors.inkFaint,
-              ),
-            ),
-          ),
-          const SizedBox(height: 6),
-          Semantics(
-            label: label,
-            child: TextField(
-              controller: controller,
-              enabled: enabled,
-              keyboardType: TextInputType.number,
-              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-              style: TextStyle(fontFamily: 'Ubuntu Mono', fontSize: 14, color: BrandColors.ink),
-              cursorColor: BrandColors.primary,
-              decoration: const InputDecoration.collapsed(hintText: '9050'),
-              onChanged: (_) => onChanged(),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Small compact chip for the connection test action.
-class _TestChip extends StatelessWidget {
-  final String label;
-  final VoidCallback? onTap;
-
-  const _TestChip({required this.label, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    final shape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(10),
-      side: BorderSide(color: BrandColors.border),
-    );
-    return Semantics(
-      container: true,
-      button: true,
-      enabled: onTap != null,
-      child: Opacity(
-        opacity: onTap == null ? 0.5 : 1,
-        child: Material(
-          color: BrandColors.surfaceSunken,
-          shape: shape,
-          child: InkWell(
-            mouseCursor: WidgetStateMouseCursor.clickable,
-            onTap: onTap,
-            customBorder: shape,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w500,
-                  color: BrandColors.primaryDeep,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _OrbotCheck extends StatelessWidget {
+/// "Use Orbot" under the port, which fills in Orbot's. Shared with the apps'
+/// Tor settings.
+class OrbotCheck extends StatelessWidget {
   final bool value;
   final String label;
   final ValueChanged<bool> onChanged;
 
-  const _OrbotCheck({required this.value, required this.label, required this.onChanged});
+  const OrbotCheck({super.key, required this.value, required this.label, required this.onChanged});
 
   @override
   Widget build(BuildContext context) {
@@ -438,11 +343,7 @@ class _OrbotCheck extends StatelessWidget {
           padding: const EdgeInsets.symmetric(vertical: BrandSpacing.md),
           child: Row(
             children: [
-              Icon(
-                value ? Icons.check_box : Icons.check_box_outline_blank,
-                color: value ? BrandColors.primary : BrandColors.inkFaint,
-                size: 22,
-              ),
+              BrandCheckBox(checked: value),
               const SizedBox(width: BrandSpacing.sm),
               Expanded(child: Text(label, style: BrandText.caption)),
             ],

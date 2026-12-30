@@ -9,6 +9,7 @@ const _labels = ConfirmSendLabels(
   description: 'Check these.',
   amount: 'Amount',
   networkFee: 'Network Fee',
+  total: 'Total',
   address: 'Address',
   send: 'Send',
   cancel: 'Cancel',

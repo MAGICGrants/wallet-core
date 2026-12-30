@@ -6,11 +6,9 @@ import 'package:wallet_infra/wallet_infra.dart'
 import '../l10n/wallet_ui_localizations.dart';
 import '../wallet/format.dart';
 import 'brand.dart';
-import 'click_cursor.dart';
 import 'brand_button.dart';
 import 'brand_segmented.dart';
 import 'mode_select_card.dart';
-import 'radio_dot.dart';
 import 'section_header.dart';
 import 'sheet.dart';
 
@@ -71,8 +69,8 @@ class LanguagePickerOption {
   const LanguagePickerOption({required this.code, required this.native, required this.english});
 }
 
-/// Theme picker sheet — Light / Dark / System as [ModeSelectCard]s with a mini
-/// preview swatch. A tap moves the check; Save applies the checked theme
+/// Theme picker sheet — Light / Dark / System as [ModeSelectCard]s, each with
+/// its mark and then a mini preview swatch. A tap moves the check; Save applies the checked theme
 /// through [onSelect] once the sheet has closed, and Cancel leaves it as it was.
 Future<void> showThemePickerSheet(
   BuildContext context, {
@@ -97,8 +95,8 @@ Future<void> showThemePickerSheet(
   if (picked != null && picked != selected) onSelect(picked);
 }
 
-/// Language picker sheet — the supported locales as native + English name rows
-/// with a [RadioDot]. A tap moves the check; Save applies the checked language
+/// Language picker sheet — the supported locales as [ModeSelectCard]s, native
+/// name over English name. A tap moves the check; Save applies the checked language
 /// through [onSelect] once the sheet has closed, and Cancel leaves it as it was.
 ///
 /// The option names are deliberately not localized: each locale is listed in
@@ -138,11 +136,10 @@ String trimDecimalsValue(
     ? strings.trimDecimalsOff
     : strings.trimDecimalsBelow(formatFiat(level.thresholdIn(currency), currency));
 
-/// Trim Decimals picker: Off and the three levels as [ModeSelectCard]s, each
-/// showing a sample amount of the first of [coins] at that level. With several
-/// coins, a preview lists each at the checked level. A tap moves the check;
-/// Save applies it through [FiatRateModel.setTrimDecimals], and Cancel leaves
-/// the level as it was.
+/// Trim Decimals picker: Off and the three levels as [ModeSelectCard]s, under
+/// a sample amount of each of [coins] at the checked level. A tap moves the
+/// check; Save applies it through [FiatRateModel.setTrimDecimals], and Cancel
+/// leaves the level as it was.
 ///
 /// [coins] are the priced coins the wallet holds. Only offered while fiat is
 /// on: the setting needs a price.
@@ -190,8 +187,8 @@ class _TrimDecimalsSheet extends StatefulWidget {
 }
 
 class _TrimDecimalsSheetState extends State<_TrimDecimalsSheet> {
-  /// 1.234567891234567891234, with 21 decimals: the amount every preview
-  /// shows, cut to each coin's base unit.
+  /// 1.234567891234567891234, with 21 decimals: the amount the samples
+  /// show, cut to each coin's base unit.
   static final _sample = BigInt.parse('1234567891234567891234');
   static const _sampleDecimals = 21;
 
@@ -226,22 +223,41 @@ class _TrimDecimalsSheetState extends State<_TrimDecimalsSheet> {
     return formatTrimmedAmount(units, decimals, digits, symbol: coin.coinSymbol);
   }
 
-  String _description(TrimDecimals level) {
-    final s = widget.strings;
-    if (level == TrimDecimals.off) return s.trimDecimalsEveryDigit;
-    if (widget.coins.isEmpty) return '';
-    final first = widget.coins.first;
-    final digits = _digits(first, level);
-    return digits == null ? s.trimDecimalsWaiting : _sampleOf(first, digits);
-  }
-
-  String? _note() {
-    final s = widget.strings;
-    if (widget.coins.isEmpty) return null;
-    if (widget.coins.any((c) => widget.fiatRate.quoteFor(c.coinSymbol) == null)) {
-      return s.trimDecimalsLoadingNote;
-    }
-    return widget.coins.length > 1 ? s.trimDecimalsEachCoinNote : null;
+  /// The samples at the checked level: one large amount for one coin, and for
+  /// several two to a row. Off shows every digit, which leaves room for one.
+  Widget _samples() {
+    final one = widget.coins.length == 1;
+    final perRow = one || _selected == TrimDecimals.off ? 1 : 2;
+    final style = BrandText.mono.copyWith(fontSize: one ? 24 : 18, fontWeight: FontWeight.w700);
+    final amounts = [
+      for (final coin in widget.coins)
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(_sampleOf(coin, _digits(coin, _selected)), style: style),
+        ),
+    ];
+    final loading = widget.coins.any((c) => widget.fiatRate.quoteFor(c.coinSymbol) == null);
+    return SampleBox(
+      child: Column(
+        spacing: 10,
+        children: [
+          for (var i = 0; i < amounts.length; i += perRow)
+            Row(
+              spacing: 12,
+              children: [
+                for (var j = i; j < i + perRow; j++)
+                  Expanded(child: j < amounts.length ? amounts[j] : const SizedBox.shrink()),
+              ],
+            ),
+          if (loading)
+            Text(
+              widget.strings.trimDecimalsLoadingNote,
+              textAlign: TextAlign.center,
+              style: BrandText.caption,
+            ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -249,7 +265,6 @@ class _TrimDecimalsSheetState extends State<_TrimDecimalsSheet> {
     final s = widget.strings;
     final fiatRate = widget.fiatRate;
     final selected = _selected;
-    final note = _note();
     return _PickerSheet(
       icon: Icons.tune_rounded,
       labels: SettingsPickerLabels(
@@ -262,28 +277,17 @@ class _TrimDecimalsSheetState extends State<_TrimDecimalsSheet> {
       iconBg: widget.iconBg,
       iconColor: widget.iconColor,
       children: [
-        for (final level in TrimDecimals.values) ...[
-          ModeSelectCard(
-            title: trimDecimalsValue(s, level, fiatRate.fiatCurrency),
-            description: _description(level),
-            selected: selected == level,
-            onTap: () => setState(() => _selected = level),
-          ),
-          const SizedBox(height: 10),
-        ],
-        if (widget.coins.length > 1) ...[
-          const SizedBox(height: 8),
-          Semantics(container: true, child: SectionHeader(label: s.trimDecimalsPreviewSection)),
-          for (final coin in widget.coins)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Text(
-                _sampleOf(coin, _digits(coin, selected)),
-                style: BrandText.mono.copyWith(fontSize: 13.5),
+        if (widget.coins.isNotEmpty) ...[_samples(), const SizedBox(height: 18)],
+        PickCards(
+          children: [
+            for (final level in TrimDecimals.values)
+              ModeSelectCard(
+                title: trimDecimalsValue(s, level, fiatRate.fiatCurrency),
+                selected: selected == level,
+                onTap: () => setState(() => _selected = level),
               ),
-            ),
-        ],
-        if (note != null) ...[const SizedBox(height: 10), Text(note, style: BrandText.caption)],
+          ],
+        ),
       ],
     );
   }
@@ -350,16 +354,25 @@ class _NumberSeparatorsSheetState extends State<_NumberSeparatorsSheet> {
     };
   }
 
-  /// A row of choices under its name.
+  /// A row of choices in a box, under its name.
   List<Widget> _choice(
     String label,
+    IconData icon,
     List<String> names,
     int selected,
     ValueChanged<int> onSelect,
   ) => [
     const SizedBox(height: 18),
-    Semantics(container: true, child: SectionHeader(label: label)),
-    BrandSegmented(labels: names, selectedIndex: selected, onSelect: onSelect, byLabel: true),
+    SectionCard(
+      label: label,
+      icon: icon,
+      child: BrandSegmented(
+        labels: names,
+        selectedIndex: selected,
+        onSelect: onSelect,
+        byLabel: true,
+      ),
+    ),
   ];
 
   @override
@@ -378,14 +391,7 @@ class _NumberSeparatorsSheetState extends State<_NumberSeparatorsSheet> {
       iconBg: widget.iconBg,
       iconColor: widget.iconColor,
       children: [
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: BrandColors.surfaceSunken,
-            borderRadius: BorderRadius.circular(14),
-          ),
+        SampleBox(
           child: FittedBox(
             fit: BoxFit.scaleDown,
             child: Text(
@@ -396,6 +402,7 @@ class _NumberSeparatorsSheetState extends State<_NumberSeparatorsSheet> {
         ),
         ..._choice(
           s.decimalSeparatorLabel,
+          HeadingIcons.decimalSeparator,
           [
             for (final separator in DecimalSeparator.values)
               separator == DecimalSeparator.point ? s.separatorPoint : s.separatorComma,
@@ -406,6 +413,7 @@ class _NumberSeparatorsSheetState extends State<_NumberSeparatorsSheet> {
         ),
         ..._choice(
           s.digitSeparatorLabel,
+          HeadingIcons.digitSeparator,
           [for (final separator in digits) _digitName(separator)],
           digits.indexOf(_selected.digit),
           (i) => setState(() => _selected = _selected.copyWith(digit: digits[i])),
@@ -446,16 +454,18 @@ class _ThemePickerSheetState extends State<_ThemePickerSheet> {
       iconBg: widget.iconBg,
       iconColor: widget.iconColor,
       children: [
-        for (final option in widget.options) ...[
-          ModeSelectCard(
-            title: option.label,
-            description: option.description,
-            selected: _selected == option.value,
-            leading: _ThemeSwatch(spec: option.swatch),
-            onTap: () => setState(() => _selected = option.value),
-          ),
-          const SizedBox(height: 10),
-        ],
+        PickCards(
+          children: [
+            for (final option in widget.options)
+              ModeSelectCard(
+                title: option.label,
+                description: option.description,
+                selected: _selected == option.value,
+                leading: _ThemeSwatch(spec: option.swatch),
+                onTap: () => setState(() => _selected = option.value),
+              ),
+          ],
+        ),
       ],
     );
   }
@@ -534,71 +544,55 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
       iconBg: widget.iconBg,
       iconColor: widget.iconColor,
       children: [
-        for (final option in widget.options)
-          _LanguageRow(
-            native: option.native,
-            english: option.english,
-            selected: _selected == option.code,
-            onTap: () => setState(() => _selected = option.code),
-          ),
+        PickCards(
+          children: [
+            for (final option in widget.options)
+              ModeSelectCard(
+                title: option.native,
+                description: option.english,
+                selected: _selected == option.code,
+                onTap: () => setState(() => _selected = option.code),
+              ),
+          ],
+        ),
       ],
     );
   }
 }
 
-class _LanguageRow extends StatelessWidget {
-  final String native;
-  final String english;
-  final bool selected;
-  final VoidCallback onTap;
+/// The cards of a pick-one choice, 10 apart.
+class PickCards extends StatelessWidget {
+  final List<ModeSelectCard> children;
 
-  const _LanguageRow({
-    required this.native,
-    required this.english,
-    required this.selected,
-    required this.onTap,
-  });
+  const PickCards({super.key, required this.children});
 
   @override
-  Widget build(BuildContext context) {
-    return Tappable(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      checked: selected,
-      inMutuallyExclusiveGroup: true,
-      focusRadius: BrandRadii.rTile,
-      child: Container(
-        decoration: BoxDecoration(
-          border: Border(bottom: BorderSide(color: BrandColors.surfaceTinted)),
-        ),
-        padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 4),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    native,
-                    style: TextStyle(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w500,
-                      height: 1.3,
-                      color: BrandColors.ink,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(english, style: BrandText.caption.copyWith(fontSize: 12.5)),
-                ],
-              ),
-            ),
-            const SizedBox(width: 13),
-            RadioDot(selected: selected),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    mainAxisSize: MainAxisSize.min,
+    spacing: 10,
+    children: children,
+  );
+}
+
+/// The tinted box a sheet shows a sample amount in, above the choices that
+/// change it.
+class SampleBox extends StatelessWidget {
+  final Widget child;
+
+  const SampleBox({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: double.infinity,
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+    alignment: Alignment.center,
+    decoration: BoxDecoration(
+      color: BrandColors.surfaceSunken,
+      borderRadius: BorderRadius.circular(14),
+    ),
+    child: child,
+  );
 }
 
 /// Shared chrome for the theme, language and Trim Decimals sheets: handle,

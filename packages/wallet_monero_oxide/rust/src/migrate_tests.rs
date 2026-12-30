@@ -6,6 +6,7 @@ use crate::{
   file::cut,
   files::Found as There,
   legacy::tests::{lwsf_file, lwsf_wallet, wallet2_wallet, PASSWORD},
+  state::SeedRecord,
   test_support::{remove_wallet, temp_path},
   wallet::{NewWallet, Wallet},
 };
@@ -218,8 +219,9 @@ fn if_the_file_the_app_had_open_will_not_do_the_other_is_taken() {
 }
 
 fn seed_of(legacy: &Legacy, restore_height: Option<u64>) -> StoredSeed {
+  let stored = legacy.polyseed.as_ref().unwrap();
   let phrase =
-    seed::polyseed_from_storage(legacy.polyseed.as_ref().unwrap(), &legacy.language).unwrap();
+    seed::polyseed_phrase(&seed::polyseed_from_storage(stored, &legacy.language).unwrap());
   StoredSeed { kind: StoredKind::Polyseed, phrase, bip39_root: None, restore_height }
 }
 
@@ -286,9 +288,50 @@ fn a_bip39_wallets_files_hang_on_the_root_the_app_gives() {
   });
   migrate(&request).unwrap();
   let w = s.open(Mode::Node);
-  assert!(matches!(&w.data.seed, SeedRecord::Bip39 { root: kept } if *kept == root));
-  assert_eq!(*crate::contents::root(&w.data).unwrap(), *root);
+  assert!(matches!(&w.data.seed, SeedRecord::Bip39));
+  assert_eq!(**crate::contents::root(&w.data).unwrap(), *root);
   assert!(w.polyseed("").unwrap().is_empty());
+}
+
+/// The earlier files say the same as the stored phrase, if that is gone.
+#[test]
+fn a_polyseed_wallets_files_hang_on_its_phrase() {
+  let s = Setup::new();
+  let stored = s.node.polyseed.as_ref().unwrap();
+  let seed = seed::polyseed_from_storage(stored, &s.node.language).unwrap();
+  for kept in [None, Some(seed_of(&s.node, None))] {
+    let mut request = s.request(Mode::Node);
+    request.seed = kept;
+    migrate(&request).unwrap();
+    let w = s.open(Mode::Node);
+    assert_eq!(*crate::contents::root(&w.data).unwrap(), seed::polyseed_files_root(&seed));
+    drop(w);
+    std::fs::remove_dir_all(files::directory(&s.base)).unwrap();
+  }
+}
+
+#[test]
+fn a_25_word_wallets_files_hang_on_a_root_of_their_own() {
+  let mut roots = vec![];
+  let s = Setup::new();
+  for _ in 0..2 {
+    let mut request = s.request(Mode::Node);
+    request.seed = Some(StoredSeed {
+      kind: StoredKind::Legacy,
+      phrase: seed::legacy_phrase(s.node.spend.clone(), "English", "").unwrap(),
+      bip39_root: None,
+      restore_height: None,
+    });
+    migrate(&request).unwrap();
+    let w = s.open(Mode::Node);
+    assert!(matches!(&w.data.seed, SeedRecord::Legacy { .. }));
+    assert!(!w.data.sent.is_empty());
+    roots.push(**crate::contents::root(&w.data).unwrap());
+    drop(w);
+    std::fs::remove_dir_all(files::directory(&s.base)).unwrap();
+  }
+  assert_ne!(roots[0], roots[1]);
+  assert!(!roots.contains(&*s.node.spend) && !roots.contains(&*s.node.view));
 }
 
 #[test]
@@ -456,7 +499,9 @@ fn a_wallet_made_again_keeps_its_records_and_what_was_there() {
     w.data.notes.insert("ab".repeat(32), "rent".into());
     w.store().unwrap();
     // Sends, notes, rings, attributes and the move from the earlier files.
-    let before = crate::contents::encode_records(&w.data).unwrap();
+    let records =
+      |w: &Wallet| crate::contents::encode_records(&w.data, &w.keys.public_spend_hex()).unwrap();
+    let before = records(&w);
     assert!(!w.data.sent.is_empty() && !w.data.rings.is_empty() && w.data.migration.is_some());
     drop(w);
     let dir = files::directory(&s.base);
@@ -475,16 +520,17 @@ fn a_wallet_made_again_keeps_its_records_and_what_was_there() {
     drop(other);
 
     let stored = s.node.polyseed.as_ref().unwrap();
-    let w = new(&seed::polyseed_from_storage(stored, &s.node.language).unwrap(), true);
+    let seed = seed::polyseed_from_storage(stored, &s.node.language).unwrap();
+    let w = new(&seed::polyseed_phrase(&seed), true);
     assert_eq!(address(&w), hex::encode(s.node.spend_public));
-    assert!(crate::contents::encode_records(&w.data).unwrap() == before);
+    assert!(records(&w) == before);
     drop(w);
     // Nothing that was there is deleted.
     let parent = s.base.parent().unwrap();
     let aside = format!("{}.mox.aside-", s.name(""));
     let names = std::fs::read_dir(parent).unwrap().map(|e| e.unwrap().file_name());
     assert_eq!(names.filter(|n| n.to_string_lossy().starts_with(&aside)).count(), 2);
-    assert!(crate::contents::encode_records(&s.open(Mode::Node).data).unwrap() == before);
+    assert!(records(&s.open(Mode::Node)) == before);
     files::delete(&s.base).unwrap();
   }
 }

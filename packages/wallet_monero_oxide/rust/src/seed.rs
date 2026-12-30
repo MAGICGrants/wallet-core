@@ -18,6 +18,10 @@
 
 use std::{collections::HashMap, panic::catch_unwind, sync::LazyLock};
 
+use blake2::{
+  digest::{consts::U32, Mac as _},
+  Blake2bMac,
+};
 use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
 
@@ -157,7 +161,7 @@ pub fn english_name(stored: &str) -> &str {
 /// (5 and 10 bits), the secret (19 bytes), 0xff, and a checksum. `language` is
 /// its name as they store it ([`english_name`]). `None` if it is not one this wallet can
 /// write out: the checksum is left to the caller, who has the spend key.
-pub fn polyseed_from_storage(stored: &[u8; 32], language: &str) -> Option<Zeroizing<String>> {
+pub fn polyseed_from_storage(stored: &[u8; 32], language: &str) -> Option<Polyseed> {
   const EPOCH: u64 = 1_635_768_000;
   const TIME_STEP: u64 = 2_629_746;
   if &stored[..8] != b"POLYSEED" || stored[29] != 0xff {
@@ -185,7 +189,7 @@ pub fn polyseed_from_storage(stored: &[u8; 32], language: &str) -> Option<Zeroiz
   secret[..19].copy_from_slice(&stored[10..29]);
   // The middle of its month, which the crate rounds back to the same one.
   let birthday = EPOCH + u64::from(packed & 0x3ff) * TIME_STEP + TIME_STEP / 2;
-  Polyseed::from(language, 0, birthday, secret).ok().map(|seed| polyseed_phrase(&seed))
+  Polyseed::from(language, 0, birthday, secret).ok()
 }
 
 /// 64 bytes of the reference library's `polyseed_keygen`, for Monero: the
@@ -207,6 +211,25 @@ pub fn polyseed_key_64(seed: &Polyseed) -> Zeroizing<[u8; 64]> {
   let mut key = Zeroizing::new([0; 64]);
   pbkdf2_sha256(seed.entropy().as_slice(), &salt, ITERATIONS, key.as_mut_slice());
   key
+}
+
+/// The root of a Polyseed wallet's files: `H_32[r_p]("Monero wallet files
+/// secret")`, with `r_p` the second half of [`polyseed_key_64`]. wallet_domain's
+/// `SeedSecret` has the same for its other purposes, and a test vector for
+/// this one. It never changes: typing the phrase again opens the records by it.
+///
+/// `H_32` is BLAKE2b with a key, "Monero" as personalisation, and the length of
+/// the domain string before it.
+pub fn polyseed_files_root(seed: &Polyseed) -> Zeroizing<[u8; 32]> {
+  const DOMAIN: &[u8] = b"Monero wallet files secret";
+  let key = polyseed_key_64(seed);
+  let mut mac = Blake2bMac::<U32>::new_with_salt_and_personal(Some(&key[32 ..]), &[], b"Monero")
+    .expect("a 32-byte key and a short personalisation");
+  mac.update(&[DOMAIN.len() as u8]);
+  mac.update(DOMAIN);
+  let mut root = Zeroizing::new([0; 32]);
+  root.copy_from_slice(&mac.finalize().into_bytes());
+  root
 }
 
 /// Decode a 25-word (or 24-word, checksum-less) legacy phrase to the private
@@ -414,6 +437,14 @@ mod tests {
     for seed in polyseeds(2) {
       assert_eq!(polyseed_key_64(&seed)[.. 32], *seed.key());
     }
+  }
+
+  /// The value wallet_domain's `seed_secret_test.dart` has for it, computed by
+  /// neither.
+  #[test]
+  fn the_root_of_a_polyseeds_files() {
+    let root = |phrase| hex::encode(*polyseed_files_root(&decode_polyseed(phrase, "").unwrap()));
+    assert_eq!(root(RAVEN), "86472c376490d9084153299ce6610ec9a061f877d26866f400758f4bcffd22e7");
   }
 
   #[test]

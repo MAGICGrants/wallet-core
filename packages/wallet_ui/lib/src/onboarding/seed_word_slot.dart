@@ -117,7 +117,7 @@ class _SeedWordSlotState extends State<SeedWordSlot> {
                 child: Text(
                   widget.index.toString().padLeft(2, '0'),
                   style: TextStyle(
-                    fontFamily: 'Ubuntu Mono',
+                    fontFamily: BrandFonts.text,
                     fontSize: 10,
                     height: 1,
                     fontWeight: FontWeight.w700,

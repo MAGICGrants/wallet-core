@@ -2066,10 +2066,21 @@ class BitcoinChainWallet extends CryptoWallet {
     return baseUnits.toInt();
   }
 
+  /// Whether the signed bytes of [tx] pay its amount to [address].
+  bool _pays(BitcoinPendingTx tx, String address) {
+    final script = _tryDecodeAddress(address)?.toScriptPubKey().toHex();
+    return script != null &&
+        BtcTransaction.fromRaw(tx.rawHex).outputs
+            .any((o) => o.amount == tx.amountBaseUnits && o.scriptPubKey.toHex() == script);
+  }
+
   @override
   Future<void> commitTx(PendingTransaction tx, String destinationAddress) async {
     if (tx is! BitcoinPendingTx) {
       throw ArgumentError('BitcoinChainWallet.commitTx requires a BitcoinPendingTx');
+    }
+    if (!_pays(tx, destinationAddress)) {
+      throw ArgumentError('pending tx destination does not match the confirmed address');
     }
     // Our own id for these exact bytes, derived before anything is sent. The
     // cache is keyed on this rather than on the server's answer: we know what we

@@ -394,6 +394,7 @@ class EthereumChainWallet extends CryptoWallet {
     _txRecords.clear();
     _recordsEmptied = false;
     _unlisted.clear();
+    _recheckTries = {};
     _minedNonce = 0;
     _historyFetched = false;
     _historyCursor = null;
@@ -446,7 +447,8 @@ class EthereumChainWallet extends CryptoWallet {
       (proxyPort != null && proxyPort.isNotEmpty) ? int.tryParse(proxyPort) : null;
 
   /// Also closes the way to the server used until now: nothing is asked of it
-  /// from here on, whether or not the new one can be reached yet.
+  /// from here on, whether or not the new one can be reached yet. A new one is
+  /// asked again about the payments that did not go through ([_asksAbout]).
   @override
   void setConnection({
     required String address,
@@ -454,6 +456,7 @@ class EthereumChainWallet extends CryptoWallet {
     required bool useTor,
     String connectionType = '',
   }) {
+    if (address != connectionAddress) _recheckTries = {};
     _rpc.disconnect();
     _connected = false;
     super.setConnection(
@@ -543,12 +546,14 @@ class EthereumChainWallet extends CryptoWallet {
   @override
   Future<void> refresh() async {
     if (!_rpc.isConfigured || _address == null) return;
+    // This refresh's own: another one can move [_bestHeight] on meanwhile.
+    final int head;
     final ({BigInt balance, int nonce}) account;
     try {
-      _bestHeight = await _rpc.blockNumber();
+      _bestHeight = head = await _rpc.blockNumber();
       // Balance and mined nonce at that block, together: the watch below
       // compares both, and they must describe the same block.
-      account = await _rpc.accountAt(_address!, _bestHeight);
+      account = await _rpc.accountAt(_address!, head);
       _balanceWei = account.balance;
       _connected = true;
     } catch (e) {
@@ -562,22 +567,31 @@ class EthereumChainWallet extends CryptoWallet {
 
     _minedNonce = account.nonce;
 
-    // Resolve pending txs via their receipts (block + actual fee + status).
+    // Resolve pending txs via their receipts (block + actual fee + status), and
+    // ask again while the answer can still change.
     final noReceipt = <_EthTxRecord>[];
-    for (final r in _txRecords.values.where((r) => r.blockNumber == 0).toList()) {
+    final tries = _recheckTries;
+    for (final r in _txRecords.values.where((r) => _asksAbout(r, head)).toList()) {
       // A refused one can be in a block only once the account is past its nonce.
       if (r.refused && account.nonce <= r.nonce!) continue;
       try {
         final receipt = await _rpc.getTransactionReceipt(r.hash);
         if (receipt != null && receipt.blockNumber > 0) {
-          r.blockNumber = receipt.blockNumber;
-          r.status = receipt.status;
-          if (receipt.effectiveGasPrice > BigInt.zero) {
-            r.feeWei = receipt.gasUsed * receipt.effectiveGasPrice;
-          }
-          await _foundInNetwork(r);
-        } else {
+          final wasPending = r.blockNumber == 0;
+          r.minedIn(receipt, settled: _isDeep(receipt.blockNumber, head));
+          if (r.settled) tries[r.key] = _maxRecheckTries;
+          if (wasPending) await _foundInNetwork(r);
+        } else if (r.blockNumber == 0) {
           noReceipt.add(r);
+        } else if (head < r.blockNumber) {
+          // Another refresh, further on, has found it meanwhile.
+        } else if (r.nonce != null && account.nonce <= r.nonce!) {
+          // Its block was replaced by one without it. The account not being past
+          // its nonce says so too: no receipt alone can be a server that is
+          // behind, or that keeps no old ones.
+          r.backToPending();
+        } else if (_isDeep(r.blockNumber, head)) {
+          tries[r.key] = (tries[r.key] ?? 0) + 1;
         }
       } catch (e) {
         walletLog(LogLevel.warn, 'receipt ${Redact.id(r.hash)} failed: ${e.runtimeType}');
@@ -591,11 +605,39 @@ class EthereumChainWallet extends CryptoWallet {
     }
 
     try {
-      await _watchChain(_bestHeight, account);
+      await _watchChain(head, account);
     } catch (e) {
       walletLog(LogLevel.warn, 'chain watch failed: ${e.runtimeType}');
     }
   }
+
+  /// How often the current server was asked in vain for the receipt of a payment
+  /// that is deep in the chain, by record key, since the wallet was opened;
+  /// [_maxRecheckTries] once it answered. A new map for each server.
+  Map<String, int> _recheckTries = {};
+
+  /// More than one, as a server can be behind for a moment; not for ever, as one
+  /// can have dropped its old receipts.
+  static const _maxRecheckTries = 3;
+
+  /// Whether a refresh that read [head] asks for the receipt of [r].
+  ///
+  /// One that is in no block yet: always. One that is, until a receipt was seen
+  /// with the blocks a payment needs to count as confirmed: its block can be
+  /// replaced, and an answer can be wrong. After that only a payment of ours
+  /// that is not known to have gone through, once for each time the wallet is
+  /// opened and for each server, as someone might pay again because of it.
+  bool _asksAbout(_EthTxRecord r, int head) {
+    if (r.blockNumber == 0) return true;
+    if (head < r.blockNumber) return false; // a server that is behind
+    if (r.settled && (r.status == 1 || r.direction != txDirectionOutgoing)) return false;
+    if (!r.settled && !_isDeep(r.blockNumber, head)) return true;
+    return (_recheckTries[r.key] ?? 0) < _maxRecheckTries;
+  }
+
+  /// Whether [block] has the blocks on it, at [head], that a payment needs to
+  /// count as confirmed.
+  bool _isDeep(int block, int head) => head - block + 1 >= requiredConfirmations;
 
   /// How long a refused send is still looked for among the transactions the node
   /// holds. After that only the account passing its nonce can say more.
@@ -752,8 +794,11 @@ class EthereumChainWallet extends CryptoWallet {
   /// persisted and displayed as completed.
   static TxStatus _txStatusOf(_EthTxRecord r) {
     // The chain has the last word: once a receipt has resolved, how the
-    // transaction reached the mempool stops mattering.
-    if (r.status == 0) return TxStatus.failed;
+    // transaction reached the mempool stops mattering. Except that a token
+    // transfer that is in the chain's logs did happen, and that a payment the
+    // explorer shows as made is no reason to pay again.
+    if (r.blockNumber > 0 && r.loggedAt == r.blockNumber) return TxStatus.ok;
+    if (r.status == 0) return r.explorerOk ? TxStatus.unknown : TxStatus.failed;
     if (r.status == 1) return TxStatus.ok;
     // No receipt seen. Mined without one means we asked and did not get an
     // answer, which is not the same as success.
@@ -786,7 +831,8 @@ class EthereumChainWallet extends CryptoWallet {
   /// Asks the explorer for this wallet's transactions ([fetchExplorerTransfers],
   /// or with [internal] the native transfers contracts made to it) and adds
   /// what it does not already hold. False when the explorer could not be
-  /// asked or did not answer. Local records (our own sends) take precedence.
+  /// asked or did not answer. Local records (our own sends) take precedence, and
+  /// note whether the explorer shows them as made.
   Future<bool> _fetchExplorer({bool internal = false}) async {
     final asked = _address;
     if (explorerAddress.isEmpty || asked == null) return false;
@@ -817,6 +863,9 @@ class EthereumChainWallet extends CryptoWallet {
       // A contract's transfer out of a plain account is not something it can
       // make; only what was paid to us counts.
       if (internal && (isOut || t.to.toLowerCase() != me)) continue;
+      if (isOut && t.status >= 0) {
+        _txRecords[t.hash.toLowerCase()]?.explorerOk = t.status == 1;
+      }
       final index = t.index;
       final key = index == null
           ? t.hash.toLowerCase()
@@ -1802,6 +1851,9 @@ class _EthTxRecord {
     this.fromLog = false,
     this.rawHex,
     this.passedAt,
+    this.loggedAt,
+    this.explorerOk = false,
+    this.settled = true,
   }) : key = key ?? hash.toLowerCase();
 
   /// Our own [tx], as its bytes go out at [timestamp].
@@ -1870,8 +1922,42 @@ class _EthTxRecord {
   /// no block, or null.
   int? passedAt;
 
+  /// The block whose transfer logs show that this send of a token was made, or
+  /// null.
+  int? loggedAt;
+
+  /// Whether the explorer shows this payment as made.
+  bool explorerOk;
+
+  /// Whether [status] is final: not so while the only receipt seen came before
+  /// the payment had the blocks it needs to count as confirmed. A record without
+  /// a receipt, from the explorer or an earlier version, counts as final.
+  bool settled;
+
   /// Unix seconds; broadcast time, or block time from the explorer.
   final int timestamp;
+
+  /// The node has it in a block, and this is what became of it there.
+  void minedIn(EthReceipt receipt, {required bool settled}) {
+    this.settled = settled;
+    final moved = receipt.blockNumber != blockNumber;
+    // What the explorer said was about the block it was in before.
+    if (moved && blockNumber > 0) explorerOk = false;
+    // A receipt without a status takes back nothing known of the same block.
+    if (moved || receipt.status >= 0) status = receipt.status;
+    blockNumber = receipt.blockNumber;
+    if (receipt.effectiveGasPrice > BigInt.zero) {
+      feeWei = receipt.gasUsed * receipt.effectiveGasPrice;
+    }
+  }
+
+  /// Its block is no longer part of the chain, and no other has it yet.
+  void backToPending() {
+    blockNumber = 0;
+    status = -1;
+    loggedAt = null;
+    explorerOk = false;
+  }
 
   Map<String, dynamic> toJson() => {
     'hash': hash,
@@ -1889,6 +1975,9 @@ class _EthTxRecord {
     if (nonce != null) 'nonce': nonce,
     if (key != hash.toLowerCase()) 'key': key,
     if (fromLog) 'log': true,
+    'logged_at': ?loggedAt,
+    if (explorerOk) 'explorer_ok': true,
+    if (!settled) 'unsettled': true,
   };
 
   static _EthTxRecord? fromJson(Map<String, dynamic> j) {
@@ -1909,6 +1998,9 @@ class _EthTxRecord {
       fromLog: j['log'] == true,
       rawHex: j['raw'] as String?,
       passedAt: (j['passed_at'] as num?)?.toInt(),
+      loggedAt: (j['logged_at'] as num?)?.toInt(),
+      explorerOk: j['explorer_ok'] == true,
+      settled: j['unsettled'] != true,
     );
   }
 }

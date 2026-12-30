@@ -29,7 +29,7 @@ use crate::{
   legacy::{self, Legacy, Source, TxKeys},
   seed,
   state::{
-    now, ChainTx, LegacyFile, Migration, Mode, Origin, OutputKind, OwnedOutput, SeedRecord, SentTx,
+    now, ChainTx, LegacyFile, Migration, Mode, NewSeed, Origin, OutputKind, OwnedOutput, SentTx,
     SpentBy, WalletData, MAX_SUBADDRESS,
   },
 };
@@ -198,38 +198,35 @@ fn read_lws(base: &Path, password: &str, network: u8) -> Result<Mode_> {
   Ok(Mode_ { found, unused })
 }
 
-/// The keys the stored seed gives, and how the wallet records it.
-fn stored_keys(seed: &StoredSeed, network: i64) -> Result<(AccountKeys, SeedRecord)> {
+/// The keys the stored seed gives, and the seed as the new wallet has it.
+fn stored_keys(seed: &StoredSeed, network: i64) -> Result<(AccountKeys, NewSeed)> {
   let network = network_from(network)?;
   match seed.kind {
     StoredKind::Polyseed => {
       let decoded = seed::decode_polyseed(&seed.phrase, "")?;
-      let record = SeedRecord::Polyseed { phrase: seed::polyseed_phrase(&decoded) };
-      Ok((AccountKeys::from_spend_bytes(decoded.key(), network)?, record))
+      Ok((AccountKeys::from_spend_bytes(decoded.key(), network)?, NewSeed::polyseed(&decoded)))
     }
     StoredKind::Legacy | StoredKind::Bip39 => {
       let (spend, language) = seed::decode_legacy(&seed.phrase, "")?;
-      let record = match (&seed.bip39_root, seed.kind) {
-        (Some(root), StoredKind::Bip39) => SeedRecord::Bip39 { root: root.clone() },
+      let new = match (&seed.bip39_root, seed.kind) {
+        (Some(root), StoredKind::Bip39) => NewSeed::bip39(root.clone()),
         (None, StoredKind::Bip39) => return Err(Error::msg("a BIP39 seed without its root")),
-        _ => SeedRecord::Legacy { language: seed::legacy_language_name(language).to_owned() },
+        _ => NewSeed::legacy(seed::legacy_language_name(language)),
       };
-      Ok((AccountKeys::from_spend_bytes(spend, network)?, record))
+      Ok((AccountKeys::from_spend_bytes(spend, network)?, new))
     }
   }
 }
 
-/// How the wallet records the seed an earlier app's file has.
-fn seed_in(legacy: &Legacy) -> SeedRecord {
+/// The seed an earlier app's file has, as the new wallet has it.
+fn seed_in(legacy: &Legacy) -> NewSeed {
   // One with a passphrase cannot be told from its words alone, and no released
   // app made one: the spend key stands, as 25 words.
   if let Some(stored) = legacy.polyseed.as_ref().filter(|_| !legacy.polyseed_passphrase) {
-    if let Some(phrase) = seed::polyseed_from_storage(stored, &legacy.language) {
-      return SeedRecord::Polyseed { phrase };
-    }
-    return SeedRecord::Legacy { language: String::new() };
+    let polyseed = seed::polyseed_from_storage(stored, &legacy.language);
+    return polyseed.as_ref().map_or_else(|| NewSeed::legacy(""), NewSeed::polyseed);
   }
-  SeedRecord::Legacy { language: seed::english_name(&legacy.language).to_owned() }
+  NewSeed::legacy(seed::english_name(&legacy.language))
 }
 
 fn is_hash(text: &str) -> bool {
@@ -372,11 +369,11 @@ pub fn migrate(request: &Request) -> Result<Report> {
             "the stored recovery phrase is not this wallet's",
           ));
         }
-        Some((_, record)) => (keys, record),
+        Some((_, seed)) => (keys, seed),
         None => (keys, seed_in(&main.legacy)),
       }
     }
-    (None, Some((keys, record))) => (keys, record),
+    (None, Some((keys, seed))) => (keys, seed),
     (None, None) => {
       return Err(Error::new(
         ErrorKind::LegacyUnreadable,
@@ -399,7 +396,9 @@ pub fn migrate(request: &Request) -> Result<Report> {
   let public = keys.public_spend_hex();
   let spend = keys.secret_spend_bytes().map(|s| Zeroizing::new(hex::encode(*s)));
   let view = Zeroizing::new(keys.secret_view_hex());
-  let mut data = WalletData::new(network, Mode::Node, spend, view, seed, Some(restore_height));
+  let mut data =
+    WalletData::new(network, Mode::Node, spend, view, seed.record, Some(restore_height));
+  data.root = Some(seed.root);
   data.spend_public = Some(public.clone());
   data.origin = match main.as_ref().map(|f| f.legacy.source) {
     Some(Source::Wallet2) => Origin::Wallet2,

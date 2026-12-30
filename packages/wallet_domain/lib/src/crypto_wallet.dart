@@ -906,6 +906,9 @@ abstract class CryptoWallet with ChangeNotifier {
   ///
   /// Call only after the user has seen [PendingTransaction.feeBaseUnits] and
   /// confirmed. Nothing below this line re-checks the fee.
+  ///
+  /// [destinationAddress] is the address the user confirmed. A [tx] built for
+  /// another is refused with an [ArgumentError], and nothing goes out.
   Future<void> commitTx(PendingTransaction tx, String destinationAddress);
 
   /// Whether [tx] is a send that the server says it does not have, and that can
@@ -1359,7 +1362,9 @@ abstract class CryptoWallet with ChangeNotifier {
   /// Hash and height per transaction, plus the count. Those cover every
   /// structural change: a new transaction, a mempool transaction confirming
   /// (`height` -1 → real), a reorg moving one, and, via the count, a
-  /// transaction dropping out.
+  /// transaction dropping out. The status too, where it is not the ordinary
+  /// one: a payment that was called failed can turn out to have been made, in
+  /// the same block, and the next start must not show it as failed again.
   ///
   /// Confirmation counts are deliberately **excluded**, and they are the reason
   /// a plain value comparison is not enough on its own: they tick up with every
@@ -1382,6 +1387,7 @@ abstract class CryptoWallet with ChangeNotifier {
         ..write(tx.height);
       if (tx.recipients.isNotEmpty) parts.write('r');
       if (tx.key.isNotEmpty) parts.write('k');
+      if (tx.status != TxStatus.ok) parts.write(tx.status.name);
     }
     return parts.toString();
   }

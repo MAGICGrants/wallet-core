@@ -16,8 +16,9 @@ const _bip39 =
     'abandon abandon abandon abandon abandon abandon abandon abandon '
     'abandon abandon abandon about';
 
-/// The root [SeedPurpose.walletFiles] gives [_bip39], pinned in wallet_domain.
-const _bip39Root = '07164f6b01d8517e44b760152876d2ce39a3db160ea536b1685570854f14eded';
+/// The root [SeedPurpose.walletFiles] gives [_bip39] in Spice, pinned in
+/// wallet_domain.
+const _bip39Root = '0554bb6687971e7a8de64c688a8f4d7429e595d20adabd5e6b01c5fef877f2f7';
 
 final _payee = '8${'A' * 94}';
 
