@@ -18,18 +18,23 @@ nothing is written anywhere, on the device or off it.
   a migration.
 - **Android:** Auto Backup. The files go to `<app dir>/metadata_backup/`
   (`app_flutter/metadata_backup/`), the one folder the app's backup rules
-  include, and only while the user has this location on. Android copies it
-  about once a night to the user's Google Drive, or to the phone's own backup
-  service (Seedvault on GrapheneOS and CalyxOS), and restores it on install,
-  before the first launch. Turning the location off stops adding files; what
-  is there stays, and Android keeps carrying it. So does a copy Android
+  include, and only while the user has this location on. The phone's backup
+  service copies it about once a day and puts it back on install, before the
+  first launch: Google's to the user's Google account, or Seedvault
+  (GrapheneOS, CalyxOS) to storage the user chose in it. What differs between
+  the two, and what the user has to set up, is in `wallet_backup`'s README,
+  "Android backup: where the copy goes". Seedvault presents every backup to
+  Android as a device-to-device transfer, so the apps' `<device-transfer>` rules
+  apply there and not `<cloud-backup>`: both have to name this one folder.
+  Turning the location off stops adding files; what is there stays, and Android
+  keeps carrying it. So does a copy Android
   restored: nothing reads it while the location is off, and nothing deletes it
   (not Skip on the import screen, saving or importing a file, turning the
   backup off or deleting the wallet). Turning Android backup on
   reads it in; only "Delete the Android Backup Copy", in its card while it is
-  off, removes it. It restores; it does not sync: Android keeps one copy per
-  device and puts it back only when the app is installed, so phones in use
-  never see each other's changes (`wallet_backup`'s README, "Where the backup
+  off, removes it. It restores; it does not sync: each phone has its own copy,
+  put back only when the app is installed, so phones in use never see each
+  other's changes (`wallet_backup`'s README, "Where the backup
   goes"). No Kotlin for this one.
 - **Sync folder, on every platform** (`SyncFolderLocation`): a folder the user
   chooses, meant to be kept in step with their other devices by a folder sync
