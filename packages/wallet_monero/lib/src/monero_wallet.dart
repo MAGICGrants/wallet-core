@@ -3081,7 +3081,12 @@ class MoneroWallet extends CryptoWallet {
   /// Until then both histories count: the one last read from the wallet, and
   /// [txHistory], the one shown. At startup the second is the list saved last
   /// run, and the first is empty until a light-wallet server answers.
-  Future<void> loadUnusedSubaddressIndex() async {
+  ///
+  /// [retryRefused] asks again about an index the server refused before: its
+  /// operator can have raised the limit since, or it can be another server.
+  /// [load] does, and a read of the history does not, as the request carries
+  /// the view key.
+  Future<void> loadUnusedSubaddressIndex({bool retryRefused = false}) async {
     final current = _unusedSubaddressIndex;
     final whole = _historyIsWhole;
     final used = {
@@ -3133,7 +3138,11 @@ class MoneroWallet extends CryptoWallet {
       return;
     }
 
-    if (_unusedSubaddressIndex == nextSubaddrIndex) return;
+    final askAgain =
+        retryRefused &&
+        _unusedSubaddressIndexIsSupported == false &&
+        _serverSupportsSubaddresses == true;
+    if (_unusedSubaddressIndex == nextSubaddrIndex && !askAgain) return;
 
     try {
       final isSupported = await isSubaddressSupported(nextSubaddrIndex);
@@ -3265,6 +3274,12 @@ class MoneroWallet extends CryptoWallet {
       }
     }
 
+    // The server, or the proxy in front of it, is down or busy. That says
+    // nothing about subaddresses, so it must not be saved as a refusal.
+    if (const {502, 503, 504}.contains(httpStatus)) {
+      throw HttpException('upsert_subaddrs got no answer (status $httpStatus)');
+    }
+
     final result = httpStatus == 200;
     walletLog(LogLevel.info, 'upsert_subaddrs index $subaddrIndex: $result (status $httpStatus)');
     return result;
@@ -3310,7 +3325,7 @@ class MoneroWallet extends CryptoWallet {
     // After the sync, because the unused index is derived from the transaction
     // history and both probes need an open connection.
     await loadSubaddressSupport();
-    await loadUnusedSubaddressIndex();
+    await loadUnusedSubaddressIndex(retryRefused: true);
     // The cache is runtime-only; repopulate it every load so a reload with an
     // unchanged index (loadUnusedSubaddressIndex early-returns) still resolves
     // a subaddress rather than leaving getUnusedSubaddress null.

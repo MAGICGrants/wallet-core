@@ -16,6 +16,6 @@ class SampleMoneroWallet extends MoneroWallet with SampleWallet {
   Future<void> loadSubaddressSupport() => setServerSupportsSubaddresses(true);
 
   @override
-  Future<void> loadUnusedSubaddressIndex() =>
+  Future<void> loadUnusedSubaddressIndex({bool retryRefused = false}) =>
       setUnusedSubaddressIndex(subaddressIndex, isSupported: true);
 }
